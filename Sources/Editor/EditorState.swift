@@ -729,10 +729,6 @@ final class EditorState {
         document.mutate(recordUndo: recordUndo, body)
     }
 
-    func mutateChart(recordUndo: Bool = true, _ body: (inout ChartData) -> Void) {
-        document.mutate(recordUndo: recordUndo, body)
-    }
-
     func pushUndo() { document.pushUndo() }
     func dropLastUndo() { document.dropLastUndo() }
 

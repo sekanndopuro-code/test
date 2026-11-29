@@ -218,6 +218,7 @@ extension EditorState {
                 }
                 c.notes[i].x = self.laneFittedHead(n.x, width: n.w, relMin: relMin, relMax: relMax, origHead: nil)
             }
+            return true
         }
         let (rest, _) = overflowNotes()
         if rest == 0 {

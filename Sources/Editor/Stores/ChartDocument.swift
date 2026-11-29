@@ -154,14 +154,6 @@ final class ChartDocument {
         return changed
     }
 
-    /// 常に変更が発生するバッチ編集向けオーバーロード
-    func mutate(recordUndo: Bool = true, _ body: (inout ChartData) -> Void) {
-        _ = mutate(recordUndo: recordUndo) { chart in
-            body(&chart)
-            return true
-        }
-    }
-
     /// 譜面の変更を確定する (TimeMap 再構築・総尺無効化・リビジョン更新・コールバック通知・自動保存予約)
     func commitChartChange() {
         timeMap = TimeMap(chart.times)
