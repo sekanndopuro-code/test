@@ -115,7 +115,7 @@ enum LuaEngine {
             let maxTotalBytes = 64 * 1024 * 1024
             let maxFileCount = 500
             var entries: [ZipEntry] = []
-            var error = ""
+            var errorText = ""
             do {
                 let zip = try ZipReader(data: data)
                 var total = 0
@@ -139,9 +139,9 @@ enum LuaEngine {
                 }
             } catch {
                 entries = []
-                error = error.localizedDescription
+                errorText = error.localizedDescription
             }
-            DispatchQueue.main.async { completion(entries, error) }
+            DispatchQueue.main.async { completion(entries, errorText) }
         }
     }
 
