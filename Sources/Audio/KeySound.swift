@@ -3,8 +3,8 @@ import AVFoundation
 import QuartzCore
 
 /// ノーツサウンドの種類 (SETTING の「ノーツサウンドの種類」)。
-/// rawValue は元の音声ファイル名で、SETTING のボタンの名前と、保存 (UserDefaults) の値にそのまま使う。
-/// 波形は KeySoundData にある。種類を足すときは、ここに case を足し、KeySoundData にも波形を足す。
+/// rawValue は元の音声ファイル名で、SETTING のボタンの名前と、保存 (UserDefaults) の値、
+/// およびバンドル内 Resources/Sounds/<rawValue>.wav の参照にそのまま使う。
 enum NoteSoundKind: String, CaseIterable {
     case hit = "hit"
     case hit1 = "hit-1"
@@ -19,8 +19,7 @@ enum NoteSoundKind: String, CaseIterable {
 }
 
 /// ノーツ音(キー音)。
-/// KeySoundData.swift に埋め込んだ 4 種類の波形 (NoteSoundKind) のうち、選ばれている 1 つを鳴らす。音声ファイルは使わない
-/// (Swift Playgrounds でも、.swift をコピーするだけで動くように)。
+/// バンドル内 Resources/Sounds/ にある 4 種類の無圧縮 16-bit PCM WAV (44.1kHz) のうち、選ばれている 1 つを鳴らす。
 ///
 /// - select(_:) : 鳴らす種類を切り替える (SETTING の「ノーツサウンドの種類」)
 /// - playNow() : すぐ鳴らす (テストプレイの打鍵・SETTINGの試聴)
@@ -119,7 +118,7 @@ final class KeySound {
         // (先に組むと、出力側の形式が「セッションを起こす前のもの」で決まってしまい、
         //  イヤホン接続中だと起動に失敗することがある)
         AudioSessionSetup.activate()
-        guard let fmt = AVAudioFormat(standardFormatWithSampleRate: KeySoundData.sampleRate, channels: 2) else { return }
+        guard let fmt = AVAudioFormat(standardFormatWithSampleRate: KeySound.sampleRate, channels: 2) else { return }
         format = fmt
         guard loadBuffers() else {
             format = nil
@@ -266,36 +265,46 @@ final class KeySound {
 
     // MARK: - 音の用意
 
-    /// 埋め込みの波形 (KeySoundData: 16bit PCM の base64) をほどく。読めなければ nil。一度ほどいたものは覚えておく
-    private func decodedWave(_ k: NoteSoundKind) -> DecodedWave? {
-        if let w = waves[k] { return w }
-        let src = KeySoundData.wave(for: k)
-        let channels = src.channels
-        guard channels == 1 || channels == 2,
-              let data = Data(base64Encoded: src.pcm16Base64, options: .ignoreUnknownCharacters)
-        else { return nil }
-        let bytes = [UInt8](data)
-        let frames = bytes.count / (2 * channels)
-        guard frames > 0 else { return nil }
-        var left = [Float](repeating: 0, count: frames)
-        var right = left
-        for f in 0..<frames {
-            left[f] = KeySound.sample16(bytes, f * channels)
-            if channels == 2 {
-                right[f] = KeySound.sample16(bytes, f * channels + 1)
-            }
-        }
-        if channels == 1 { right = left }
-        let w = DecodedWave(left: left, right: right)
-        waves[k] = w
-        return w
+    static let sampleRate: Double = 44100
+
+    /// バンドル内 Resources/Sounds/<kind>.wav の URL
+    static func resourceURL(for kind: NoteSoundKind, in bundle: Bundle = Bundle(for: KeySound.self)) -> URL? {
+        bundle.url(forResource: kind.rawValue, withExtension: "wav", subdirectory: "Sounds")
     }
 
-    /// bytes の i 番目の 16bit (リトルエンディアン) を -1...1 にする
-    private static func sample16(_ bytes: [UInt8], _ i: Int) -> Float {
-        let lo = UInt16(bytes[2 * i])
-        let hi = UInt16(bytes[2 * i + 1]) << 8
-        return Float(Int16(bitPattern: lo | hi)) / 32768
+    /// バンドルの WAV を AVAudioFile で Float32 左右波形に読み込む (単体テストからも利用)
+    static func loadWave(
+        for kind: NoteSoundKind,
+        in bundle: Bundle = Bundle(for: KeySound.self)
+    ) -> (left: [Float], right: [Float], sampleRate: Double, channels: Int)? {
+        guard let url = resourceURL(for: kind, in: bundle),
+              let file = try? AVAudioFile(forReading: url)
+        else { return nil }
+        let totalFrames = Int(file.length)
+        let fmt = file.processingFormat
+        let chCount = Int(fmt.channelCount)
+        guard totalFrames > 0, chCount == 1 || chCount == 2,
+              let buf = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(totalFrames))
+        else { return nil }
+        do {
+            try file.read(into: buf)
+        } catch {
+            return nil
+        }
+        let frames = Int(buf.frameLength)
+        guard frames > 0, let data = buf.floatChannelData else { return nil }
+        let left = Array(UnsafeBufferPointer(start: data[0], count: frames))
+        let right = (chCount == 2) ? Array(UnsafeBufferPointer(start: data[1], count: frames)) : left
+        return (left, right, fmt.sampleRate, chCount)
+    }
+
+    /// バンドルの WAV 波形を読み込む。読めなければ nil。一度読んだものはキャッシュして使い回す
+    private func decodedWave(_ k: NoteSoundKind) -> DecodedWave? {
+        if let w = waves[k] { return w }
+        guard let loaded = KeySound.loadWave(for: k) else { return nil }
+        let w = DecodedWave(left: loaded.left, right: loaded.right)
+        waves[k] = w
+        return w
     }
 
     /// 波形に chordGain(n) を掛けたバッファを作る (n = 1 は元の音のまま)

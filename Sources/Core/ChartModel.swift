@@ -309,6 +309,9 @@ struct ChartData: Sendable {
 
     /// mc の JSON にする。どのスレッドから呼んでもよい (ChartData は値なので、コピーを渡せば保存を別スレッドでできる)。
     /// 以前は JSONSerialization で辞書の木を作っていたが、いまは直接書く (キーの並び・数の書き方は同じ)
+    private static let timeBeatPrefix = Array("{\"beat\":".utf8)
+    private static let timeBpmPrefix = Array(",\"bpm\":".utf8)
+
     func serialized() throws -> Data {
         // 並べ替えたあとの順番。note は拍の順、そのあとに sound の行
         let sortedNotes = notes.sorted { $0.beat < $1.beat }
@@ -344,9 +347,9 @@ struct ChartData: Sendable {
                     if !f2 { out.append(0x2C) }
                     f2 = false
                     // キーの並び: beat < bpm
-                    out.append(contentsOf: Array("{\"beat\":".utf8))
+                    out.append(contentsOf: Self.timeBeatPrefix)
                     t.beat.write(into: &out)
-                    out.append(contentsOf: Array(",\"bpm\":".utf8))
+                    out.append(contentsOf: Self.timeBpmPrefix)
                     try JSONValue.writeDouble(t.bpm, into: &out)
                     out.append(0x7D)
                 }

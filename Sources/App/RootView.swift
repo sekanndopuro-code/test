@@ -1,5 +1,6 @@
 import SwiftUI
 import UniformTypeIdentifiers
+import CryptoKit
 
 /// 起動画面: mc / 音源 (/ 背景画像) を選んでエディタを開く
 ///
@@ -46,14 +47,14 @@ struct RootView: View {
     @State private var pendingMCZ: MCZUnpacked? = nil // 譜面が複数入っていた mcz。どれを開くか選んでもらうまで置いておく
     @State private var mcURL: URL? = nil
     @State private var mcScoped = false // mcURL のアクセス権を開いたままにしているか
-    @State private var mcData: Data? = nil
     @State private var mcName = ""
-    @State private var oggData: Data? = nil
+    @State private var oggURL: URL? = nil
     @State private var oggName = ""
-    @State private var bgData: Data? = nil
+    @State private var bgURL: URL? = nil
     @State private var bgName = ""
     @State private var busy = false
     @State private var message = ""
+    @State private var didCleanupStaging = false
 
     // iPad の上で iPhone 横画面の見た目を確かめる設定 (PhonePreview.swift)。アプリ全体を包む側と同じ値を読み書きする
     @AppStorage(PhonePreview.deviceKey) private var phoneDevice = PhonePreviewDevice.off.rawValue
@@ -90,9 +91,14 @@ struct RootView: View {
             importFiles([url])
         }
         // キーボードが出たとき、入力中の欄が見えるよう画面を持ち上げる仕組みを起動する。
-        // KeyboardLifter 側のコメントでは「RootView の onAppear から呼ぶ」前提だったが、
-        // 呼び出しがどこにも無く、丸ごと動いていなかった (BPM / Effect 以外の入力欄は無防備だった)
-        .onAppear { KeyboardLifter.shared.start() }
+        // 起動直後に 1 回だけ前回の残骸ステージングファイルを掃除する。
+        .onAppear {
+            KeyboardLifter.shared.start()
+            if !didCleanupStaging {
+                didCleanupStaging = true
+                Task.detached(priority: .utility) { MediaStaging.cleanupAll() }
+            }
+        }
         // mcz に譜面 (.mc) が複数入っていたとき、どれを開くか選ぶ
         .sheet(item: $pendingMCZ) { packed in
             MCZChartPicker(folderName: packed.folder.lastPathComponent, charts: packed.charts) { chart in
@@ -134,6 +140,7 @@ struct RootView: View {
                     .frame(width: 280, height: 50)
             }
             .buttonStyle(.bordered)
+            .disabled(busy)
 
             // mcz を展開して、中の mc・音源・背景画像をまとめて読み込む
             Button {
@@ -147,6 +154,7 @@ struct RootView: View {
                     .frame(width: 280, height: 50)
             }
             .buttonStyle(.bordered)
+            .disabled(busy)
 
             VStack(spacing: 10) {
                 fileRow(title: "譜面 (.mc)", name: mcName, required: true)
@@ -162,7 +170,7 @@ struct RootView: View {
                     .frame(width: 280, height: 50)
             }
             .buttonStyle(.borderedProminent)
-            .disabled(mcData == nil || busy)
+            .disabled(mcURL == nil || busy)
 
             if busy { ProgressView() }
             if !message.isEmpty {
@@ -224,13 +232,14 @@ struct RootView: View {
             if mcScoped, let old = mcURL {
                 old.stopAccessingSecurityScopedResource() // 前に選んでいた mc のアクセス権を閉じる
             }
+            MediaStaging.removeIfStaged(oggURL)
+            MediaStaging.removeIfStaged(bgURL)
             mcURL = url
             mcScoped = false // アプリ内のファイルなので、アクセス権は要らない
-            mcData = try Data(contentsOf: url)
             mcName = url.lastPathComponent
-            oggData = nil
+            oggURL = nil
             oggName = ""
-            bgData = nil
+            bgURL = nil
             bgName = ""
             openEditor()
         } catch {
@@ -267,18 +276,10 @@ struct RootView: View {
         }
     }
 
-    /// セキュリティスコープのアクセス権を開いて読み込み、すぐ閉じる (mc 以外のファイル用)
-    private func readOnce(_ url: URL) throws -> Data {
-        let ok = url.startAccessingSecurityScopedResource()
-        defer { if ok { url.stopAccessingSecurityScopedResource() } }
-        return try Data(contentsOf: url)
-    }
-
-    /// 選ばれたファイルを、拡張子で mc / 音源 / 背景画像に振り分けて読み込む。
+    /// 選ばれたファイルを、拡張子で mc / 音源 / 背景画像に振り分けてバックグラウンドで受け取る。
     /// - 今回の選択に **mc が入っている** → 別の譜面に切り替えたものとして、前の音源・背景は引き継がない
-    ///   (mc だけ選べば、音源・背景なしで開く。今回いっしょに選んだものだけが付く)
     /// - mc が入っていない → いま選んでいる mc はそのままで、音源 / 背景画像だけ入れ替える (足す)
-    /// - 同じ種類が複数あったときは、最初の 1 つだけ使う
+    /// - 音源・画像は RAM に常駐させず、`MediaStaging` でディスクへステージングして URL のみ保持する
     private func importFiles(_ urls: [URL]) {
         var mcs: [URL] = []
         var audios: [URL] = []
@@ -317,45 +318,85 @@ struct RootView: View {
             notes.append("\(label)が \(list.count) 個選ばれたので、最初の「\(list[0].lastPathComponent)」だけ使います")
         }
 
-        // mc: オートセーブで書き戻すため、アクセス権は開いたままにする
-        if let url = mcs.first {
-            let ok = url.startAccessingSecurityScopedResource()
-            do {
-                let data = try Data(contentsOf: url)
+        let pickMC = mcs.first
+        let pickAudio = audios.first
+        let pickImage = images.first
+        if pickMC == nil && pickAudio == nil && pickImage == nil {
+            message = notes.joined(separator: "\n")
+            return
+        }
+
+        busy = true
+        message = ""
+        let initialNotes = notes
+        Task { @MainActor in
+            struct StagedResult {
+                var mc: (url: URL, scoped: Bool, name: String)?
+                var audio: (url: URL, name: String)?
+                var image: (url: URL, name: String)?
+                var errors: [String] = []
+            }
+
+            let res = await Task.detached(priority: .userInitiated) { () -> StagedResult in
+                var out = StagedResult()
+                // mc: オートセーブで書き戻すため、アクセス権は開いたままにして読込可能かだけ検証する
+                if let url = pickMC {
+                    let ok = url.startAccessingSecurityScopedResource()
+                    do {
+                        _ = try Data(contentsOf: url, options: .mappedIfSafe)
+                        out.mc = (url, ok, url.lastPathComponent)
+                    } catch {
+                        if ok { url.stopAccessingSecurityScopedResource() }
+                        out.errors.append("\(url.lastPathComponent) の読込に失敗しました: \(error.localizedDescription)")
+                    }
+                }
+                if let url = pickAudio {
+                    do {
+                        let staged = try MediaStaging.stageCopy(from: url)
+                        out.audio = (staged, url.lastPathComponent)
+                    } catch {
+                        out.errors.append("\(url.lastPathComponent) の読込に失敗しました: \(error.localizedDescription)")
+                    }
+                }
+                if let url = pickImage {
+                    do {
+                        let staged = try MediaStaging.stageCopy(from: url)
+                        out.image = (staged, url.lastPathComponent)
+                    } catch {
+                        out.errors.append("\(url.lastPathComponent) の読込に失敗しました: \(error.localizedDescription)")
+                    }
+                }
+                return out
+            }.value
+
+            if let mc = res.mc {
                 if mcScoped, let old = mcURL {
                     old.stopAccessingSecurityScopedResource() // 前に選んでいた mc のアクセス権を閉じる
                 }
-                mcData = data
-                mcURL = url
-                mcScoped = ok
-                mcName = url.lastPathComponent
+                mcURL = mc.url
+                mcScoped = mc.scoped
+                mcName = mc.name
                 // 別の譜面に切り替えたので、前の音源・背景は外す (今回いっしょに選んだものは、この下で入る)
-                oggData = nil
+                MediaStaging.removeIfStaged(oggURL)
+                MediaStaging.removeIfStaged(bgURL)
+                oggURL = nil
                 oggName = ""
-                bgData = nil
+                bgURL = nil
                 bgName = ""
-            } catch {
-                notes.append("\(url.lastPathComponent) の読込に失敗しました: \(error.localizedDescription)")
-                if ok { url.stopAccessingSecurityScopedResource() }
             }
-        }
-        if let url = audios.first {
-            do {
-                oggData = try readOnce(url)
-                oggName = url.lastPathComponent
-            } catch {
-                notes.append("\(url.lastPathComponent) の読込に失敗しました: \(error.localizedDescription)")
+            if let audio = res.audio {
+                MediaStaging.removeIfStaged(oggURL)
+                oggURL = audio.url
+                oggName = audio.name
             }
-        }
-        if let url = images.first {
-            do {
-                bgData = try readOnce(url)
-                bgName = url.lastPathComponent
-            } catch {
-                notes.append("\(url.lastPathComponent) の読込に失敗しました: \(error.localizedDescription)")
+            if let image = res.image {
+                MediaStaging.removeIfStaged(bgURL)
+                bgURL = image.url
+                bgName = image.name
             }
+            busy = false
+            message = (initialNotes + res.errors).joined(separator: "\n")
         }
-        message = notes.joined(separator: "\n")
     }
 
     // MARK: - mcz を展開して読み込む
@@ -381,7 +422,7 @@ struct RootView: View {
                 let packed = try await Task.detached(priority: .userInitiated) { () throws -> MCZUnpacked in
                     let ok = url.startAccessingSecurityScopedResource()
                     defer { if ok { url.stopAccessingSecurityScopedResource() } }
-                    let data = try Data(contentsOf: url)
+                    let data = try Data(contentsOf: url, options: .mappedIfSafe)
                     return try MCZImporter.unpack(data: data, mczName: name)
                 }.value
                 busy = false
@@ -400,56 +441,69 @@ struct RootView: View {
         }
     }
 
-    /// 展開したフォルダの中から、選んだ mc と、その音源・背景画像を読み込む。
-    /// mc は展開先のフォルダのものを開く (オートセーブもそこへ書き戻す)。前に選んでいた音源・背景は外す。
+    /// 展開したフォルダの中から、選んだ mc と、その音源・背景画像の URL をバックグラウンドで解決する。
+    /// 展開済みの実ファイル URL をそのまま参照するため、音源・画像を RAM に常駐させない。
     private func loadFromMCZ(_ packed: MCZUnpacked, chartName: String, extraNote: String = "") {
         let mcFile = packed.folder.appendingPathComponent(chartName)
-        guard let data = try? Data(contentsOf: mcFile) else {
-            message = "\(chartName) を読み込めませんでした"
-            return
-        }
-        let media = pickMedia(chartData: data, among: packed.fileNames)
+        busy = true
+        message = ""
+        Task { @MainActor in
+            let resolved: (audio: String?, image: String?)? = await Task.detached(priority: .userInitiated) {
+                guard let data = try? Data(contentsOf: mcFile, options: .mappedIfSafe) else { return nil }
+                return Self.pickMedia(chartData: data, among: packed.fileNames)
+            }.value
 
-        if mcScoped, let old = mcURL {
-            old.stopAccessingSecurityScopedResource() // 前に選んでいた mc のアクセス権を閉じる
-        }
-        mcURL = mcFile
-        mcScoped = false // アプリ内のファイルなので、アクセス権は要らない
-        mcData = data
-        mcName = chartName
-        oggData = nil
-        oggName = ""
-        bgData = nil
-        bgName = ""
+            busy = false
+            guard let media = resolved else {
+                message = "\(chartName) を読み込めませんでした"
+                return
+            }
 
-        var notes: [String] = []
-        if !extraNote.isEmpty { notes.append(extraNote) }
-        if let a = media.audio {
-            if let d = try? Data(contentsOf: packed.folder.appendingPathComponent(a)) {
-                oggData = d
-                oggName = a
-            } else {
-                notes.append("\(a) を読み込めませんでした")
+            if mcScoped, let old = mcURL {
+                old.stopAccessingSecurityScopedResource() // 前に選んでいた mc のアクセス権を閉じる
             }
-        } else {
-            notes.append("mcz の中に音源が見つかりませんでした (無音で開きます)")
-        }
-        if let b = media.image {
-            if let d = try? Data(contentsOf: packed.folder.appendingPathComponent(b)) {
-                bgData = d
-                bgName = b
+            MediaStaging.removeIfStaged(oggURL)
+            MediaStaging.removeIfStaged(bgURL)
+
+            mcURL = mcFile
+            mcScoped = false // アプリ内のファイルなので、アクセス権は要らない
+            mcName = chartName
+            oggURL = nil
+            oggName = ""
+            bgURL = nil
+            bgName = ""
+
+            var notes: [String] = []
+            if !extraNote.isEmpty { notes.append(extraNote) }
+            if let a = media.audio {
+                let u = packed.folder.appendingPathComponent(a)
+                if FileManager.default.fileExists(atPath: u.path) {
+                    oggURL = u
+                    oggName = a
+                } else {
+                    notes.append("\(a) が見つかりませんでした")
+                }
             } else {
-                notes.append("\(b) を読み込めませんでした")
+                notes.append("mcz の中に音源が見つかりませんでした (無音で開きます)")
             }
+            if let b = media.image {
+                let u = packed.folder.appendingPathComponent(b)
+                if FileManager.default.fileExists(atPath: u.path) {
+                    bgURL = u
+                    bgName = b
+                } else {
+                    notes.append("\(b) が見つかりませんでした")
+                }
+            }
+            notes.append("展開先: Documents/MalodySlideEditor/\(packed.folder.lastPathComponent)/")
+            message = notes.joined(separator: "\n")
         }
-        notes.append("展開先: Documents/MalodySlideEditor/\(packed.folder.lastPathComponent)/")
-        message = notes.joined(separator: "\n")
     }
 
     /// 展開したファイルから、この mc の音源と背景画像を決める。
     /// mc に書いてある名前 (音源 = 曲のファイル / 背景 = meta.background) と同じ名前のファイルを優先し、
     /// 無ければ、拡張子で最初に見つかった音源 / 画像にする。
-    private func pickMedia(chartData: Data, among names: [String]) -> (audio: String?, image: String?) {
+    private static func pickMedia(chartData: Data, among names: [String]) -> (audio: String?, image: String?) {
         var wantAudio = ""
         var wantImage = ""
         if let c = try? ChartData.parse(chartData) {
@@ -466,44 +520,58 @@ struct RootView: View {
 
     private func openEditor() {
         guard let url = mcURL else { return }
-        // 最初に選んだ時点の mcData は、編集前の古い内容。Quit で戻ってきたあとにそれで開き直すと、
-        // 編集した内容が消えるうえ、オートセーブ (アプリを離れたときの保存も) で、保存済みのファイルが古い内容で上書きされてしまう。
-        // → 開くたびに、ファイルから読み直す (読めなかったときだけ、選んだときの内容を使う)
-        guard let data = (try? Data(contentsOf: url)) ?? mcData else { return }
-        mcData = data
+        let audioURL = oggURL
+        let audioName = oggName
+        let imageURL = bgURL
+        let imageName = bgName
+        let chartFileName = mcName
         busy = true
         message = ""
         Task { @MainActor in
             do {
-                let chart = try ChartData.parse(data)
-                // 曲は、ここで 1 回だけ PCM に展開する (SongPCM)。エディタの再生・テストプレイ・曲の長さは、これを共有する。
-                // 重い処理なので、メインスレッドを止めないよう別スレッドで行う (その間は busy の表示)
-                var song: SongPCM? = nil
-                var note = ""
-                if let od = oggData {
-                    let name = oggName
-                    do {
-                        song = try await Task.detached(priority: .userInitiated) {
-                            try SongPCM.decode(data: od, fileName: name)
-                        }.value
-                    } catch {
-                        note = "音源を読み込めませんでした(無音で開きます): \(error.localizedDescription)"
+                // ファイル読込・JSON パース・SHA-256 算出・PCM 展開・背景サムネイル生成をすべて別スレッドで実行する
+                let loaded = try await Task.detached(priority: .userInitiated) {
+                    () throws -> (chart: ChartData, digest: SHA256Digest, song: SongPCM?, bgImage: UIImage?, note: String) in
+                    let data = try Data(contentsOf: url)
+                    let digest = DiskBaseline.hash(data)
+                    let chart = try ChartData.parse(data)
+                    var song: SongPCM? = nil
+                    var note = ""
+                    if let au = audioURL {
+                        do {
+                            song = try SongPCM.decode(url: au)
+                        } catch {
+                            note = "音源を読み込めませんでした(無音で開きます): \(error.localizedDescription)"
+                        }
                     }
-                }
+                    let bgImage = EditorState.makeBackground(url: imageURL)
+                    return (chart, digest, song, bgImage, note)
+                }.value
+
                 let st = EditorState(
-                    chart: chart, mcURL: url, mcName: mcName, song: song,
-                    oggData: oggData, oggFileName: oggName,
-                    bgData: bgData, bgFileName: bgName
+                    chart: loaded.chart,
+                    mcURL: url,
+                    mcName: chartFileName,
+                    song: loaded.song,
+                    oggURL: audioURL,
+                    oggFileName: audioName,
+                    bgURL: imageURL,
+                    bgFileName: imageName,
+                    bgImage: loaded.bgImage,
+                    baselineDigest: loaded.digest
                 )
                 st.onClose = { [weak st] in
                     // 写真から入れ替えた背景は、閉じたあとに開き直しても残す
                     if let st = st {
-                        bgData = st.bgData
+                        if st.bgURL != bgURL {
+                            MediaStaging.removeIfStaged(bgURL)
+                        }
+                        bgURL = st.bgURL
                         bgName = st.bgFileName
                     }
                     editor = nil
                 }
-                if !note.isEmpty { st.showToast(note) }
+                if !loaded.note.isEmpty { st.showToast(loaded.note) }
                 editor = st
                 busy = false
             } catch {

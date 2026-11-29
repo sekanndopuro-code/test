@@ -26,14 +26,24 @@ extension EditorState {
         metaOpen = false
     }
 
-    /// More (•••): mcz を作って、すぐ共有シート (保存 / AirDrop / ファイルなど) を出す
+    /// More (•••): mcz を別スレッドで作成し、完了したら共有シート (保存 / AirDrop / ファイルなど) を出す
     func shareMCZNow() {
         popup = .none
-        do {
-            let url = try exportPackage()
-            MCZSharer.present(url: url, panelWidth: rightPanelWidth)
-        } catch {
-            showToast("エクスポートに失敗しました: \(error.localizedDescription)")
+        guard !isExporting else {
+            showToast("エクスポート中です…", seconds: 1.5)
+            return
+        }
+        isExporting = true
+        showToast("mcz を作成しています…", seconds: 1.5)
+        Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            defer { self.isExporting = false }
+            do {
+                let url = try await self.exportPackageAsync()
+                MCZSharer.present(url: url, panelWidth: self.rightPanelWidth)
+            } catch {
+                self.showToast("エクスポートに失敗しました: \(error.localizedDescription)")
+            }
         }
     }
 

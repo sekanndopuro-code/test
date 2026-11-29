@@ -106,8 +106,8 @@ extension JSONValue {
 extension JSONValue {
     /// JSON の文字列 (UTF-8) を読む。先頭の BOM は読み飛ばす。
     static func parse(_ data: Data) throws -> JSONValue {
-        let bytes = [UInt8](data)
-        return try bytes.withUnsafeBufferPointer { buf in
+        try data.withUnsafeBytes { raw in
+            let buf = raw.bindMemory(to: UInt8.self)
             var p = JSONParser(buf)
             return try p.parseDocument()
         }
@@ -382,14 +382,16 @@ extension JSONValue {
             return
         }
         var mag = v.magnitude
-        var tmp: [UInt8] = []
-        tmp.reserveCapacity(20)
-        while mag > 0 {
-            tmp.append(UInt8(0x30 + mag % 10))
-            mag /= 10
-        }
         if v < 0 { out.append(0x2D) }
-        out.append(contentsOf: tmp.reversed())
+        withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 24) { buf in
+            var pos = 24
+            while mag > 0 {
+                pos -= 1
+                buf[pos] = UInt8(0x30 + mag % 10)
+                mag /= 10
+            }
+            out.append(contentsOf: buf[pos..<24])
+        }
     }
 
     /// 整数と同じ値の小数 (120.0 など) は整数で書く (JSONSerialization と同じ)。それ以外は、最短で元に戻る表記
@@ -399,7 +401,7 @@ extension JSONValue {
             writeInt(Int(d), into: &out)
             return
         }
-        out.append(contentsOf: Array("\(d)".utf8))
+        out.append(contentsOf: "\(d)".utf8)
     }
 
     static func writeString(_ s: String, into out: inout [UInt8]) {

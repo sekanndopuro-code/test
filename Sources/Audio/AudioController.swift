@@ -60,8 +60,38 @@ final class SongPCM: @unchecked Sendable {
 
     // MARK: 展開
 
-    /// 音源ファイルの中身を、最初から最後まで PCM に展開する。重いので、メインスレッドでは呼ばない
-    /// (RootView は Task.detached から呼ぶ)。
+    /// ディスク上の音源ファイルを最初から最後まで PCM に展開する。重いのでメインスレッドでは呼ばない。
+    /// - Ogg: `mappedIfSafe` で一時的に読んで `stb_vorbis` へ渡す (展開後に即解放、RAM に常駐させない)
+    /// - Ogg 以外 (mp3 / wav / m4a 等): 一時ファイルへ書き直さず `AVAudioFile` で直接開く
+    static func decode(url: URL) throws -> SongPCM {
+        let t0 = ProcessInfo.processInfo.systemUptime
+        var isOgg = false
+        if let fh = try? FileHandle(forReadingFrom: url) {
+            defer { try? fh.close() }
+            if let head = try? fh.read(upToCount: 4), head.count == 4 {
+                isOgg = head.starts(with: [0x4F, 0x67, 0x67, 0x53])      // "OggS"
+            }
+        }
+        var firstError: Error? = nil
+
+        if isOgg {
+            do {
+                let mapped = try Data(contentsOf: url, options: .mappedIfSafe)
+                return try decodeWithStbVorbis(mapped, t0: t0)
+            } catch {
+                firstError = error          // stb_vorbis が読めない ogg (Opus など) は AVAudioFile も試す
+            }
+        }
+
+        do {
+            let src = try FilePCMSource(url: url)
+            return try drain(src, label: "AVAudioFile", t0: t0)
+        } catch {
+            throw firstError ?? error
+        }
+    }
+
+    /// 音源ファイルの中身を、最初から最後まで PCM に展開する (メモリ上の Data 向け)。重いのでメインスレッドでは呼ばない。
     static func decode(data: Data, fileName: String) throws -> SongPCM {
         let t0 = ProcessInfo.processInfo.systemUptime
         let isOgg = data.count >= 4 && data.starts(with: [0x4F, 0x67, 0x67, 0x53])      // "OggS"

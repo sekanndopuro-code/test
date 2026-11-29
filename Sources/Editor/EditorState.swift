@@ -2,6 +2,45 @@ import SwiftUI
 import AVFoundation
 import UIKit
 import ImageIO
+import CryptoKit
+
+/// 「このエディタが最後に読んだ / 書いた時点の、mc ファイルの SHA-256 ダイジェスト (32 byte)」。
+/// 全文 Data (巨大譜面で数 MB) を RAM に常駐させず、32 byte のハッシュのみで外部変更を検知する。
+/// 保存は別スレッドでも走るので、ロックで守る。
+final class DiskBaseline: @unchecked Sendable {
+    private let lock = NSLock()
+    private var digest: SHA256Digest?
+
+    init(digest: SHA256Digest? = nil) {
+        self.digest = digest
+    }
+
+    static func hash(_ data: Data) -> SHA256Digest {
+        SHA256.hash(data: data)
+    }
+
+    func get() -> SHA256Digest? {
+        lock.lock()
+        defer { lock.unlock() }
+        return digest
+    }
+
+    func set(digest d: SHA256Digest?) {
+        lock.lock()
+        digest = d
+        lock.unlock()
+    }
+
+    func set(data: Data?) {
+        set(digest: data.map { Self.hash($0) })
+    }
+
+    /// 記録済みベースラインがあり、かつ `data` の SHA-256 と異なる場合に true (外部変更あり)
+    func hasConflict(with data: Data) -> Bool {
+        guard let base = get() else { return false }
+        return Self.hash(data) != base
+    }
+}
 
 enum EditTool: Equatable {
     case unselected                      // どのツールも選んでいない (レーンの上下スライド/ピンチだけできる)
@@ -421,12 +460,13 @@ final class EditorState: ObservableObject {
     let audioVisuals: AudioVisualCache  // 曲から作った波形・スペクトログラム (SETTING でオンにしたときだけ計算する)
     let mcURL: URL
     let mcName: String
-    let oggData: Data?
+    let oggURL: URL?
     let oggFileName: String
     // 背景画像は、Information の「写真から読み込む」で入れ替えられる (入れ替えると、画面の背景も mcz 書き出しの中身も新しいものになる)
-    @Published private(set) var bgData: Data?
+    @Published private(set) var bgURL: URL?
     @Published private(set) var bgFileName: String
     var onClose: (() -> Void)?
+    var isExporting = false
 
     // MARK: 背景画像 (最初に読み込んだ画像を、暗くして画面全体に透かして敷く。本家と同じ)
     @Published private(set) var bgImage: UIImage?
@@ -434,19 +474,38 @@ final class EditorState: ObservableObject {
         didSet { UserDefaults.standard.set(bgDim, forKey: "editor.bgDim") }
     }
 
-    /// 背景画像を画面に出せる大きさ (長辺 2048px 以内) で読み込む。大きいファイルでも重くならないように縮める
-    private static func makeBackground(_ data: Data?) -> UIImage? {
-        guard let data = data, let full = UIImage(data: data) else { return nil }
-        let longSide = max(full.size.width, full.size.height) * full.scale
-        if longSide <= 2048 { return full }
-        guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return full }
+    /// 背景画像を画面に出せる大きさ (長辺 2048px 以内) で読み込む。大きいファイルでも重くならないように縮める。
+    /// 先に `CGImageSourceCopyPropertiesAtIndex` で寸法だけ確認し、フル解像度ビットマップの無駄な先行デコードを避ける。
+    static func makeBackground(url: URL?) -> UIImage? {
+        guard let url = url, let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        return makeBackground(from: src)
+    }
+
+    static func makeBackground(data: Data?) -> UIImage? {
+        guard let data = data, let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        return makeBackground(from: src)
+    }
+
+    private static func makeBackground(from src: CGImageSource) -> UIImage? {
+        let maxSide: Double = 2048
+        let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any]
+        let pw = (props?[kCGImagePropertyPixelWidth] as? NSNumber)?.doubleValue ?? 0
+        let ph = (props?[kCGImagePropertyPixelHeight] as? NSNumber)?.doubleValue ?? 0
+        let longSide = max(pw, ph)
+        let targetSide = (longSide > 0 && longSide <= maxSide) ? max(1, Int(ceil(longSide))) : Int(maxSide)
+        // EXIF の回転向きも自動適用しつつ、指定長辺以内で 1 回だけデコードする
         let opts: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true,
-            kCGImageSourceThumbnailMaxPixelSize: 2048
+            kCGImageSourceThumbnailMaxPixelSize: targetSide
         ]
-        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return full }
+        if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) {
+            return UIImage(cgImage: cg)
+        }
+        guard let cg = CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary) else {
+            return nil
+        }
         return UIImage(cgImage: cg)
     }
 
@@ -512,28 +571,14 @@ final class EditorState: ObservableObject {
     var widthTargets: [(index: Int, orig: Note)] = []
     var widthUndoPushed = false
 
-    private struct Snapshot {
-        var notes: [Note]
-        var times: [TimePoint]
-        var effects: [EffectPoint]
-    }
-    /// 「このエディタが最後に読んだ / 書いた時点の、mc ファイルの中身」。
-    /// 保存の直前にファイルの今の中身とくらべて、違っていたら (= Malody などが書き換えた) 上書きしない。
-    /// 保存は別スレッドでも走るので、ロックで守る
-    private final class DiskBaseline {
-        private let lock = NSLock()
-        private var data: Data?
-        func get() -> Data? { lock.lock(); defer { lock.unlock() }; return data }
-        func set(_ d: Data?) { lock.lock(); data = d; lock.unlock() }
-    }
-    private let baseline = DiskBaseline()
-
-    private var undoStack: [Snapshot] = []
-    private var redoStack: [Snapshot] = []
+    private let baseline: DiskBaseline
+    private var history = UndoHistory<ChartSnapshot>()
     private var lifecycleObservers: [NSObjectProtocol] = []
 
     init(chart: ChartData, mcURL: URL, mcName: String, song: SongPCM?,
-         oggData: Data?, oggFileName: String, bgData: Data?, bgFileName: String) {
+         oggURL: URL?, oggFileName: String,
+         bgURL: URL?, bgFileName: String, bgImage: UIImage? = nil,
+         baselineDigest: SHA256Digest? = nil) {
         var c = chart
         c.times.sort { $0.beat < $1.beat }
         self.chart = c
@@ -542,16 +587,19 @@ final class EditorState: ObservableObject {
         self.mcName = mcName
         self.song = song
         self.audioVisuals = AudioVisualCache(song: song)
-        self.oggData = oggData
+        self.oggURL = oggURL
         self.oggFileName = oggFileName
-        self.bgData = bgData
+        self.bgURL = bgURL
         self.bgFileName = bgFileName
-        self.bgImage = Self.makeBackground(bgData)
+        self.bgImage = bgImage ?? Self.makeBackground(url: bgURL)
+        self.baseline = DiskBaseline(digest: baselineDigest)
+        if baselineDigest == nil, let d = try? Data(contentsOf: mcURL) {
+            self.baseline.set(data: d)
+        }
         if let d = c.testInt("divide"), Self.divideRange.contains(d) {
             self.snapDen = d
         }
         recomputeTotal()
-        baseline.set(try? Data(contentsOf: mcURL))     // 開いた時点のファイルの中身 (これと違っていたら、外で書き換えられた)
         let ud = UserDefaults.standard
         if let v = ud.object(forKey: "editor.musicVolume") as? Double { self.musicVolume = min(max(v, 0), 1) }
         if let v = ud.object(forKey: "editor.noteVolume") as? Double { self.noteVolume = min(max(v, 0), 1) }
@@ -999,42 +1047,44 @@ final class EditorState: ObservableObject {
 
     // MARK: - Undo / Redo
 
+    private func makeCurrentSnapshot() -> ChartSnapshot {
+        ChartSnapshot(notes: chart.notes, times: chart.times, effects: chart.effects)
+    }
+
     func pushUndo() {
-        undoStack.append(Snapshot(notes: chart.notes, times: chart.times, effects: chart.effects))
-        if undoStack.count > 60 { undoStack.removeFirst() }
-        redoStack.removeAll()
-        undoCount = undoStack.count
-        redoCount = 0
+        let snap = makeCurrentSnapshot()
+        history.push(snap, estimatedBytes: snap.estimatedBytes)
+        undoCount = history.undoCount
+        redoCount = history.redoCount
     }
 
     /// 直前の pushUndo を取り消す (結局動かさなかった移動など、何も変わっていないときに使う)
     func dropLastUndo() {
-        if undoStack.isEmpty { return }
-        undoStack.removeLast()
-        undoCount = undoStack.count
+        history.dropLast()
+        undoCount = history.undoCount
     }
 
     func undo() {
-        guard let s = undoStack.popLast() else { return }
+        let cur = makeCurrentSnapshot()
+        guard let s = history.undo(current: cur, currentBytes: cur.estimatedBytes) else { return }
         modifySegIndex = nil                            // 戻すと seg の並びが変わるので、選んでいた点は外す
-        redoStack.append(Snapshot(notes: chart.notes, times: chart.times, effects: chart.effects))
         chart.notes = s.notes
         chart.times = s.times
         chart.effects = s.effects
-        undoCount = undoStack.count
-        redoCount = redoStack.count
+        undoCount = history.undoCount
+        redoCount = history.redoCount
         chartChanged()
     }
 
     func redo() {
-        guard let s = redoStack.popLast() else { return }
+        let cur = makeCurrentSnapshot()
+        guard let s = history.redo(current: cur, currentBytes: cur.estimatedBytes) else { return }
         modifySegIndex = nil
-        undoStack.append(Snapshot(notes: chart.notes, times: chart.times, effects: chart.effects))
         chart.notes = s.notes
         chart.times = s.times
         chart.effects = s.effects
-        undoCount = undoStack.count
-        redoCount = redoStack.count
+        undoCount = history.undoCount
+        redoCount = history.redoCount
         chartChanged()
     }
 
@@ -1170,27 +1220,31 @@ final class EditorState: ObservableObject {
     }
 
     /// 実際の書き込み。どのスレッドからでも呼べる。戻り値は、画面に出す保存の状態と、「外で書き換えられていたので上書きしなかった」か。
-    /// 書く前に、ファイルの今の中身が「最後に読んだ / 書いた中身 (baseline)」と同じか確かめる。
+    /// 書く前に、ファイルの今の中身の SHA-256 が「最後に読んだ / 書いたハッシュ (baseline)」と同じか確かめる。
     /// 違うとき (Malody などが書き換えた) は、元ファイルには書かない (Malody 側の編集を消さない)。
     /// このエディタの内容は、アプリ内の別ファイル (<mc名>_editor_copy.mc) に残す
     private static func writeChart(_ chart: ChartData, name: String, url: URL, baseline: DiskBaseline) -> (status: String, conflict: Bool) {
         do {
             let data = try chart.serialized()
-            let dir = appFolder()
-            try? data.write(to: dir.appendingPathComponent(name), options: .atomic)
-            if let base = baseline.get(), let now = try? Data(contentsOf: url), now != base {
-                try? data.write(to: dir.appendingPathComponent(copyName(name, "editor")), options: .atomic)
-                return ("外部で変更あり(上書きせず)", true)
-            }
-            do {
-                try data.write(to: url, options: .atomic)
-                baseline.set(data)
-                return ("保存済み", false)
-            } catch {
-                return ("元ファイルに書込不可(アプリ内に保存)", false)
-            }
+            return writeSerializedChart(data, name: name, url: url, baseline: baseline)
         } catch {
             return ("保存失敗", false)
+        }
+    }
+
+    private static func writeSerializedChart(_ data: Data, name: String, url: URL, baseline: DiskBaseline) -> (status: String, conflict: Bool) {
+        let dir = appFolder()
+        try? data.write(to: dir.appendingPathComponent(name), options: .atomic)
+        if let now = try? Data(contentsOf: url), baseline.hasConflict(with: now) {
+            try? data.write(to: dir.appendingPathComponent(copyName(name, "editor")), options: .atomic)
+            return ("外部で変更あり(上書きせず)", true)
+        }
+        do {
+            try data.write(to: url, options: .atomic)
+            baseline.set(data: data)
+            return ("保存済み", false)
+        } catch {
+            return ("元ファイルに書込不可(アプリ内に保存)", false)
         }
     }
 
@@ -1221,14 +1275,14 @@ final class EditorState: ObservableObject {
         }
     }
 
-    /// アプリに戻ってきたときに呼ぶ。ファイルの中身が、最後に読んだ / 書いた中身と違っていたら:
+    /// アプリに戻ってきたときに呼ぶ。ファイルの中身が、最後に読んだ / 書いたハッシュと違っていたら:
     ///  ・このエディタに未保存の変更が無い → Malody 側の内容を自動で読み込み直す (これで古い譜面のまま編集して上書きすることが無くなる)
     ///  ・未保存の変更がある → どちらを使うか、確認ダイアログを出す
     private func checkExternalChange() {
         let url = mcURL
         let base = baseline
         EditorState.saveQueue.async { [weak self] in        // 保存と同じキュー: 書き込みの最中に比べない
-            guard let b = base.get(), let now = try? Data(contentsOf: url), now != b else { return }
+            guard let now = try? Data(contentsOf: url), base.hasConflict(with: now) else { return }
             DispatchQueue.main.async { self?.handleExternalChange(diskData: now) }
         }
     }
@@ -1257,8 +1311,7 @@ final class EditorState: ObservableObject {
         chart = c
         timeMap = TimeMap(c.times)
         if let d = c.testInt("divide"), Self.divideRange.contains(d) { snapDen = d }
-        undoStack.removeAll()
-        redoStack.removeAll()
+        history.removeAll()
         undoCount = 0
         redoCount = 0
         selectedIDs = []
@@ -1270,7 +1323,7 @@ final class EditorState: ObservableObject {
         rangeEnd = nil
         lassoPoints = []
         keyDirty = true
-        baseline.set(data)
+        baseline.set(data: data)
         saveStatus = "保存済み"
         diskConflict = false
         scheduleWarm()
@@ -1301,7 +1354,7 @@ final class EditorState: ObservableObject {
         EditorState.saveQueue.sync {
             if let d = try? Data(contentsOf: url) {
                 try? d.write(to: Self.appFolder().appendingPathComponent(Self.copyName(name, "malody")), options: .atomic)
-                base.set(d)                       // 「今のファイルの内容を承知で上書きする」
+                base.set(data: d)                 // 「今のファイルの内容を承知で上書きする」
             }
         }
         saveNow()
@@ -1336,11 +1389,11 @@ final class EditorState: ObservableObject {
 
     /// 背景画像を、JPEG のデータに入れ替える。すでに読み込んでいる背景は置き換える。
     /// - 背景ファイル名 (mc の meta.background) は、いま書いてある名前を引き継ぐ。拡張子が jpg / jpeg でなければ .jpg に直す (中身が JPEG なので)。名前が空なら bg.jpg
-    /// - Quit しても消えないように、画像ファイルとしても残す (`persistBackground`)
+    /// - Quit しても消えないように、画像ファイルとしても残す (`persistBackground`)。RAM に生 JPEG を常駐させず URL のみ保持する
     /// - 戻り値: 新しい背景ファイル名 (入れ替えられなければ nil)
     @discardableResult
     func applyBackground(jpeg: Data) -> String? {
-        guard let img = Self.makeBackground(jpeg) else {
+        guard let img = Self.makeBackground(data: jpeg) else {
             showToast("画像を読み込めませんでした")
             return nil
         }
@@ -1352,22 +1405,26 @@ final class EditorState: ObservableObject {
         } else if ext != "jpg" && ext != "jpeg" {
             name = (name as NSString).deletingPathExtension + ".jpg"
         }
-        bgData = jpeg
+        let persistedURL = persistBackground(jpeg, name: name)
+        let nextURL = persistedURL ?? (try? MediaStaging.writeStaged(jpeg, fileName: name))
+        if bgURL != nextURL {
+            MediaStaging.removeIfStaged(bgURL)
+        }
+        bgURL = nextURL
         bgImage = img
         bgFileName = name
         chart.setMetaString(["background"], name)
         metaChanged()
-        let saved = persistBackground(jpeg, name: name)
-        showToast(saved ? "背景を写真に入れ替えました (\(name))" : "背景を入れ替えました (\(name))。画像ファイルは保存できませんでした")
+        showToast(persistedURL != nil ? "背景を写真に入れ替えました (\(name))" : "背景を入れ替えました (\(name))。画像ファイルは保存できませんでした")
         return name
     }
 
-    /// 入れ替えた背景を、画像ファイルとしても書き出す。
+    /// 入れ替えた背景を、画像ファイルとしても書き出す。成功時は保存先の URL を返す。
     ///  ・mc がアプリ内のフォルダにある (mcz を展開したときなど) → mc と同じフォルダへ (次に開くとき、名前が合えば自動で読み込まれる)
     ///  ・それ以外 (Files アプリの mc など) → Documents/MalodySlideEditor/<mc名>/ へ (他の譜面の画像と名前がぶつからないように、フォルダを分ける)
-    private func persistBackground(_ data: Data, name: String) -> Bool {
+    private func persistBackground(_ data: Data, name: String) -> URL? {
         let leaf = (name as NSString).lastPathComponent
-        guard !leaf.isEmpty, leaf != ".", leaf != ".." else { return false }
+        guard !leaf.isEmpty, leaf != ".", leaf != ".." else { return nil }
         let fm = FileManager.default
         let docs = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let appRoot = docs.appendingPathComponent("MalodySlideEditor", isDirectory: true)
@@ -1379,34 +1436,87 @@ final class EditorState: ObservableObject {
             let base = (mcName as NSString).deletingPathExtension
             dir = appRoot.appendingPathComponent(base.isEmpty ? "chart" : base, isDirectory: true)
         }
+        let dst = dir.appendingPathComponent(leaf)
         do {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-            try data.write(to: dir.appendingPathComponent(leaf), options: .atomic)
-            return true
+            try data.write(to: dst, options: .atomic)
+            return dst
         } catch {
-            return false
+            return nil
         }
     }
 
-    func exportPackage() throws -> URL {
-        saveNow()
+    /// 譜面を保存し、mcz パッケージをバックグラウンドで作成する。
+    /// `chart.serialized()` は 1 回だけ実行して .mc 保存と ZIP 封入の両方で共用し、
+    /// 音源・背景画像はエクスポート時のみディスク URL からストリーミング読み込みする。
+    @MainActor
+    func exportPackageAsync() async throws -> URL {
+        saveWork?.cancel()
+        saveGeneration += 1
+        let gen = saveGeneration
+        let snapshot = chart
+        let name = mcName
+        let url = mcURL
+        let base = baseline
+        let audioURL = oggURL
+        let audioName = snapshot.soundFile.isEmpty ? oggFileName : snapshot.soundFile
+        let imageURL = bgURL
+        let bgMeta = snapshot.metaString(["background"])
+        let imageName = bgMeta.isEmpty ? bgFileName : bgMeta
+        let title = snapshot.metaString(["song", "title"])
+
+        let result = try await Task.detached(priority: .userInitiated) {
+            () throws -> (url: URL, status: String, conflict: Bool) in
+            let mcData = try snapshot.serialized()
+            let saveResult = EditorState.saveQueue.sync {
+                EditorState.writeSerializedChart(mcData, name: name, url: url, baseline: base)
+            }
+            let mczURL = try EditorState.buildPackage(
+                mcData: mcData,
+                mcName: name,
+                oggURL: audioURL,
+                oggFileName: audioName,
+                bgURL: imageURL,
+                bgFileName: imageName,
+                chartTitle: title
+            )
+            return (mczURL, saveResult.status, saveResult.conflict)
+        }.value
+
+        if saveGeneration == gen {
+            saveStatus = result.status
+            if result.conflict { noteDiskConflict() }
+        }
+        return result.url
+    }
+
+    /// シリアライズ済みの .mc データとディスク上の音源・背景 URL から .mcz ファイルを構築する (どのスレッドからも呼び出し可能)
+    static func buildPackage(
+        mcData: Data,
+        mcName: String,
+        oggURL: URL?,
+        oggFileName: String,
+        bgURL: URL?,
+        bgFileName: String,
+        chartTitle: String,
+        outputDirectory: URL = FileManager.default.temporaryDirectory
+    ) throws -> URL {
         var zip = ZipWriter()
         let base = (mcName as NSString).deletingPathExtension
         let folder = base.isEmpty ? "chart" : base
-        zip.add(name: "\(folder)/\(mcName)", data: try chart.serialized())
-        if let od = oggData {
-            let n = chart.soundFile.isEmpty ? oggFileName : chart.soundFile
-            zip.add(name: "\(folder)/\(n)", data: od)
+        zip.add(name: "\(folder)/\(mcName)", data: mcData)
+        if let ou = oggURL, !oggFileName.isEmpty,
+           let od = try? Data(contentsOf: ou, options: .mappedIfSafe) {
+            zip.add(name: "\(folder)/\(oggFileName)", data: od)
         }
-        if let bd = bgData {
-            let bn = chart.metaString(["background"])
-            zip.add(name: "\(folder)/\(bn.isEmpty ? bgFileName : bn)", data: bd)
+        if let bu = bgURL, !bgFileName.isEmpty,
+           let bd = try? Data(contentsOf: bu, options: .mappedIfSafe) {
+            zip.add(name: "\(folder)/\(bgFileName)", data: bd)
         }
-        var title = chart.metaString(["song", "title"])
-        if title.isEmpty { title = folder }
+        let title = chartTitle.isEmpty ? folder : chartTitle
         let bad = CharacterSet(charactersIn: "/\\:*?\"<>|")
         let safe = title.components(separatedBy: bad).joined(separator: "_")
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(safe).mcz")
+        let url = outputDirectory.appendingPathComponent("\(safe).mcz")
         try zip.finish().write(to: url, options: .atomic)
         return url
     }

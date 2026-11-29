@@ -39,6 +39,16 @@ targets:
       - path: Vendor/CRubberBand/single/RubberBandSingle.cpp
       # アプリアイコン (Actions が AppIcon-1024.png から生成)
       - path: Assets.xcassets
+      # バンドルリソース (フォルダ参照としてサブディレクトリ構造を維持したまま .app に同梱)
+      - path: Resources/Skins
+        type: folder
+        buildPhase: resources
+      - path: Resources/Sounds
+        type: folder
+        buildPhase: resources
+      - path: Resources/Plugins
+        type: folder
+        buildPhase: resources
 
     dependencies:
       - sdk: Accelerate.framework

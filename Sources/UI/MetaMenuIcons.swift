@@ -27,26 +27,25 @@ struct InfoIcon: View {
 struct PowerIcon: View {
     let color: Color
 
+    static let strokeStyle = StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round)
+
+    /// 原点基準の電源マークパス (輪の中心は y=+2、上 -90° を中心に左右 40° ずつ欠けた輪 + 縦棒)
+    static let iconPath: Path = {
+        let r: CGFloat = 12.5
+        let cy: CGFloat = 2
+        var p = Path()
+        // SwiftUI (Y-down) では clockwise: false が角度増加方向 (-50° → 0° → 90° → 180° → 230°)
+        p.addArc(center: CGPoint(x: 0, y: cy), radius: r,
+                 startAngle: .degrees(-50), endAngle: .degrees(230), clockwise: false)
+        p.move(to: CGPoint(x: 0, y: cy - r - 4))
+        p.addLine(to: CGPoint(x: 0, y: cy - 1))
+        return p
+    }()
+
     var body: some View {
         Canvas { ctx, size in
-            let cx = size.width / 2
-            let cy = size.height / 2 + 2           // 輪は少し下げて、上の棒が入るすき間を空ける
-            let r: CGFloat = 12.5
-            // 上 (-90°) を中心に左右 40° ずつ欠けた輪。-50° から時計回りに 230° まで、点をつないで描く
-            var arc = Path()
-            var deg = -50.0
-            var first = true
-            while deg <= 230.0 {
-                let rad = deg * Double.pi / 180
-                let pt = CGPoint(x: cx + r * CGFloat(cos(rad)), y: cy + r * CGFloat(sin(rad)))
-                if first { arc.move(to: pt); first = false } else { arc.addLine(to: pt) }
-                deg += 5
-            }
-            ctx.stroke(arc, with: .color(color), style: StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round))
-            var bar = Path()
-            bar.move(to: CGPoint(x: cx, y: cy - r - 4))
-            bar.addLine(to: CGPoint(x: cx, y: cy - 1))
-            ctx.stroke(bar, with: .color(color), style: StrokeStyle(lineWidth: 4, lineCap: .round))
+            let center = CGPoint(x: size.width / 2, y: size.height / 2)
+            VectorIconPath.stroke(Self.iconPath, in: ctx, at: center, color: color, style: Self.strokeStyle)
         }
         .frame(width: 42, height: 36)
     }
