@@ -1,17 +1,13 @@
 import SwiftUI
+import UIKit
 import CoreGraphics
 
 // MARK: - 波形 / スペクトログラムをレーンに重ねて見せる (SETTING の「波形を表示」「スペクトログラムを表示」)
 //
-// 計算 (FFT・波形の表・描く位置) は AudioVisualDSP.swift。このファイルは、
-//   1) AudioVisualCache: オンにしたときに 1 回だけ、背景スレッドで計算して持っておく入れ物
-//   2) LaneRenderer.drawAudioVisuals: できあがった表を、レーンの背景として貼る / 引く
-// を受け持つ。LaneRenderer.draw / drawFX が、拍の線より下の層として呼ぶ (Renderers.swift / RenderersFX.swift)。
-//
-// 軽さ: 計算が終わるまでは何も出ない (画面は止まらない。スペクトログラムは終わったら知らせが出る)。終わったあとは、
-//   ・波形: 画面の拡大率に合った粗さの表から、横線 (約 500 本) を 1 つの Path にして 1 回で引く
-//   ・スペクトログラム: できあがったタイル (画像) のうち、画面に掛かる 2〜3 枚を貼る (1 フレームに FFT はしない)
-//   だけなので、ノーツが少ない所と同じくらい軽い。オフのときは、何も計算しないし何も描かない。
+// 計算 (vDSP FFT・波形の表・描く位置) は AudioVisualDSP.swift。このファイルは、
+//   1) AudioVisualCache: オンにしたときに背景スレッドで計算して保持し、オフ／メモリ警告時に即座に解放する入れ物
+//   2) LaneRenderer.drawAudioVisuals: できあがった表・タイルをレーンの背景として貼る / 引く
+// を受け持つ。
 
 // MARK: - 計算結果の入れ物
 
@@ -28,59 +24,117 @@ struct SpectrogramData {
     let tileSpans: [(t0: Double, t1: Double)]
 }
 
-/// 曲 (SongPCM) から作った波形・スペクトログラム。EditorState が 1 つ持つ (曲は開くときに決まって、途中では変わらない)。
+/// 曲 (SongPCM) から作った波形・スペクトログラム。EditorState が 1 つ持つ。
 /// メインスレッドから使う。計算は背景スレッド、結果の受け取りはメインスレッド。
+/// OFF にした瞬間やメモリ警告時にはキャッシュを即解放し、再 ON 時に vDSP で高速再生成する。
 final class AudioVisualCache {
     private let song: SongPCM?
-    private let job = AudioVisualJob()
+    private var waveformJob: AudioVisualJob?
+    private var spectrogramJob: AudioVisualJob?
 
     private(set) var waveform: WaveformData?
     private(set) var spectrogram: SpectrogramData?
     private var waveformRequested = false
     private var spectrogramRequested = false
 
-    /// 計算が終わったとき (画面を描き直してほしいとき) に、メインスレッドで呼ばれる
+    /// 計算完了・解放などで画面を描き直してほしいときにメインスレッドで呼ばれる
     var onReady: (() -> Void)?
     /// 画面に出す短い知らせ (「計算中...」など)。メインスレッドで呼ばれる
     var onStatus: ((String) -> Void)?
 
     private var noticeWork: DispatchWorkItem?
     private var noticeShown = false
+    private var memoryObserver: NSObjectProtocol?
 
     init(song: SongPCM?) {
         self.song = song
+        memoryObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.evictAll()
+        }
     }
 
     deinit {
-        job.cancel()                    // 計算の途中なら止める
+        waveformJob?.cancel()
+        spectrogramJob?.cancel()
         noticeWork?.cancel()
+        if let obs = memoryObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
     }
 
-    /// 波形が要るのに、まだ無いとき、背景で計算を始める (何回呼んでも、計算は 1 回だけ)
+    /// メモリ警告時などにキャッシュをすべて解放する
+    func evictAll() {
+        let hadAny = (waveform != nil || spectrogram != nil)
+        waveformJob?.cancel()
+        waveformJob = nil
+        waveformRequested = false
+        waveform = nil
+
+        spectrogramJob?.cancel()
+        spectrogramJob = nil
+        noticeWork?.cancel()
+        noticeWork = nil
+        spectrogramRequested = false
+        spectrogram = nil
+
+        if hadAny { onReady?() }
+    }
+
+    /// 波形表示の ON/OFF に応じて計算または即時解放する
     func ensureWaveform(_ need: Bool) {
-        guard need, let song = song, song.frames > 0, waveform == nil, !waveformRequested else { return }
+        if !need {
+            let had = (waveform != nil)
+            waveformJob?.cancel()
+            waveformJob = nil
+            waveformRequested = false
+            waveform = nil
+            if had { onReady?() }
+            return
+        }
+        guard let song = song, song.frames > 0, waveform == nil, !waveformRequested else { return }
         waveformRequested = true
-        let job = self.job
+        let job = AudioVisualJob()
+        waveformJob = job
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let wf = AudioVisualDSP.computeWaveform(left: song.left, right: song.right,
-                                                    frames: song.frames, sampleRate: song.sampleRate)
+                                                    frames: song.frames, sampleRate: song.sampleRate,
+                                                    job: job)
             DispatchQueue.main.async {
-                guard let self = self, !job.isCancelled else { return }
+                guard let self = self, !job.isCancelled, self.waveformJob === job else { return }
                 self.waveformRequested = false
+                self.waveformJob = nil
                 self.waveform = wf
                 self.onReady?()
             }
         }
     }
 
-    /// スペクトログラムが要るのに、まだ無いとき、背景で計算を始める (何回呼んでも、計算は 1 回だけ)
+    /// スペクトログラム表示の ON/OFF に応じて計算または即時解放する
     func ensureSpectrogram(_ need: Bool) {
-        guard need, let song = song, song.frames > 0, spectrogram == nil, !spectrogramRequested else { return }
+        if !need {
+            let had = (spectrogram != nil)
+            spectrogramJob?.cancel()
+            spectrogramJob = nil
+            noticeWork?.cancel()
+            noticeWork = nil
+            spectrogramRequested = false
+            spectrogram = nil
+            if had { onReady?() }
+            return
+        }
+        guard let song = song, song.frames > 0, spectrogram == nil, !spectrogramRequested else { return }
         spectrogramRequested = true
         noticeShown = false
+        let job = AudioVisualJob()
+        spectrogramJob = job
+
         // すぐ終わるときは何も出さず、少し掛かるときだけ「計算中」を出す
         let notice = DispatchWorkItem { [weak self] in
-            guard let self = self, self.spectrogramRequested else { return }
+            guard let self = self, self.spectrogramRequested, self.spectrogramJob === job else { return }
             self.noticeShown = true
             self.onStatus?("スペクトログラムを計算中...")
         }
@@ -88,29 +142,31 @@ final class AudioVisualCache {
         noticeWork = notice
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: notice)
 
-        let job = self.job
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let px = AudioVisualDSP.computeSpectrogram(left: song.left, right: song.right,
                                                        frames: song.frames, sampleRate: song.sampleRate, job: job)
-            // 画像 (CGImage) にするところまで、背景でやっておく
+            // 画像 (CGImage) にするところまで背景でゼロコピー構築
             var images: [CGImage] = []
-            if let px = px {
+            if let px = px, !job.isCancelled {
+                images.reserveCapacity(px.tiles.count)
                 for t in px.tiles {
+                    if job.isCancelled { break }
                     guard let cg = makeSpectrogramImage(t) else { break }
                     images.append(cg)
                 }
             }
             let madeImages = images
             DispatchQueue.main.async {
-                guard let self = self, !job.isCancelled else { return }
+                guard let self = self, !job.isCancelled, self.spectrogramJob === job else { return }
                 self.noticeWork?.cancel()
                 self.noticeWork = nil
                 self.spectrogramRequested = false
-                // 失敗したとき (メモリ不足など) は何も出さない。もう一度オンにすると、やり直す
+                self.spectrogramJob = nil
                 guard let px = px, madeImages.count == px.tiles.count, !madeImages.isEmpty else { return }
                 var tiles: [SpectrogramTile] = []
                 var spans: [(t0: Double, t1: Double)] = []
                 tiles.reserveCapacity(madeImages.count)
+                spans.reserveCapacity(madeImages.count)
                 for (i, t) in px.tiles.enumerated() {
                     tiles.append(SpectrogramTile(t0: t.t0, t1: t.t1,
                                                  image: Image(decorative: madeImages[i], scale: 1.0)))
@@ -124,9 +180,9 @@ final class AudioVisualCache {
     }
 }
 
-/// タイルの画素 (RGBA・乗算済みアルファ) から CGImage を作る
+/// タイルの画素 (RGBA `Data`・乗算済みアルファ) からゼロコピーで CGImage を作る
 private func makeSpectrogramImage(_ t: SpectrogramTilePixels) -> CGImage? {
-    guard let provider = CGDataProvider(data: Data(t.pixels) as CFData) else { return nil }
+    guard let provider = CGDataProvider(data: t.rgba as CFData) else { return nil }
     let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
     return CGImage(width: t.width, height: t.rows,
                    bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: t.width * 4,
@@ -139,9 +195,6 @@ private func makeSpectrogramImage(_ t: SpectrogramTilePixels) -> CGImage? {
 extension LaneRenderer {
     /// 波形・スペクトログラムをレーンの背景として描く (拍の線・ノーツより下)。
     /// どちらもオフ / まだ計算中なら、何もしない (すぐ戻る)。
-    /// 通常の表示でも FX 表示でも、「譜面の時刻 t が画面のどの高さか」を区間ごとの直線 (VisualSegment) にして、
-    /// その直線の上に、曲の位置 (t − オフセット) の波形・スペクトログラムを並べる。
-    /// BPM が変わる所・scroll / jump が変わる所で区間が分かれるので、どこでも拍の線とずれない
     static func drawAudioVisuals(_ c: inout GraphicsContext, _ g: LaneGeo, _ state: EditorState) {
         let spec = state.showSpectrogram ? state.audioVisuals.spectrogram : nil
         let wave = state.showWaveform ? state.audioVisuals.waveform : nil
@@ -156,8 +209,7 @@ extension LaneRenderer {
         if let wave = wave { drawWaveformLines(&lane, g, wave, segs, offSec) }
     }
 
-    /// スペクトログラム: 画面に掛かるタイルを貼る。区間ごとに、タイルの画像ぜんぶを直線の上に伸ばして貼り、
-    /// 区間の範囲だけを見せる (clip)。時刻が下へ進む区間 (FX 表示の逆走) は、上下を反転して貼る
+    /// スペクトログラム: 画面に掛かるタイルを貼る
     private static func drawSpectrogramTiles(_ c: inout GraphicsContext, _ g: LaneGeo, _ spec: SpectrogramData,
                                              _ segs: [VisualSegment], _ offSec: Double) {
         let placements = AudioVisualDSP.spectrogramPlacements(segs: segs, offSec: offSec, duration: spec.duration,
@@ -201,7 +253,6 @@ extension LaneRenderer {
     private static func visualSegments(_ g: LaneGeo, _ state: EditorState) -> [VisualSegment] {
         let H = Double(g.H)
         guard let f = g.fx else {
-            // 通常の表示: 見える拍の範囲を、BPM の変わる拍で区切る (区間の中は、拍と時刻が比例する)
             let bLo = g.beatOf(g.H)
             let bHi = g.beatOf(0)
             guard bHi > bLo else { return [] }
@@ -224,8 +275,6 @@ extension LaneRenderer {
             return segs
         }
 
-        // FX 表示: 見える表示位置に入る時刻の範囲 (fxRanges) を、BPM の変わる時刻と scroll / jump の変わる時刻で区切る。
-        // 区間の中は、scroll が一定なので、時刻と高さが比例する。scroll 0 の区間 (全部が 1 か所に重なる) は描かない
         let ranges = fxRanges(g, f, totalSec: state.totalSec, margin: 4)
         if ranges.isEmpty { return [] }
         let pps = g.fxPxPerSec(f)
@@ -252,7 +301,6 @@ extension LaneRenderer {
                 let tb = splitT[i + 1]
                 if !(tb - ta > 1e-7) { continue }
                 if abs(f.map.scroll(at: 0.5 * (ta + tb))) < 1e-6 { continue }
-                // 区間の端の、ちょうど境目の値 (jump で飛ぶ所) を避けて、区間の内側の表示位置を使う
                 let ya = yOfP(f.map.p(ta + 1e-7))
                 let yb = yOfP(f.map.p(tb - 1e-7))
                 if max(ya, yb) < 0 || min(ya, yb) > H { continue }

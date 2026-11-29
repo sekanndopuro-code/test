@@ -86,6 +86,14 @@ int msd_vorbis_decode(const unsigned char *data, int length,
         free(R);
         return result != 0 ? result : -1;
     }
+    if (cap > n + 8192) {
+        float *tl = (float *)realloc(L, n * sizeof(float));
+        if (tl) L = tl;
+        if (stereo && R) {
+            float *tr = (float *)realloc(R, n * sizeof(float));
+            if (tr) R = tr;
+        }
+    }
     *outLeft = L;
     *outRight = R;
     *outFrames = (int)n;

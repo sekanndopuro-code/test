@@ -529,7 +529,17 @@ final class EditorState {
         do {
             let g = try GameAudio(song: s)
             g.setVolume(Float(settings.musicVolume))
+            g.onBeginMetrics = { [weak self] ms, warmed, engineLabel in
+                guard let self = self else { return }
+                let rate = self.viewport.rateNow
+                let stretchTag = rate < 1.0 && !engineLabel.isEmpty ? "・伸ばした音(\(engineLabel))" : ""
+                self.viewport.playInfo = String(format: "再生開始の下ごしらえ %.0f ms (%@%@)", ms, warmed ? "先読み済み" : "先読みなし", stretchTag)
+            }
             engineAudio = g
+            AudioEngineHost.shared.onInterruptionBegan = { [weak self] in
+                guard let self = self, self.viewport.isPlaying else { return }
+                self.pause()
+            }
         } catch {
             engineAudio = nil
             showToast("オーディオエンジンを起動できなかったので、音なしで動かします")
@@ -577,8 +587,6 @@ final class EditorState {
             a.setStretchSize(settings.sharpStretch ? 512 : 1024)
             a.setRate(rate)
             a.begin(chartTime: sec, offsetTotal: offSec)
-            let stretchTag = rate < 1.0 ? "・伸ばした音(\(a.stretchEngine))" : ""
-            viewport.playInfo = String(format: "再生開始の下ごしらえ %.0f ms (%@%@)", a.lastBeginMs, a.lastBeginWarm ? "先読み済み" : "先読みなし", stretchTag)
         } else {
             viewport.useEngine = false
             viewport.playInfo = ""
@@ -1013,7 +1021,9 @@ final class EditorState {
         let eng: GameAudio? = viewport.useEngine ? engineAudio : nil
         let horizon: Double
         if let a = eng {
-            horizon = a.chartTime(atUptime: now + Self.keyLookahead + a.outputLatency)
+            // 同一 AudioEngineHost 上で音楽とキー音が同じ出力遅延を通るため、
+            // 手動 outputLatency 補正なしで「レンダリング時刻」を直接合わせる
+            horizon = a.renderChartTime(atRenderHost: now + Self.keyLookahead)
         } else {
             horizon = viewport.startSec + (now + Self.keyLookahead - viewport.startWall) * rate
         }
@@ -1036,7 +1046,7 @@ final class EditorState {
             let t = keyTimes[i]
             let host: Double
             if let a = eng {
-                host = a.uptime(atChartTime: t) - a.outputLatency
+                host = a.renderHost(atChartTime: t)
             } else {
                 host = viewport.startWall + (t - viewport.startSec) / rate
             }
