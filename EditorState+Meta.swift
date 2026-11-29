@@ -9,7 +9,7 @@ import UIKit
 //   ・More (•••)  … 押した瞬間に mcz を作って、共有シートを出す (「譜面をパッケージ化してエクスポート」)
 //   ・Review      … 押すと左にポップアップメニューが出る (EDIT の More と同じ形式):
 //                     1) ノーツの重なり (該当箇所へジャンプ): 通常ノーツ (tap) 同士の重なり / 近すぎを探して、いちばん早い拍へ飛ぶ
-//                     2) 中継点のタイミングの重なり (一括修正): 各スライド内の seg 重複 beat を 1/4294967296 刻みで後ろへずらす
+//                     2) 中継点のタイミングの重なり (一括修正): 各スライド内の seg 重複 beat を 1/16777216 (2^24) 刻みで後ろへずらす
 //   ・Quit        … 押した瞬間に保存して、エディタを閉じてファイル選択へ戻る
 // 右ボタン列の入れ替わり・名前 (Back / Information / ...) の出方は EDIT と同じ (EditorView.swift の RightPanel)。
 
@@ -53,11 +53,12 @@ extension EditorState {
         }
     }
 
-    /// スライド中継点 (seg) のタイミング重複をずらすときの基準分母 (2^32 = 4294967296)。
-    /// 3 連符など 2^32 を割り切らない分母の拍も、この分母に揃えて元の拍より確実に後ろの格子点へずらす
-    fileprivate static let segShiftDen = 4_294_967_296
+    /// スライド中継点 (seg) のタイミング重複をずらすときの基準分母 (2^24 = 16777216)。
+    /// 本家 Malody の int32 パーサに収まり、かつ小数部の float32 (仮数部 24 bit) でも 1 刻みごとに区別できる最大精度。
+    /// 3 連符など 2^24 を割り切らない分母の拍も、この分母に揃えて元の拍より確実に後ろの格子点へずらす
+    fileprivate static let segShiftDen = 16_777_216
 
-    /// 1/4294967296 拍の格子点 (m + n/4294967296、0 <= n < 4294967296)
+    /// 1/16777216 拍の格子点 (m + n/16777216、0 <= n < 16777216)
     private struct SegGridSlot: Hashable {
         var m: Int
         var n: Int
@@ -97,7 +98,7 @@ extension EditorState {
     /// 全スライドの seg 配列から同一 beat の重複を解消する (純粋なデータ変換。Undo / 保存は呼び出し側で行う)。
     ///   ・スライド始点 ([0,0,1]) との重複はみなさず、seg 配列の要素どうしのみ調べる
     ///   ・隣り合っていない重複 ([2,0,1] → [4,0,1] → [2,0,1] など) や 3 点以上の重複もすべて解消する
-    ///   ・順序が後の要素を、元の beat より厳密に後ろの最初の空き 1/4294967296 格子点へずらす
+    ///   ・順序が後の要素を、元の beat より厳密に後ろの最初の空き 1/16777216 格子点へずらす
     static func deduplicateSegBeats(in notes: inout [Note]) -> (slides: Int, segs: Int) {
         var fixedSlides = 0
         var fixedSegs = 0
@@ -117,7 +118,7 @@ extension EditorState {
             for j in 0..<count {
                 let b = notes[i].segs[j].beat
                 let (nm, nn, nd) = b.normalized
-                // 0 <= nn < nd なので prod = nn * 2^32 < nd * 2^64 が常に成り立ち、dividingFullWidth は桁あふれしない
+                // 0 <= nn < nd なので prod = nn * 2^24 < nd * 2^64 が常に成り立ち、dividingFullWidth は桁あふれしない
                 let prod = UInt(nn).multipliedFullWidth(by: UInt(segShiftDen))
                 let (q, r) = UInt(nd).dividingFullWidth(prod)
 
@@ -130,7 +131,7 @@ extension EditorState {
                     if modifiedSegs == nil {
                         modifiedSegs = notes[i].segs
                     }
-                    // q = floor(nn * 2^32 / nd) なので、(nm, q).next() は元の拍より厳密に大きい最初の 1/2^32 格子点
+                    // q = floor(nn * 2^24 / nd) なので、(nm, q).next() は元の拍より厳密に大きい最初の 1/2^24 格子点
                     let start = SegGridSlot(m: nm, n: Int(q)).next()
                     let free = allocateGridSlot(from: start, parent: &parent, trail: &trail)
                     let shifted = free.beat
@@ -150,7 +151,7 @@ extension EditorState {
     }
 
     /// Review → 中継点のタイミングの重なり (一括修正):
-    /// 譜面全体の全スライドで、同一スライド内の seg 配列に同じ beat があれば後の要素を 1/4294967296 刻みで後ろへずらす。
+    /// 譜面全体の全スライドで、同一スライド内の seg 配列に同じ beat があれば後の要素を 1/16777216 (2^24) 刻みで後ろへずらす。
     /// 重複が 0 件なら「0 issue found」を出し、1 件以上直したら Undo を積んで件数をトースト表示する
     func reviewFixDuplicateSegBeats() {
         var updatedNotes = chart.notes
