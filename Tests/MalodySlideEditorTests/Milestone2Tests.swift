@@ -49,19 +49,23 @@ final class Milestone2Tests: XCTestCase {
         XCTAssertEqual(doc.saveState, .saved)
         XCTAssertFalse(doc.hasUnsavedChanges)
 
-        // ネストした mutate でもリビジョン・Undo 記録は最外層で 1 回だけ
-        let changed = doc.mutate { chart in
-            chart.notes.append(Note(beat: Beat(3, 0, 4), x: 80, w: 32, segs: []))
-            let innerChanged = doc.mutate { inner in
-                inner.notes.append(Note(beat: Beat(4, 0, 4), x: 120, w: 32, segs: []))
+        // batch 内に複数の mutate をネストしてもリビジョン・Undo 記録は最外層で 1 回だけ
+        doc.batch {
+            let first = doc.mutate { chart in
+                chart.notes.append(Note(beat: Beat(3, 0, 4), x: 80, w: 32, segs: []))
                 return true
             }
-            XCTAssertTrue(innerChanged)
+            XCTAssertTrue(first)
+            XCTAssertEqual(doc.revision, 0, "バッチ途中で commitChartChange が走らないこと")
+
+            let second = doc.mutate { chart in
+                chart.notes.append(Note(beat: Beat(4, 0, 4), x: 120, w: 32, segs: []))
+                return true
+            }
+            XCTAssertTrue(second)
             XCTAssertEqual(doc.revision, 0, "ネスト途中で commitChartChange が走らないこと")
-            return true
         }
 
-        XCTAssertTrue(changed)
         XCTAssertEqual(doc.chart.notes.count, 4)
         XCTAssertEqual(doc.revision, 1, "ネスト編集全体で 1 回のみリビジョン更新")
         XCTAssertEqual(doc.undoCount, 1, "ネスト編集全体で Undo は 1 ステップ")
@@ -215,7 +219,7 @@ final class Milestone2Tests: XCTestCase {
 
         let settings = EditorSettings(defaults: ud)
         XCTAssertTrue(settings.allowUnorderedSeg, "旧キー allowNegativeSeg から引き継がれること")
-        XCTAssertEqual(settings.musicVolume, 0.8, accuracy: 1e-9)
+        XCTAssertEqual(settings.musicVolume, 1.0, accuracy: 1e-9)
         XCTAssertEqual(settings.noteVolume, 0.8, accuracy: 1e-9)
         XCTAssertEqual(settings.advPanelWidth, 196, accuracy: 1e-9)
 

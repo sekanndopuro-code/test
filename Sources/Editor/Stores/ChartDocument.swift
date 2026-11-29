@@ -123,11 +123,11 @@ final class ChartDocument {
 
     // MARK: - バッチ編集トランザクション
 
-    /// 譜面をまとめて編集するトランザクション。
-    /// - `body` が `true` を返したときだけ変更ありとみなす (`false` なら Undo を積んだ場合も取り消す)。
-    /// - ネストして呼ばれても最外層の終了時に 1 回だけ `commitChartChange()` を実行する。
+    /// 複数の譜面編集処理 (`mutate` を呼ぶヘルパー群など) を 1 つの Undo / 保存トランザクションにまとめる。
+    /// ネストして呼ばれても最外層の終了時に 1 回だけ `commitChartChange()` を実行し、
+    /// 変更が無ければ積んだ Undo も自動で取り消す。
     @discardableResult
-    func mutate(recordUndo: Bool = true, _ body: (inout ChartData) -> Bool) -> Bool {
+    func batch<T>(recordUndo: Bool = true, _ body: () -> T) -> T {
         let isOuter = (mutationDepth == 0)
         if isOuter {
             mutationDirty = false
@@ -138,8 +138,7 @@ final class ChartDocument {
             }
         }
         mutationDepth += 1
-        let changed = body(&chart)
-        if changed { mutationDirty = true }
+        let result = body()
         mutationDepth -= 1
 
         if isOuter {
@@ -151,7 +150,18 @@ final class ChartDocument {
             mutationDirty = false
             mutationUndoPushed = false
         }
-        return changed
+        return result
+    }
+
+    /// 譜面を編集するトランザクション (`body` が `true` を返したときだけ変更ありとみなす)。
+    /// `batch` の内側から複数回呼んでも `&chart` の排他アクセスが競合せず、最外層で 1 回だけ確定される。
+    @discardableResult
+    func mutate(recordUndo: Bool = true, _ body: (inout ChartData) -> Bool) -> Bool {
+        batch(recordUndo: recordUndo) {
+            let changed = body(&chart)
+            if changed { mutationDirty = true }
+            return changed
+        }
     }
 
     /// 譜面の変更を確定する (TimeMap 再構築・総尺無効化・リビジョン更新・コールバック通知・自動保存予約)
