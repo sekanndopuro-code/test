@@ -50,16 +50,6 @@ struct SlideDraft {
     let noteID: NoteID = NoteIDGen.next()
 }
 
-/// 配置前のプレビュー表示用
-struct Ghost {
-    var tool: EditTool
-    var beat: Beat
-    var x: Int
-    var w: Int
-    var endBeat: Beat? = nil
-    var endX: Int? = nil
-}
-
 /// FX 表示 (擬似テストプレイ) 用の「拍 → 表示位置」の写像。
 /// テストプレイと同じく、ノーツの画面の高さは「表示位置 P(t) − 今の表示位置 P(now)」(秒) で決まる (Effects.swift の `EffectMap`)。
 /// 秒 → ピクセルの倍率は `spbRef` (最初の BPM の 1 拍の秒数) で決める。
@@ -158,7 +148,6 @@ final class EditorState: ObservableObject {
     @Published var tool: EditTool = .unselected {
         didSet {
             if tool == oldValue { return }
-            ghost = nil
             if oldValue == .slide { slideDraft = nil }      // Slide ツールを離れたら、作成中のスライドは終わり (置いた seg は残る)
             // Remove に切り替えたら選択は解除する (タップで消すツールなので、赤いノーツが残ると紛らわしい)。
             // 未選択 / Time range / Slide modify では選択を残す (パン・ズームしてからコピー・貼り付け・変換できるように)
@@ -197,14 +186,17 @@ final class EditorState: ObservableObject {
     @Published var advOpen = false                   // Adv. メニューを開いているか (開くとレーンが右端を固定したまま左から縮む)
     @Published var pluginRunning = false             // プラグインを実行中か
     @Published var pluginLog = ""                    // 直近の実行で print() された内容
-    @Published var pluginDialog: PluginDialog? = nil // プラグインが出した ShowMessage / GetUserInput の表示 (出ている間、プラグインは待っている)
+    @Published var pluginDialog: PluginDialog? = nil { // プラグインが出した ShowMessage / GetUserInput の表示 (出ている間、プラグインは待っている)
+        didSet {
+            if oldValue !== pluginDialog { oldValue?.finish(nil) }
+        }
+    }
     var pluginBridge: PluginBridge? = nil
     // 操作型プラグイン (PluginType 2。例: GizaSlide)
     @Published var activePluginID: String? = nil     // アクティブな操作型プラグイン (Adv. メニューの行に ON と出る)
     @Published var pluginSprites: [PluginSprite] = [] // プラグインが AddSprite でレーンの上に出している画像
     var pluginSession: PluginSession? = nil
     var pluginDragStarted = false                    // いまのタッチで、OnDragStart を呼んだか
-    @Published var ghost: Ghost? = nil
     @Published var toast: String? = nil
     @Published var saveStatus = "保存済み"
     /// Malody など、このエディタ以外がファイルを書き換えたことが分かったとき true。EditorView の確認ダイアログが開く
@@ -538,6 +530,7 @@ final class EditorState: ObservableObject {
 
     private var undoStack: [Snapshot] = []
     private var redoStack: [Snapshot] = []
+    private var lifecycleObservers: [NSObjectProtocol] = []
 
     init(chart: ChartData, mcURL: URL, mcName: String, song: SongPCM?,
          oggData: Data?, oggFileName: String, bgData: Data?, bgFileName: String) {
@@ -619,24 +612,32 @@ final class EditorState: ObservableObject {
         if ignoredBeatCount > 0 {
             showToast("異常に遠い位置の点が\(ignoredBeatCount)個あります(曲の長さの計算から除外)")
         }
-        NotificationCenter.default.addObserver(
-            forName: UIApplication.willResignActiveNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            self?.saveNow()
-        }
-        // アプリに戻ってきたとき: 裏にいる間に Malody などが mc を書き換えていないか調べる
-        NotificationCenter.default.addObserver(
-            forName: UIApplication.didBecomeActiveNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            self?.checkExternalChange()
-        }
+        lifecycleObservers = [
+            NotificationCenter.default.addObserver(
+                forName: UIApplication.willResignActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                self?.saveNow()
+            },
+            // アプリに戻ってきたとき: 裏にいる間に Malody などが mc を書き換えていないか調べる
+            NotificationCenter.default.addObserver(
+                forName: UIApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                self?.checkExternalChange()
+            }
+        ]
     }
 
     deinit {
+        for o in lifecycleObservers { NotificationCenter.default.removeObserver(o) }
+        lifecycleObservers.removeAll()
+        saveWork?.cancel()
+        toastWork?.cancel()
+        warmWork?.cancel()
+        holdWork?.cancel()
         frameLink?.stop()
         engineAudio?.shutdown()
         pluginBridge?.cancel.cancel()
@@ -1148,8 +1149,8 @@ final class EditorState: ObservableObject {
             let r = EditorState.writeChart(snapshot, name: name, url: url, baseline: base)
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                if r.conflict { self.noteDiskConflict() }
                 guard self.saveGeneration == gen else { return }
+                if r.conflict { self.noteDiskConflict() }
                 self.saveStatus = r.status
             }
         }
@@ -1176,13 +1177,13 @@ final class EditorState: ObservableObject {
         do {
             let data = try chart.serialized()
             let dir = appFolder()
-            try? data.write(to: dir.appendingPathComponent(name))
+            try? data.write(to: dir.appendingPathComponent(name), options: .atomic)
             if let base = baseline.get(), let now = try? Data(contentsOf: url), now != base {
-                try? data.write(to: dir.appendingPathComponent(copyName(name, "editor")))
+                try? data.write(to: dir.appendingPathComponent(copyName(name, "editor")), options: .atomic)
                 return ("外部で変更あり(上書きせず)", true)
             }
             do {
-                try data.write(to: url)
+                try data.write(to: url, options: .atomic)
                 baseline.set(data)
                 return ("保存済み", false)
             } catch {
@@ -1265,7 +1266,6 @@ final class EditorState: ObservableObject {
         modifySlideID = nil
         modifySegIndex = nil
         slideDraft = nil
-        ghost = nil
         rangeStart = nil
         rangeEnd = nil
         lassoPoints = []
@@ -1281,7 +1281,7 @@ final class EditorState: ObservableObject {
     /// ダイアログ「Malody側の内容を読み込む」: このエディタの内容は <mc名>_editor_copy.mc に残してから、ファイルの内容を読み込む
     func resolveConflictLoadDisk() {
         if let mine = try? chart.serialized() {
-            try? mine.write(to: Self.appFolder().appendingPathComponent(Self.copyName(mcName, "editor")))
+            try? mine.write(to: Self.appFolder().appendingPathComponent(Self.copyName(mcName, "editor")), options: .atomic)
         }
         guard let d = try? Data(contentsOf: mcURL) else {
             showToast("ファイルを読み込めませんでした")
@@ -1295,9 +1295,14 @@ final class EditorState: ObservableObject {
     /// ダイアログ「このエディタの内容で上書き」: ファイルの今の内容を <mc名>_malody_copy.mc に残してから、このエディタの内容で上書きする
     func resolveConflictOverwrite() {
         diskConflict = false
-        if let d = try? Data(contentsOf: mcURL) {
-            try? d.write(to: Self.appFolder().appendingPathComponent(Self.copyName(mcName, "malody")))
-            baseline.set(d)                       // 「今のファイルの内容を承知で上書きする」
+        let url = mcURL
+        let name = mcName
+        let base = baseline
+        EditorState.saveQueue.sync {
+            if let d = try? Data(contentsOf: url) {
+                try? d.write(to: Self.appFolder().appendingPathComponent(Self.copyName(name, "malody")), options: .atomic)
+                base.set(d)                       // 「今のファイルの内容を承知で上書きする」
+            }
         }
         saveNow()
         if saveStatus == "保存済み" {

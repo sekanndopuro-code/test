@@ -57,11 +57,9 @@ extension EditorState {
     func leaveEdit() {
         advOpen = false
         stopInteractivePlugin()
-        if tool == .plugin { tool = .unselected }
         editing = false
         tool = .unselected
         selectedIDs = []
-        ghost = nil
         popup = .none
     }
 }

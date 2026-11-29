@@ -1,15 +1,18 @@
 import Foundation
 import Compression
 
-/// mcz(=zip) を読むだけの最小 ZIP リーダ。ZipWriter の逆。
-/// 無圧縮 (stored) と deflate に対応。ZIP64 / パスワード付きには対応しない。
-/// 大きさ・位置は、ファイルの先頭ではなく末尾の「セントラルディレクトリ」から読む
-/// (データ記述子つきの zip でも、サイズが正しく取れる)。
+/// mcz / プラグイン zip を読むネイティブ ZIP リーダ。
+/// 無圧縮 (stored) と deflate (method 8) に対応。ZIP64 / パスワード付きには対応しない。
+/// 大きさ・位置はセントラルディレクトリから読み、展開時のサイズ上限チェックと CRC-32 検証を行う。
 struct ZipReader {
+    /// 1 エントリあたりの既定最大展開サイズ (128 MB。Zip Bomb による即時 OOM を防ぐ)
+    static let defaultMaxEntrySize = 128 * 1024 * 1024
+
     struct Entry {
         let name: String            // zip の中のパス (/ 区切り。フォルダは末尾が /)
         let flags: Int
         let method: Int             // 0 = stored / 8 = deflate
+        let crc32: UInt32
         let compressedSize: Int
         let size: Int
         let localOffset: Int
@@ -17,20 +20,24 @@ struct ZipReader {
         var isDirectory: Bool { name.hasSuffix("/") }
     }
 
-    enum ZipError: LocalizedError {
+    enum ZipError: LocalizedError, Equatable {
         case notZip
         case zip64
         case encrypted
         case unsupportedMethod(Int)
+        case tooLarge(Int)
+        case checksumMismatch
         case broken
 
         var errorDescription: String? {
             switch self {
             case .notZip: return "zip (mcz) として読めませんでした"
-            case .zip64: return "ZIP64 形式の mcz には対応していません"
-            case .encrypted: return "パスワード付きの mcz には対応していません"
+            case .zip64: return "ZIP64 形式の zip には対応していません"
+            case .encrypted: return "パスワード付きの zip には対応していません"
             case .unsupportedMethod(let m): return "未対応の圧縮方式です (method \(m))"
-            case .broken: return "mcz の中身が壊れています"
+            case .tooLarge(let limit): return "展開後のサイズが大きすぎます (上限 \(limit / (1024 * 1024)) MB)"
+            case .checksumMismatch: return "zip の中身が壊れています (CRC が一致しません)"
+            case .broken: return "zip の中身が壊れています"
             }
         }
     }
@@ -59,54 +66,65 @@ struct ZipReader {
         guard eocd >= 0 else { throw ZipError.notZip }
 
         let total = Self.u16(d, eocd + 10)
-        let cdOffset = Self.u32(d, eocd + 16)
+        let cdOffset = Int(Self.u32(d, eocd + 16))
         if total == 0xFFFF || cdOffset == 0xFFFFFFFF { throw ZipError.zip64 }
 
         var list: [Entry] = []
+        list.reserveCapacity(total)
         var p = cdOffset
         for _ in 0..<total {
             guard p + 46 <= n, Self.u32(d, p) == 0x02014b50 else { throw ZipError.broken }
             let flags = Self.u16(d, p + 8)
             let method = Self.u16(d, p + 10)
-            let csize = Self.u32(d, p + 20)
-            let usize = Self.u32(d, p + 24)
+            let crc = Self.u32(d, p + 16)
+            let csize32 = Self.u32(d, p + 20)
+            let usize32 = Self.u32(d, p + 24)
             let nameLen = Self.u16(d, p + 28)
             let extraLen = Self.u16(d, p + 30)
             let commentLen = Self.u16(d, p + 32)
-            let localOffset = Self.u32(d, p + 42)
+            let localOffset32 = Self.u32(d, p + 42)
             guard p + 46 + nameLen <= n else { throw ZipError.broken }
-            if csize == 0xFFFFFFFF || usize == 0xFFFFFFFF || localOffset == 0xFFFFFFFF {
+            if csize32 == 0xFFFFFFFF || usize32 == 0xFFFFFFFF || localOffset32 == 0xFFFFFFFF {
                 throw ZipError.zip64
             }
             let nameData = d.subdata(in: (p + 46)..<(p + 46 + nameLen))
             list.append(Entry(name: Self.decodeName(nameData),
-                              flags: flags, method: method,
-                              compressedSize: csize, size: usize,
-                              localOffset: localOffset))
+                              flags: flags, method: method, crc32: crc,
+                              compressedSize: Int(csize32), size: Int(usize32),
+                              localOffset: Int(localOffset32)))
             p += 46 + nameLen + extraLen + commentLen
         }
         self.entries = list
     }
 
-    /// 1 ファイルぶんの中身を取り出す
-    func extract(_ e: Entry) throws -> Data {
+    /// 1 ファイルぶんの中身を取り出す (サイズ上限と CRC-32 を検証)
+    func extract(_ e: Entry, maxSize: Int = defaultMaxEntrySize) throws -> Data {
         if e.flags & 1 != 0 { throw ZipError.encrypted }
+        guard e.size >= 0, e.compressedSize >= 0 else { throw ZipError.broken }
+        if e.size > maxSize { throw ZipError.tooLarge(maxSize) }
         let n = data.count
         let lo = e.localOffset
-        guard lo + 30 <= n, Self.u32(data, lo) == 0x04034b50 else { throw ZipError.broken }
+        guard lo >= 0, lo + 30 <= n, Self.u32(data, lo) == 0x04034b50 else { throw ZipError.broken }
         // ローカルヘッダの名前・extra の長さは、セントラルディレクトリのものと違うことがあるので、ここで読み直す
         let start = lo + 30 + Self.u16(data, lo + 26) + Self.u16(data, lo + 28)
-        guard start + e.compressedSize <= n else { throw ZipError.broken }
-        if e.compressedSize == 0 && e.size == 0 { return Data() }
-        let raw = data.subdata(in: start..<(start + e.compressedSize))
-        switch e.method {
-        case 0:
-            return raw
-        case 8:
-            return try Self.inflate(raw, expectedSize: e.size)
-        default:
-            throw ZipError.unsupportedMethod(e.method)
+        guard start >= 0, start <= n, e.compressedSize <= n - start else { throw ZipError.broken }
+        let out: Data
+        if e.compressedSize == 0 && e.size == 0 {
+            out = Data()
+        } else {
+            let raw = data.subdata(in: start..<(start + e.compressedSize))
+            switch e.method {
+            case 0:
+                guard raw.count == e.size else { throw ZipError.broken }
+                out = raw
+            case 8:
+                out = try Self.inflate(raw, expectedSize: e.size)
+            default:
+                throw ZipError.unsupportedMethod(e.method)
+            }
         }
+        guard CRC32.checksum(out) == e.crc32 else { throw ZipError.checksumMismatch }
+        return out
     }
 
     // MARK: - 内部
@@ -138,8 +156,11 @@ struct ZipReader {
         return Int(d[o]) | (Int(d[o + 1]) << 8)
     }
 
-    private static func u32(_ d: Data, _ o: Int) -> Int {
+    private static func u32(_ d: Data, _ o: Int) -> UInt32 {
         guard o >= 0, o + 4 <= d.count else { return 0 }
-        return Int(d[o]) | (Int(d[o + 1]) << 8) | (Int(d[o + 2]) << 16) | (Int(d[o + 3]) << 24)
+        return UInt32(d[o])
+            | (UInt32(d[o + 1]) << 8)
+            | (UInt32(d[o + 2]) << 16)
+            | (UInt32(d[o + 3]) << 24)
     }
 }

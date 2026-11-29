@@ -67,16 +67,13 @@ final class SongPCM: @unchecked Sendable {
         let isOgg = data.count >= 4 && data.starts(with: [0x4F, 0x67, 0x67, 0x53])      // "OggS"
         var firstError: Error? = nil
 
-        #if HAVE_STB_VORBIS
         if isOgg {
             do {
-                let s = try decodeWithStbVorbis(data, t0: t0)
-                return s
+                return try decodeWithStbVorbis(data, t0: t0)
             } catch {
-                firstError = error          // stb_vorbis が読めない ogg (Opus など) は、下の方法も試す
+                firstError = error          // stb_vorbis が読めない ogg (Opus など) は AVAudioFile も試す
             }
         }
-        #endif
 
         do {
             return try decodeWithFileSources(data, fileName: fileName, isOgg: isOgg, t0: t0)
@@ -85,7 +82,6 @@ final class SongPCM: @unchecked Sendable {
         }
     }
 
-    #if HAVE_STB_VORBIS
     private static func decodeWithStbVorbis(_ data: Data, t0: Double) throws -> SongPCM {
         guard data.count > 0, data.count < Int(Int32.max) else {
             throw AudioLoadError(text: "oggのサイズが不正です")
@@ -113,34 +109,19 @@ final class SongPCM: @unchecked Sendable {
         let info = String(format: "stb_vorbis で展開 (%d Hz・%dch・%.0f ms)", rate, channels, ms)
         return SongPCM(left: left, right: r, frames: Int(frames), sampleRate: Double(rate), info: info)
     }
-    #endif
 
-    /// 従来の読み方 (ファイルを経由する): ogg は自前の Swift デコーダー、それ以外は AVAudioFile。
-    /// ipa では ogg 以外の曲か、stb_vorbis が読めなかった曲のときだけ通る
+    /// AVAudioFile 経由での展開 (mp3 / wav / m4a や stb_vorbis 非対応コンテナ用)
     private static func decodeWithFileSources(_ data: Data, fileName: String, isOgg: Bool, t0: Double) throws -> SongPCM {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("songdecode", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let ext0 = (fileName as NSString).pathExtension.lowercased()
         let ext = ext0.isEmpty ? (isOgg ? "ogg" : "dat") : ext0
-        let url = dir.appendingPathComponent("source.\(ext)")
+        let url = dir.appendingPathComponent("\(UUID().uuidString).\(ext)")
         try data.write(to: url, options: .atomic)
         defer { try? FileManager.default.removeItem(at: url) }
 
-        var firstError: Error? = nil
-        if isOgg {
-            do {
-                let src = try OggPCMSource(url: url)
-                return try drain(src, label: "自前のoggデコーダー", t0: t0)
-            } catch {
-                firstError = error
-            }
-        }
-        do {
-            let src = try FilePCMSource(url: url)
-            return try drain(src, label: "AVAudioFile", t0: t0)
-        } catch {
-            throw firstError ?? error
-        }
+        let src = try FilePCMSource(url: url)
+        return try drain(src, label: "AVAudioFile", t0: t0)
     }
 
     /// PCMSource を最後まで読んで、1 つの SongPCM にする (長さがわからないので、足りなくなったら増やしながら)

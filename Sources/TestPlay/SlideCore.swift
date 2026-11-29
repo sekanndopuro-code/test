@@ -98,7 +98,6 @@ final class SlideNote {
     // 見た目 (P 空間。SlideChart が埋める)
     var pStart = 0.0
     var pEnd = 0.0
-    var segDeltaP: [Double] = []    // 各 seg 点の「前の点からの P の差」(先頭の点は pStart から)
     var segP: [Double] = []         // 各 seg 点の P (絶対)
     var pMonotone = true            // pStart → seg の P が増え続ける (描く範囲を二分探索できる)
     var judgedSeg: [Bool] = []      // seg ごと: 触れる判定が追う経路の区間か (false = 戻る区間・同じ時刻の区間。見た目だけで、保持しても消費されない)
@@ -405,14 +404,12 @@ final class SlideChart {
             a.element.startMs != b.element.startMs ? a.element.startMs < b.element.startMs : a.offset < b.offset
         }.map { $0.element }
 
-        // ---- ノーツの P_start / P_end / seg 点ごとの P の差 (§9.5) ----
+        // ---- ノーツの P_start / P_end / seg 点ごとの P (§9.5) ----
         for n in notes {
             n.pStart = pStatic(n.startMs)
             n.pEnd = pStatic(n.endMs)
             var prev = n.pStart
-            var d: [Double] = []
             var ps: [Double] = []
-            d.reserveCapacity(n.segRel.count)
             ps.reserveCapacity(n.segRel.count)
             var mono = true
             var prefixMax = Int.min
@@ -421,7 +418,6 @@ final class SlideChart {
             judged.reserveCapacity(n.segRel.count)
             for (idx, r) in n.segRel.enumerated() {
                 let p = pStatic(n.startMs + r)
-                d.append(p - prev)
                 ps.append(p)
                 if p < prev { mono = false }
                 // 触れる判定が追う経路 (trajectoryX) は「それまでの最大より後ろへ進む seg」だけ。
@@ -432,7 +428,6 @@ final class SlideChart {
                 prefixMax = max(prefixMax, r)
                 prev = p
             }
-            n.segDeltaP = d
             n.segP = ps
             n.pMonotone = mono
             n.judgedSeg = judged

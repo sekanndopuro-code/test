@@ -17,9 +17,12 @@ struct MCZUnpacked: Identifiable {
 }
 
 enum MCZImporter {
+    private static let maxTotalBytes = 256 * 1024 * 1024   // 累計展開サイズ上限 (256 MB)
+    private static let maxFileCount = 1_000                // 展開ファイル数上限
+
     /// mcz (zip) を展開して、アプリ内の新しいフォルダに全部書き出す。
     /// - すでに同じ名前のフォルダがあるときは「名前 2」「名前 3」… にする (前に編集した mc を上書きしないため)
-    /// - zip の中のフォルダ階層は取り除いて、ファイルを 1 つのフォルダに並べる (同じ名前のファイルは最初の 1 つだけ)
+    /// - zip の中のフォルダ階層は取り除いて、ファイルを 1 つのフォルダに並べる (大文字小文字を区別せず、同じ名前は最初の 1 つだけ)
     /// - `__MACOSX` や `._` で始まるファイルは無視する
     static func unpack(data: Data, mczName: String) throws -> MCZUnpacked {
         let zip = try ZipReader(data: data)
@@ -33,17 +36,26 @@ enum MCZImporter {
         try fm.createDirectory(at: folder, withIntermediateDirectories: false)
 
         var names: [String] = []
-        var mcBytes: [String: Data] = [:]
+        var seenLower = Set<String>()
+        var chartLabels: [(name: String, label: String)] = []
+        var totalBytes = 0
         do {
             for e in zip.entries where !e.isDirectory {
                 let parts = e.name.split(whereSeparator: { $0 == "/" || $0 == "\\" }).map { String($0) }
                 guard let leaf = parts.last, !leaf.isEmpty, leaf != ".", leaf != ".." else { continue }
                 if parts.contains("__MACOSX") || leaf.hasPrefix("._") || leaf == ".DS_Store" { continue }
-                if names.contains(leaf) { continue }
-                let bytes = try zip.extract(e)
+                let lower = leaf.lowercased()
+                if !seenLower.insert(lower).inserted { continue }
+                if names.count >= maxFileCount { throw ZipReader.ZipError.broken }
+                let remaining = maxTotalBytes - totalBytes
+                if remaining <= 0 || e.size > remaining { throw ZipReader.ZipError.tooLarge(maxTotalBytes) }
+                let bytes = try zip.extract(e, maxSize: remaining)
+                totalBytes += bytes.count
                 try bytes.write(to: folder.appendingPathComponent(leaf), options: .atomic)
                 names.append(leaf)
-                if (leaf as NSString).pathExtension.lowercased() == "mc" { mcBytes[leaf] = bytes }
+                if (leaf as NSString).pathExtension.lowercased() == "mc" {
+                    chartLabels.append((name: leaf, label: label(of: bytes)))
+                }
             }
         } catch {
             try? fm.removeItem(at: folder)      // 途中で失敗したら、書きかけのフォルダは残さない
@@ -51,9 +63,9 @@ enum MCZImporter {
         }
 
         names.sort { $0.localizedStandardCompare($1) == .orderedAscending }
-        let charts = mcBytes.keys
-            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-            .map { MCZUnpacked.ChartFile(name: $0, label: label(of: mcBytes[$0] ?? Data())) }
+        let charts = chartLabels
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            .map { MCZUnpacked.ChartFile(name: $0.name, label: $0.label) }
         return MCZUnpacked(folder: folder, fileNames: names, charts: charts)
     }
 

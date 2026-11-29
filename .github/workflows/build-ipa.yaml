@@ -1,15 +1,10 @@
-# MalodySlideEditor を GitHub の Mac で自動ビルドして、SideStore 用の ipa を作る設定ファイルです。
-# 場所: リポジトリの  .github/workflows/build-ipa.yml
+# MalodySlideEditor を GitHub の Mac で自動テスト＆ビルドして、SideStore 用の ipa を作る設定ファイルです。
+# 場所: リポジトリの .github/workflows/build-ipa.yaml
 #
 # 動くタイミング:
-#   1) main ブランチに変更を保存(Commit)したとき  2) Actions タブの「Run workflow」ボタンを押したとき
+#   1) main ブランチに変更を保存 (Commit) したとき  2) Actions タブの「Run workflow」ボタンを押したとき
 # 結果:
-#   リポジトリの Releases に「latest」が作られ、その中に MalodySlideEditor.ipa が入ります。
-#   (おまけ) 同じ Releases に MalodySlideEditor-simulator.zip も入ります。これは iPhone シミュレータ用で、
-#   https://appetize.io/upload にアップロードすると、ブラウザの中で iPhone として動かして見た目を確かめられます。
-#
-# ビルドの流れ: Rubber Band を取得 → アイコン用意 → XcodeGen で .xcodeproj を作る → xcodebuild archive → ipa にまとめる
-# アプリの設定 (Info.plist・アイコン・文書タイプなど) は、すべてリポジトリ直下の project.yml に書いてあります。
+#   リポジトリの Releases に「latest」が作られ、MalodySlideEditor.ipa と MalodySlideEditor-simulator.zip が入ります。
 
 name: ipaを作る
 
@@ -67,7 +62,32 @@ jobs:
           xcodegen generate
           ls -la MalodySlideEditor.xcodeproj Generated
 
-      # Package.swift (Playgrounds 用) は読まれないよう、-project を明示している。
+      - name: 単体テストを実行する (iOS Simulator)
+        run: |
+          set -o pipefail
+          SIM_ID=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          d = json.load(sys.stdin)["devices"]
+          for rt in sorted(d.keys(), reverse=True):
+              if "iOS" not in rt:
+                  continue
+              for dev in d[rt]:
+                  if dev.get("isAvailable") and "iPhone" in dev.get("name", ""):
+                      print(dev["udid"])
+                      sys.exit(0)
+          sys.exit(1)
+          ')
+          echo "Using simulator: $SIM_ID"
+          xcodebuild test \
+            -project MalodySlideEditor.xcodeproj \
+            -scheme MalodySlideEditor \
+            -destination "platform=iOS Simulator,id=$SIM_ID" \
+            -derivedDataPath build/test \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            2>&1 | tee test.log
+
       - name: ビルド (署名なし)
         run: |
           set -o pipefail
@@ -82,7 +102,6 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             2>&1 | tee build.log
 
-      # archive の中に、アイコン入りの本物の .app ができている。それを Payload に入れて zip するだけ。
       - name: .app を ipa にまとめる
         run: |
           APP=build/MalodySlideEditor.xcarchive/Products/Applications/MalodySlideEditor.app
@@ -102,7 +121,6 @@ jobs:
           ls -lh MalodySlideEditor.ipa
 
       # Appetize (ブラウザで動く iPhone シミュレータ) 用のビルド。実機用の ipa とは別物で、署名も要らない。
-      # ここが失敗しても ipa は作られる (continue-on-error)。失敗したときは、このステップのログに出る「error の行」を Claude に貼ってください。
       - name: iPhone シミュレータ用にもビルド (Appetize 確認用)
         continue-on-error: true
         run: |
@@ -132,7 +150,6 @@ jobs:
             exit 1
           fi
           rm -f MalodySlideEditor-simulator.zip
-          # Appetize は「.app を 1 つ入れた zip」を受け取る (.app が zip の一番上にある形)
           ditto -c -k --keepParent "$APP" MalodySlideEditor-simulator.zip
           ls -lh MalodySlideEditor-simulator.zip
 
@@ -141,7 +158,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           FILES="MalodySlideEditor.ipa"
-          # シミュレータ用の zip (Appetize 確認用) が作れていれば、いっしょに載せる
           if [ -f MalodySlideEditor-simulator.zip ]; then
             FILES="$FILES MalodySlideEditor-simulator.zip"
           fi
@@ -157,11 +173,16 @@ jobs:
           name: MalodySlideEditor-ipa
           path: MalodySlideEditor.ipa
 
-      # 失敗したときだけ動く。ここに出る文章を、そのままコピーして Claude に貼ってください
       - name: 失敗したときの要点
         if: failure()
         run: |
-          echo "=== error の行 ==="
-          grep -n "error:" build.log | head -40 || true
-          echo "=== ログの最後 40 行 ==="
-          tail -40 build.log || true
+          if [ -f test.log ]; then
+            echo "=== test.log のエラー ==="
+            grep -n -E "error:|Test Case .* failed" test.log | head -50 || true
+            tail -40 test.log || true
+          fi
+          if [ -f build.log ]; then
+            echo "=== build.log のエラー ==="
+            grep -n "error:" build.log | head -40 || true
+            tail -40 build.log || true
+          fi

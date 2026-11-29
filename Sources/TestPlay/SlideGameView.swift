@@ -522,15 +522,11 @@ final class GameView: UIView {
 
     func pause() {
         guard running else { return }
-        let tStart = uptime()
-        pausedT = chartTime(at: tStart)
+        pausedT = chartTime(at: uptime())
         running = false
         link?.isPaused = true
         engine.releaseAllTouches()
-        let tAudio = uptime()
         audio?.halt()
-        let tEnd = uptime()
-        session.pauseInfo = String(format: "pause処理 %.1f ms (うち音声停止 %.1f ms)", (tEnd - tStart) * 1000, (tEnd - tAudio) * 1000)
         session.paused = true
     }
 

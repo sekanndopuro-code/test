@@ -48,17 +48,19 @@ extension EditorState {
         }
     }
 
-    /// 実行中のプラグインを止める (Lua のループの途中で止まる。ダイアログを出して待っているときは、閉じて再開する)
+    /// 実行中のプラグインを止める (Lua のループの途中で止まる。ダイアログやピッカーを出して待っているときは、閉じて再開する)
     func stopPlugin() {
         pluginBridge?.cancel.cancel()
         resolvePluginDialog(nil)
+        PluginFilePicker.cancelActive()
+        PluginPhotoPicker.cancelActive()
     }
 
     /// プラグインのダイアログに答える (OK / キャンセル)。nil = キャンセル
     func resolvePluginDialog(_ text: String?) {
         guard let d = pluginDialog else { return }
-        pluginDialog = nil
         d.finish(text)
+        pluginDialog = nil
     }
 
     // MARK: - 「順番に選択」(Order ボタン)

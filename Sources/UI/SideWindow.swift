@@ -383,7 +383,7 @@ private struct BPMWindowContent: View {
     let compact: Bool
     @Environment(\.designScale) private var designScale
     @Environment(\.editorCompact) private var phoneCompact
-    @State private var selected = 0
+    @State private var selectedID: UUID?
     @State private var beatText: String
     @State private var bpmText: String
 
@@ -392,6 +392,7 @@ private struct BPMWindowContent: View {
         self.compact = compact
         // 開いた最初のフレームから値が入っているように、onAppear ではなくここで決める
         self._beatText = State(initialValue: state.snapBeat(state.currentBeat()).label)
+        self._selectedID = State(initialValue: state.chart.times.first?.id)
         let first = state.chart.times.first.map { String(format: "%.3f", $0.bpm) } ?? ""
         self._bpmText = State(initialValue: first)
     }
@@ -405,19 +406,19 @@ private struct BPMWindowContent: View {
 
             ScrollView {
                 VStack(spacing: 0) {
-                    ForEach(Array(state.chart.times.enumerated()), id: \.offset) { entry in
-                        SideListRow(selected: entry.offset == selected, action: {
-                            selected = entry.offset
-                            beatText = entry.element.beat.label
-                            bpmText = String(format: "%.3f", entry.element.bpm)
+                    ForEach(state.chart.times) { tp in
+                        SideListRow(selected: tp.id == selectedID, action: {
+                            selectedID = tp.id
+                            beatText = tp.beat.label
+                            bpmText = String(format: "%.3f", tp.bpm)
                         }) {
                             // 本家: 値 (BPM) の中心は、行の左端から 225.6pt。Beat は行の左端から 16.5pt
                             HStack(spacing: 0) {
-                                Text(entry.element.beat.label)
+                                Text(tp.beat.label)
                                     .lineLimit(1)
                                     .fixedSize()
                                     .frame(width: 57, alignment: .leading)
-                                Text(String(format: "%.3f", entry.element.bpm))
+                                Text(String(format: "%.3f", tp.bpm))
                                     .frame(maxWidth: .infinity)
                             }
                         }
@@ -443,13 +444,20 @@ private struct BPMWindowContent: View {
                     SideButton(title: "Add") {
                         if let b = Beat.parse(beatText), let v = Double(bpmText) {
                             state.addOrReplaceBPM(beat: b, bpm: v)
+                            if let added = state.chart.times.first(where: { $0.beat == b }) {
+                                selectedID = added.id
+                            }
                         } else {
                             state.showToast("Beat か BPM の形式が不正です")
                         }
                     }
                     SideButton(title: "Remove") {
-                        state.removeBPM(at: selected)
-                        selected = 0
+                        if let sid = selectedID, let idx = state.chart.times.firstIndex(where: { $0.id == sid }) {
+                            state.removeBPM(at: idx)
+                        } else {
+                            state.removeBPM(at: 0)
+                        }
+                        selectedID = state.chart.times.first?.id
                     }
                 }
                 .padding(.top, compact ? 0 : 52)
@@ -470,7 +478,7 @@ private struct EffectWindowContent: View {
     @Environment(\.panelFontBoost) private var fontBoost
     @Environment(\.designScale) private var designScale
     @Environment(\.editorCompact) private var phoneCompact
-    @State private var selected = -1
+    @State private var selectedID: UUID? = nil
     @State private var beatText: String
     @State private var kind: EffectPoint.Kind = .scroll
     @State private var valueText = "1"
@@ -501,10 +509,9 @@ private struct EffectWindowContent: View {
                             .padding(.leading, 16.5)
                             .frame(height: 31)
                     }
-                    ForEach(effects.indices, id: \.self) { i in
-                        let e = effects[i]
-                        SideListRow(selected: i == selected, action: {
-                            selected = i
+                    ForEach(effects) { e in
+                        SideListRow(selected: e.id == selectedID, action: {
+                            selectedID = e.id
                             beatText = e.beat.label
                             kind = e.kind
                             valueText = e.valueText
@@ -559,17 +566,17 @@ private struct EffectWindowContent: View {
                         // 拍はマイナスも可 (曲の頭より前に置く effect)。値のマイナスは、scroll なら逆走 / jump なら奥へ戻る
                         if let b = Beat.parse(beatText), let v = Double(text), v.isFinite {
                             state.addOrReplaceEffect(beat: b, kind: kind, value: v)
-                            if let i = state.chart.effects.firstIndex(where: { $0.beat == b && $0.kind == kind }) {
-                                selected = i
+                            if let added = state.chart.effects.first(where: { $0.beat == b && $0.kind == kind }) {
+                                selectedID = added.id
                             }
                         } else {
                             state.showToast("Beat か 値の形式が不正です")
                         }
                     }
                     SideButton(title: "Remove") {
-                        if selected >= 0 && selected < state.chart.effects.count {
-                            state.removeEffect(at: selected)
-                            selected = -1
+                        if let sid = selectedID, let idx = state.chart.effects.firstIndex(where: { $0.id == sid }) {
+                            state.removeEffect(at: idx)
+                            selectedID = nil
                         } else {
                             state.showToast("消す effect を一覧から選んでください")
                         }

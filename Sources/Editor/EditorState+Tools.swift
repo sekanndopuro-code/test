@@ -87,11 +87,6 @@ extension EditorState {
         return min(n, max(0, Int((x / cell).rounded())))
     }
 
-    var widthCells: Int {
-        let cell = 255.0 / Double(max(1, gridLines))
-        return min(gridLines, max(1, Int((Double(widthUnits) / cell).rounded())))
-    }
-
     // MARK: - Note ツール: 同じ拍のタップを避けて置く
 
     /// Note ツール (タップ) を置くとき、同じ拍にすでにあるタップと **一部でも被る** なら、1 マス空けて避けた中心 x を返す。
@@ -166,8 +161,7 @@ extension EditorState {
         case .note, .wipe:
             let b = snapBeat(g.beatOf(current.y))
             let p = snapNote(centerX: g.xOf(current.x), widthUnits: widthUnits)
-            // 指を置いている間は何も描かない (半透明のゴーストも出さない)。指を離した時に初めてノーツが置かれる
-            if ghost != nil { ghost = nil }
+            // 指を置いている間は何も描かない。指を離した時に初めてノーツが置かれる
             if ended {
                 var x = p.x
                 if tool == .note {
@@ -187,7 +181,6 @@ extension EditorState {
             let b = snapBeat(g.beatOf(current.y))
             if let base = slideDraftBase(), let from = slideDraftLastPoint() {
                 let p = snapNote(centerX: g.xOf(current.x), widthUnits: base.w)
-                if ghost != nil { ghost = nil }   // 指を置いている間は何も描かない。離した時に初めて置く
                 if !allowUnorderedSeg && b < from.beat {
                     if ended { finishSlide() }
                 } else if ended {
@@ -195,7 +188,6 @@ extension EditorState {
                 }
             } else {
                 let p = snapNote(centerX: g.xOf(current.x), widthUnits: widthUnits)
-                if ghost != nil { ghost = nil }   // 指を置いている間は何も描かない。離した時に初めて置く
                 if ended {
                     slideDraft = SlideDraft(beat: b, x: p.x, w: p.w)
                     showToast("始点を置きました。続けて seg をタップしてください (終わるときは「完」)")
@@ -301,7 +293,6 @@ extension EditorState {
         case .idle, .place, .ignore, .pendingMove, .legacy:
             break
         }
-        if ghost != nil { ghost = nil }
         if selectedIDs != selectionBeforeLaneTouch {
             selectedIDs = selectionBeforeLaneTouch
             pruneSelection()                // Undo で消えたノーツが、選択に戻らないように
@@ -1148,7 +1139,6 @@ extension EditorState {
         guard slideDraft != nil else { return }
         let count = slideDraftIndex().map { chart.notes[$0].segs.count } ?? 0
         slideDraft = nil
-        ghost = nil
         if count == 0 {
             showToast("seg が無いので、始点を取り消しました")
         } else {

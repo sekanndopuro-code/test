@@ -24,12 +24,16 @@ final class NoteIndex {
     private var builtCount = -1
 
     private var idMap: [NoteID: Int]? = nil
+    private var idMapCount = -1
 
     init() {}
 
     private func buildSpatial(_ notes: [Note]) {
         spatialBuilt = true
         builtCount = notes.count
+        los.removeAll(keepingCapacity: true)
+        his.removeAll(keepingCapacity: true)
+        order.removeAll(keepingCapacity: true)
         struct Ent {
             var lo: Double
             var hi: Double
@@ -97,13 +101,14 @@ final class NoteIndex {
         collect(m + 1, r, qLo, qHi, &out)
     }
 
-    /// ノーツ ID → 元の配列での添字。初めて使うときに辞書を作る
+    /// ノーツ ID → 元の配列での添字。初めて使うとき・件数が変わったときに辞書を作る
     func position(ofID id: NoteID, in notes: [Note]) -> Int? {
-        if idMap == nil {
+        if idMap == nil || idMapCount != notes.count {
             var m: [NoteID: Int] = [:]
             m.reserveCapacity(notes.count)
             for i in notes.indices.reversed() { m[notes[i].id] = i }     // 同じ ID があれば、前にある方 (firstIndex と同じ)
             idMap = m
+            idMapCount = notes.count
         }
         return idMap?[id]
     }

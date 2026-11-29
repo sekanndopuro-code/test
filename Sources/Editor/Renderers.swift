@@ -100,7 +100,6 @@ enum LaneRenderer {
         drawSprites(&c, g, state)
         drawSlideModify(&c, g, state)
         drawSlideDraft(&c, g, state)
-        if let gh = state.ghost { drawGhost(&c, g, gh) }
         drawLasso(&c, state)
         drawPlayline(&c, g)
         // コンパクト表示 (iPhone) ではレーン左端の拍番号も大きくする (Canvas は Environment を読めないので state 経由)
@@ -397,17 +396,6 @@ enum LaneRenderer {
         c.stroke(ring, with: .color(Color.laneCyan), lineWidth: 2)
     }
 
-    static func drawGhost(_ c: inout GraphicsContext, _ g: LaneGeo, _ gh: Ghost) {
-        var segs: [Seg] = []
-        if let eb = gh.endBeat, let ex = gh.endX {
-            segs = [Seg(beat: eb - gh.beat, x: ex - gh.x)]
-        }
-        let n = Note(beat: gh.beat, x: gh.x, w: gh.w, type: gh.tool == .wipe ? 4 : nil, segs: segs)
-        var c2 = c
-        c2.opacity = 0.55
-        drawNotes(&c2, g, [n])
-    }
-
     // ── ノーツの描き方 (本家 Malody に合わせた値。変えたいときはここを触る) ──
 
     /// タップ / ウィップの棒を、拍の線より上へ持ち上げる量 (pt)。本家は棒の下端が拍の線のすぐ上に乗る (実測: 8pt)。
@@ -639,24 +627,6 @@ enum LaneRenderer {
             if !seen.insert(gx &* 4096 &+ gy).inserted { continue }
             c.draw(img, in: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2))
         }
-    }
-
-    /// スライドの点: 外側の白い輪 (半径 11.25pt) → 水色の輪 → 中心の白 (本家の実測)
-    /// (今は使っていない。画像にする前の描き方。dotImages の絵と同じ形)
-    private static func drawDot(_ c: inout GraphicsContext, _ p: CGPoint, selected: Bool) {
-        let outer = selected ? Color.selDotOuter : Color.dotOuter
-        let ring = selected ? Color.selDotRing : Color.dotRing
-        let center = selected ? Color.selDotCenter : Color.dotCenter
-        // 3つの層は半透明なので、重ねずに、輪の形 (外側の円 − 内側の円) で塗り分ける。
-        // 半径は本家の実測 (輪の境目): 中心 4.5pt / 水色の輪 〜 7.8pt / 外側の白い輪 〜 11.4pt
-        func disc(_ r: CGFloat) -> CGRect { CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2) }
-        var outerBand = Path(ellipseIn: disc(11.4))
-        outerBand.addEllipse(in: disc(7.8))
-        c.fill(outerBand, with: .color(outer), style: FillStyle(eoFill: true))
-        var ringBand = Path(ellipseIn: disc(7.8))
-        ringBand.addEllipse(in: disc(4.5))
-        c.fill(ringBand, with: .color(ring), style: FillStyle(eoFill: true))
-        c.fill(Path(ellipseIn: disc(4.5)), with: .color(center))
     }
 }
 

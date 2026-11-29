@@ -109,35 +109,37 @@ enum LuaEngine {
         let data: Data
     }
 
-    /// zip を解凍する (別スレッド)。completion には (ファイルの一覧, エラーの説明) を渡す。エラーがなければ説明は空
+    /// zip を解凍する (ネイティブ ZipReader をバックグラウンドキューで実行)。completion には (ファイルの一覧, エラーの説明) を渡す。エラーがなければ説明は空
     static func unzip(_ data: Data, completion: @escaping ([ZipEntry], String) -> Void) {
-        spawn {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let maxTotalBytes = 64 * 1024 * 1024
+            let maxFileCount = 500
             var entries: [ZipEntry] = []
             var error = ""
-            let box = ExceptionBox()
-            let bridge = PluginBridge(state: nil, pluginName: "")
-            if let ctx = makeContext(bridge: bridge, box: box) {
-                let b64 = data.base64EncodedString()
-                let res = ctx.objectForKeyedSubscript("LuaHost")?.objectForKeyedSubscript("unzip")?
-                    .call(withArguments: [b64])
-                if let s = res?.toString(),
-                   let rd = s.data(using: .utf8),
-                   let obj = (try? JSONSerialization.jsonObject(with: rd)) as? [String: Any] {
-                    if (obj["ok"] as? Bool) == true {
-                        let files = (obj["files"] as? [[String: Any]]) ?? []
-                        for f in files {
-                            if let n = f["name"] as? String, let b = f["data"] as? String, let bytes = Data(base64Encoded: b) {
-                                entries.append(ZipEntry(name: n, data: bytes))
-                            }
-                        }
-                    } else {
-                        error = (obj["error"] as? String) ?? "zip を読めませんでした"
+            do {
+                let zip = try ZipReader(data: data)
+                var total = 0
+                for e in zip.entries where !e.isDirectory {
+                    let norm = e.name.replacingOccurrences(of: "\\", with: "/")
+                    if norm.hasPrefix("__MACOSX/") || (norm as NSString).lastPathComponent == ".DS_Store" { continue }
+                    let parts = norm.split(separator: "/").map(String.init)
+                    if norm.hasPrefix("/") || parts.contains("..") {
+                        throw ZipReader.ZipError.broken
                     }
-                } else {
-                    error = box.text.isEmpty ? "zip を読めませんでした" : box.text
+                    if entries.count >= maxFileCount {
+                        throw ZipReader.ZipError.broken
+                    }
+                    let remaining = maxTotalBytes - total
+                    if remaining <= 0 || e.size > remaining {
+                        throw ZipReader.ZipError.tooLarge(maxTotalBytes)
+                    }
+                    let bytes = try zip.extract(e, maxSize: remaining)
+                    total += bytes.count
+                    entries.append(ZipEntry(name: norm, data: bytes))
                 }
-            } else {
-                error = "JavaScript エンジンを起動できませんでした"
+            } catch {
+                entries = []
+                error = error.localizedDescription
             }
             DispatchQueue.main.async { completion(entries, error) }
         }

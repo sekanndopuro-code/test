@@ -23,22 +23,12 @@
 //   Rubber Band は GPL v2 以上 (または商用ライセンス)。自分用 / リポジトリを公開して配る分には GPL で足りる。
 //   ソースを公開しないまま ipa を配る・ストアに出すときは商用ライセンスが要る。
 
-#if canImport(CRubberBand)
 import Foundation
 import CRubberBand
 
 final class RubberBandPCMSource: PCMSource {
     let sampleRate: Double
     let rate: Double
-
-    /// 出力の位置の微調整 (出力側のフレーム数)。
-    /// 正 = 音が早くなる (出力の頭を余分に捨てる) / 負 = 音が遅くなる (頭に無音を足す)。
-    /// 速度 0.25 でクリック音がノーツ (譜面) より遅く聞こえるなら、正の値にする。通常は 0 のままでよい
-    static var trimFrames = 0
-
-    /// この速度より遅いときは、重い Finer (R3) をやめて Faster (R2) を使う。0 = いつも Finer。
-    /// 0.1 倍で音が途切れる・変になるときは 0.2 などにする
-    static var finerMinRate = 0.0
 
     /// 診断表示用の名前
     let engineLabel: String
@@ -66,7 +56,7 @@ final class RubberBandPCMSource: PCMSource {
         //   ProcessRealTime = 0x1 / ThreadingNever = 0x10000 / ChannelsTogether = 0x10000000
         //   WindowShort = 0x100000 (R2 用) / EngineFiner = 0x20000000 (R3)
         var opts: Int32 = 0x0000_0001 | 0x0001_0000 | 0x1000_0000
-        let finer = !sharp && r >= RubberBandPCMSource.finerMinRate
+        let finer = !sharp
         if finer {
             opts |= 0x2000_0000
         } else {
@@ -120,7 +110,7 @@ final class RubberBandPCMSource: PCMSource {
         sentFinal = false
 
         let pad = Int(rubberband_get_preferred_start_pad(s))
-        let shift = Int(rubberband_get_start_delay(s)) + RubberBandPCMSource.trimFrames
+        let shift = Int(rubberband_get_start_delay(s))
         skip = max(0, shift)
         silence = max(0, -shift)
 
@@ -235,4 +225,3 @@ final class RubberBandPCMSource: PCMSource {
         rubberband_process(s, inPtrs, UInt32(n), final ? 1 : 0)
     }
 }
-#endif

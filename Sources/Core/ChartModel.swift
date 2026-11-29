@@ -145,16 +145,17 @@ extension Note {
     }
 }
 
-struct TimePoint: Sendable {
+struct TimePoint: Sendable, Identifiable {
     var beat: Beat
     var bpm: Double
+    let id = UUID()
 }
 
 /// effect 1 つ (mc の "effect" の要素)。scroll か jump のどちらか 1 つ。
 /// scroll: その拍から、譜面の流れる速さが value 倍になる (0 で止まる / マイナスで逆走)
 /// jump:   その拍になった瞬間、譜面が先へ一気に飛ぶ。value は ms で、1000 = 1 秒間に進む距離ぶん (そのときの scroll に比例)
 /// 見た目が変わるのはテストプレイ (と本家) だけで、エディタの画面は変わらない
-struct EffectPoint: Sendable {
+struct EffectPoint: Sendable, Identifiable {
     enum Kind: String, Sendable {
         case scroll, jump
         var label: String { rawValue }
@@ -163,6 +164,7 @@ struct EffectPoint: Sendable {
     var kind: Kind
     var value: Double
     var extra: [String: JSONValue] = [:]   // 未知のキーは保存時にそのまま書き戻す
+    let id = UUID()
 
     /// 一覧に出す値 (整数なら小数点なし。10000000 のような大きな値も、そのまま読める)
     var valueText: String {

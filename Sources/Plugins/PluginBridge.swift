@@ -64,6 +64,10 @@ final class PluginDialog: Identifiable {
         completion = nil
         c?(text)
     }
+
+    deinit {
+        finish(nil)
+    }
 }
 
 final class PluginBridge {
