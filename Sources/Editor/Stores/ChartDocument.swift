@@ -1,0 +1,519 @@
+import Foundation
+import Observation
+import UIKit
+import ImageIO
+import CryptoKit
+
+/// 自動保存の状態 (従来の生文字列比較 `saveStatus != "保存済み"` を型安全な enum へ置換)。
+enum SaveState: Equatable, Sendable {
+    case saved
+    case pending
+    case conflict
+    case localOnly
+    case failed
+
+    var label: String {
+        switch self {
+        case .saved:     return "保存済み"
+        case .pending:   return "未保存…"
+        case .conflict:  return "外部で変更あり(上書きせず)"
+        case .localOnly: return "元ファイルに書込不可(アプリ内に保存)"
+        case .failed:    return "保存失敗"
+        }
+    }
+
+    var hasUnsavedChanges: Bool {
+        self != .saved
+    }
+}
+
+/// 譜面データ・時間テーブル・ノーツ索引・Undo/Redo 履歴・自動保存・外部変更検知を担当するストア。
+/// `mutate(recordUndo:_:)` トランザクションにより、複数編集やネスト編集でも
+/// Undo 記録・TimeMap 再構築・NoteIndex 無効化・自動保存予約を 1 回に集約する。
+@Observable
+final class ChartDocument {
+    // MARK: 監視対象プロパティ
+    var chart: ChartData
+    private(set) var timeMap: TimeMap
+    private(set) var revision: Int = 0
+    private(set) var undoCount: Int = 0
+    private(set) var redoCount: Int = 0
+    var saveState: SaveState = .saved
+    /// Malody など外部アプリが元ファイルを書き換えたとき true (確認ダイアログを表示)
+    var diskConflict: Bool = false
+    /// 背景画像の URL (RAM に生データを常駐させずディスク参照のみ保持)
+    var bgURL: URL?
+    var bgFileName: String
+    var bgImage: UIImage?
+
+    // MARK: 変更通知不要の内部状態
+    @ObservationIgnored let mcURL: URL
+    @ObservationIgnored let mcName: String
+    @ObservationIgnored let oggURL: URL?
+    @ObservationIgnored let oggFileName: String
+    @ObservationIgnored let baseline: DiskBaseline
+    @ObservationIgnored private var history = UndoHistory<ChartSnapshot>()
+
+    @ObservationIgnored private var noteIndexCache = NoteIndex()
+    @ObservationIgnored private var noteIndexRevision = -1
+    @ObservationIgnored private var memoID: NoteID = 0
+    @ObservationIgnored private var memoPos = -1
+
+    @ObservationIgnored private var totalCache = 1.0
+    @ObservationIgnored private var ignoredCache = 0
+    @ObservationIgnored private var totalDirty = true
+
+    @ObservationIgnored private var densityRatios: [Double] = []
+    @ObservationIgnored private var densityDirty = true
+    @ObservationIgnored private var densityTotal = -1.0
+
+    @ObservationIgnored private var mutationDepth = 0
+    @ObservationIgnored private var mutationDirty = false
+    @ObservationIgnored private var mutationUndoPushed = false
+
+    @ObservationIgnored private static let saveQueue = DispatchQueue(label: "malody.save", qos: .utility)
+    @ObservationIgnored private var saveWork: DispatchWorkItem?
+    @ObservationIgnored private var saveGeneration = 0
+
+    /// 曲の長さ計算に使う音源尺 (秒)。EditorState 初期化時に設定
+    @ObservationIgnored var songDuration: Double = 0
+    /// 曲の長さクランプ設定の参照 (EditorSettings.clampToSongLength)
+    @ObservationIgnored var clampToSongLengthProvider: () -> Bool = { true }
+    /// 譜面変更確定時に EditorState へ通知 (選択掃除・キー音ダーティ・先読み予約等)
+    @ObservationIgnored var onChartDidChange: (() -> Void)?
+    /// 外部変更により保存を止めたときに EditorState へ通知 (トースト表示等)
+    @ObservationIgnored var onConflictDetected: (() -> Void)?
+
+    var saveStatus: String { saveState.label }
+    var hasUnsavedChanges: Bool { saveState.hasUnsavedChanges }
+
+    init(
+        chart: ChartData,
+        mcURL: URL,
+        mcName: String,
+        songDuration: Double = 0,
+        oggURL: URL? = nil,
+        oggFileName: String = "",
+        bgURL: URL? = nil,
+        bgFileName: String = "",
+        bgImage: UIImage? = nil,
+        baselineDigest: SHA256Digest? = nil
+    ) {
+        var c = chart
+        c.times.sort { $0.beat < $1.beat }
+        self.chart = c
+        self.timeMap = TimeMap(c.times)
+        self.mcURL = mcURL
+        self.mcName = mcName
+        self.songDuration = songDuration
+        self.oggURL = oggURL
+        self.oggFileName = oggFileName
+        self.bgURL = bgURL
+        self.bgFileName = bgFileName
+        self.bgImage = bgImage
+        self.baseline = DiskBaseline(digest: baselineDigest)
+        if baselineDigest == nil, let d = try? Data(contentsOf: mcURL) {
+            self.baseline.set(data: d)
+        }
+    }
+
+    deinit {
+        saveWork?.cancel()
+    }
+
+    // MARK: - バッチ編集トランザクション
+
+    /// 譜面をまとめて編集するトランザクション。
+    /// - `body` が `true` を返したときだけ変更ありとみなす (`false` なら Undo を積んだ場合も取り消す)。
+    /// - ネストして呼ばれても最外層の終了時に 1 回だけ `commitChartChange()` を実行する。
+    @discardableResult
+    func mutate(recordUndo: Bool = true, _ body: (inout ChartData) -> Bool) -> Bool {
+        let isOuter = (mutationDepth == 0)
+        if isOuter {
+            mutationDirty = false
+            mutationUndoPushed = false
+            if recordUndo {
+                pushUndo()
+                mutationUndoPushed = true
+            }
+        }
+        mutationDepth += 1
+        let changed = body(&chart)
+        if changed { mutationDirty = true }
+        mutationDepth -= 1
+
+        if isOuter {
+            if mutationDirty {
+                commitChartChange()
+            } else if mutationUndoPushed {
+                dropLastUndo()
+            }
+            mutationDirty = false
+            mutationUndoPushed = false
+        }
+        return changed
+    }
+
+    /// 常に変更が発生するバッチ編集向けオーバーロード
+    func mutate(recordUndo: Bool = true, _ body: (inout ChartData) -> Void) {
+        _ = mutate(recordUndo: recordUndo) { chart in
+            body(&chart)
+            return true
+        }
+    }
+
+    /// 譜面の変更を確定する (TimeMap 再構築・総尺無効化・リビジョン更新・コールバック通知・自動保存予約)
+    func commitChartChange() {
+        timeMap = TimeMap(chart.times)
+        recomputeTotal()
+        revision &+= 1
+        onChartDidChange?()
+        scheduleSave()
+    }
+
+    // MARK: - Undo / Redo
+
+    private func makeCurrentSnapshot() -> ChartSnapshot {
+        ChartSnapshot(notes: chart.notes, times: chart.times, effects: chart.effects)
+    }
+
+    func pushUndo() {
+        let snap = makeCurrentSnapshot()
+        history.push(snap, estimatedBytes: snap.estimatedBytes)
+        undoCount = history.undoCount
+        redoCount = history.redoCount
+    }
+
+    /// 直前の pushUndo を取り消す (結局動かさなかった移動など、何も変わっていないときに使う)
+    func dropLastUndo() {
+        history.dropLast()
+        undoCount = history.undoCount
+    }
+
+    @discardableResult
+    func undo() -> Bool {
+        let cur = makeCurrentSnapshot()
+        guard let s = history.undo(current: cur, currentBytes: cur.estimatedBytes) else { return false }
+        chart.notes = s.notes
+        chart.times = s.times
+        chart.effects = s.effects
+        undoCount = history.undoCount
+        redoCount = history.redoCount
+        commitChartChange()
+        return true
+    }
+
+    @discardableResult
+    func redo() -> Bool {
+        let cur = makeCurrentSnapshot()
+        guard let s = history.redo(current: cur, currentBytes: cur.estimatedBytes) else { return false }
+        chart.notes = s.notes
+        chart.times = s.times
+        chart.effects = s.effects
+        undoCount = history.undoCount
+        redoCount = history.redoCount
+        commitChartChange()
+        return true
+    }
+
+    func clearHistory() {
+        history.removeAll()
+        undoCount = 0
+        redoCount = 0
+    }
+
+    // MARK: - 曲の長さ・シークバー密度
+
+    var totalSec: Double {
+        if totalDirty { computeTotal() }
+        return totalCache
+    }
+
+    var ignoredBeatCount: Int {
+        if totalDirty { computeTotal() }
+        return ignoredCache
+    }
+
+    var maxBeat: Double {
+        max(1, timeMap.beat(atSec: totalSec))
+    }
+
+    func recomputeTotal() {
+        totalDirty = true
+        densityDirty = true
+    }
+
+    private func computeTotal() {
+        totalDirty = false
+        let clamp = clampToSongLengthProvider()
+        let audioSec = songDuration + Double(chart.offsetMs) / 1000.0
+        let limitSec = audioSec > 1 ? audioSec + 60.0 : 3.0 * 3600.0
+        let limitBeat = clamp ? timeMap.beat(atSec: limitSec) : Double.infinity
+        var last = 0.0
+        var ignored = 0
+        for n in chart.notes {
+            let s = n.beat.value
+            if s.isFinite && abs(s) <= limitBeat {
+                if s > last { last = s }
+            } else {
+                ignored += 1
+                continue
+            }
+            for g in n.segs {
+                let b = s + g.beat.value
+                if b.isFinite && abs(b) <= limitBeat {
+                    if b > last { last = b }
+                } else {
+                    ignored += 1
+                }
+            }
+        }
+        ignoredCache = ignored
+        let noteSec = timeMap.sec(atBeat: last) + 2.0
+        totalCache = max(audioSec, noteSec, 1.0)
+    }
+
+    func seekDensityRatios() -> [Double] {
+        let clamp = clampToSongLengthProvider()
+        if densityDirty || densityTotal != totalSec || densityRatios.isEmpty {
+            let counts = SeekDensity.counts(notes: chart.notes, timeMap: timeMap, totalSec: totalSec,
+                                            clampOutside: !clamp)
+            densityRatios = SeekDensity.ratios(counts)
+            densityTotal = totalSec
+            densityDirty = false
+        }
+        return densityRatios
+    }
+
+    // MARK: - ノーツ索引 (NoteIndex)
+
+    private var currentNoteIndex: NoteIndex {
+        let rev = chart.notesRevision
+        if rev != noteIndexRevision {
+            noteIndexCache = NoteIndex()
+            noteIndexRevision = rev
+        }
+        return noteIndexCache
+    }
+
+    func resetNoteMemo() {
+        memoPos = -1
+    }
+
+    func indexOfNote(id: NoteID) -> Int? {
+        let ns = chart.notes
+        if memoPos >= 0, memoPos < ns.count, memoID == id, ns[memoPos].id == id { return memoPos }
+        guard let p = currentNoteIndex.position(ofID: id, in: ns) else { return nil }
+        memoID = id
+        memoPos = p
+        return p
+    }
+
+    func notesOverlapping(lo: Double, hi: Double) -> [Int] {
+        currentNoteIndex.indices(lo: lo, hi: hi, in: chart.notes)
+    }
+
+    // MARK: - 保存・外部変更検知
+
+    func scheduleSave() {
+        saveState = .pending
+        saveWork?.cancel()
+        let w = DispatchWorkItem { [weak self] in self?.saveInBackground() }
+        saveWork = w
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: w)
+    }
+
+    func cancelScheduledSave() {
+        saveWork?.cancel()
+        saveGeneration += 1
+    }
+
+    func saveInBackground() {
+        saveWork?.cancel()
+        saveGeneration += 1
+        let gen = saveGeneration
+        let snapshot = chart
+        let name = mcName
+        let url = mcURL
+        let base = baseline
+        Self.saveQueue.async { [weak self] in
+            let r = Self.writeChart(snapshot, name: name, url: url, baseline: base)
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                guard self.saveGeneration == gen else { return }
+                if r.conflict { self.onConflictDetected?() }
+                self.saveState = r.state
+            }
+        }
+    }
+
+    func saveNow() {
+        saveWork?.cancel()
+        saveGeneration += 1
+        let snapshot = chart
+        let name = mcName
+        let url = mcURL
+        let base = baseline
+        let r = Self.saveQueue.sync { Self.writeChart(snapshot, name: name, url: url, baseline: base) }
+        saveState = r.state
+        if r.conflict { onConflictDetected?() }
+    }
+
+    /// 外部変更チェックを保存キュー上で実行する
+    func checkExternalChange(onChanged: @escaping (Data) -> Void) {
+        let url = mcURL
+        let base = baseline
+        Self.saveQueue.async {
+            guard let now = try? Data(contentsOf: url), base.hasConflict(with: now) else { return }
+            DispatchQueue.main.async { onChanged(now) }
+        }
+    }
+
+    /// ディスクから読み直した ChartData を反映する
+    func applyReloadedChart(_ loaded: ChartData, rawData: Data) {
+        saveWork?.cancel()
+        saveGeneration += 1
+        var c = loaded
+        c.times.sort { $0.beat < $1.beat }
+        c.notesRevision = chart.notesRevision &+ 1
+        memoPos = -1
+        chart = c
+        timeMap = TimeMap(c.times)
+        clearHistory()
+        baseline.set(data: rawData)
+        saveState = .saved
+        diskConflict = false
+        recomputeTotal()
+    }
+
+    /// 外部競合時に Malody 側の内容を控え保存してからベースラインを更新する
+    func backupMalodyCopyAndAcceptCurrentDisk() {
+        let url = mcURL
+        let name = mcName
+        let base = baseline
+        Self.saveQueue.sync {
+            if let d = try? Data(contentsOf: url) {
+                try? d.write(to: Self.appFolder().appendingPathComponent(Self.copyName(name, "malody")), options: .atomic)
+                base.set(data: d)
+            }
+        }
+    }
+
+    /// エディタ側の現在内容を控え保存する
+    func backupEditorCopy() {
+        if let mine = try? chart.serialized() {
+            try? mine.write(to: Self.appFolder().appendingPathComponent(Self.copyName(mcName, "editor")), options: .atomic)
+        }
+    }
+
+    /// 譜面を保存しつつ、同じシリアライズ済みデータで .mcz パッケージを非同期構築する
+    @MainActor
+    func exportPackageAsync() async throws -> URL {
+        saveWork?.cancel()
+        saveGeneration += 1
+        let gen = saveGeneration
+        let snapshot = chart
+        let name = mcName
+        let url = mcURL
+        let base = baseline
+        let audioURL = oggURL
+        let audioName = snapshot.soundFile.isEmpty ? oggFileName : snapshot.soundFile
+        let imageURL = bgURL
+        let bgMeta = snapshot.metaString(["background"])
+        let imageName = bgMeta.isEmpty ? bgFileName : bgMeta
+        let title = snapshot.metaString(["song", "title"])
+
+        let result = try await Task.detached(priority: .userInitiated) {
+            () throws -> (url: URL, state: SaveState, conflict: Bool) in
+            let mcData = try snapshot.serialized()
+            let saveResult = Self.saveQueue.sync {
+                Self.writeSerializedChart(mcData, name: name, url: url, baseline: base)
+            }
+            let mczURL = try Self.buildPackage(
+                mcData: mcData,
+                mcName: name,
+                oggURL: audioURL,
+                oggFileName: audioName,
+                bgURL: imageURL,
+                bgFileName: imageName,
+                chartTitle: title
+            )
+            return (mczURL, saveResult.state, saveResult.conflict)
+        }.value
+
+        if saveGeneration == gen {
+            saveState = result.state
+            if result.conflict { onConflictDetected?() }
+        }
+        return result.url
+    }
+
+    // MARK: - 静的 I/O ヘルパー
+
+    private static func writeChart(_ chart: ChartData, name: String, url: URL, baseline: DiskBaseline) -> (state: SaveState, conflict: Bool) {
+        do {
+            let data = try chart.serialized()
+            return writeSerializedChart(data, name: name, url: url, baseline: baseline)
+        } catch {
+            return (.failed, false)
+        }
+    }
+
+    private static func writeSerializedChart(_ data: Data, name: String, url: URL, baseline: DiskBaseline) -> (state: SaveState, conflict: Bool) {
+        let dir = appFolder()
+        try? data.write(to: dir.appendingPathComponent(name), options: .atomic)
+        if let now = try? Data(contentsOf: url), baseline.hasConflict(with: now) {
+            try? data.write(to: dir.appendingPathComponent(copyName(name, "editor")), options: .atomic)
+            return (.conflict, true)
+        }
+        do {
+            try data.write(to: url, options: .atomic)
+            baseline.set(data: data)
+            return (.saved, false)
+        } catch {
+            return (.localOnly, false)
+        }
+    }
+
+    static func appFolder() -> URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let dir = docs.appendingPathComponent("MalodySlideEditor", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    static func copyName(_ name: String, _ tag: String) -> String {
+        let base = (name as NSString).deletingPathExtension
+        return "\(base.isEmpty ? "chart" : base)_\(tag)_copy.mc"
+    }
+
+    static func buildPackage(
+        mcData: Data,
+        mcName: String,
+        oggURL: URL?,
+        oggFileName: String,
+        bgURL: URL?,
+        bgFileName: String,
+        chartTitle: String,
+        outputDirectory: URL = FileManager.default.temporaryDirectory
+    ) throws -> URL {
+        var zip = ZipWriter()
+        let base = (mcName as NSString).deletingPathExtension
+        let folder = base.isEmpty ? "chart" : base
+        zip.add(name: "\(folder)/\(mcName)", data: mcData)
+        if let ou = oggURL, !oggFileName.isEmpty,
+           let od = try? Data(contentsOf: ou, options: .mappedIfSafe) {
+            zip.add(name: "\(folder)/\(oggFileName)", data: od)
+        }
+        if let bu = bgURL, !bgFileName.isEmpty,
+           let bd = try? Data(contentsOf: bu, options: .mappedIfSafe) {
+            zip.add(name: "\(folder)/\(bgFileName)", data: bd)
+        }
+        let title = chartTitle.isEmpty ? folder : chartTitle
+        let bad = CharacterSet(charactersIn: "/\\:*?\"<>|")
+        let safe = title.components(separatedBy: bad).joined(separator: "_")
+        let url = outputDirectory.appendingPathComponent("\(safe).mcz")
+        try zip.finish().write(to: url, options: .atomic)
+        return url
+    }
+}

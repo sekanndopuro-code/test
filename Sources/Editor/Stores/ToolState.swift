@@ -1,0 +1,86 @@
+import Foundation
+import CoreGraphics
+import Observation
+
+/// 編集ツール・選択・投げ縄・時間範囲・クリップボード・ドラッグ一時状態を管理するストア。
+@Observable
+final class ToolState {
+    // MARK: 監視対象プロパティ
+    var editing: Bool = false
+    var tool: EditTool = .unselected {
+        didSet { handleToolTransition(from: oldValue, to: tool) }
+    }
+    var slideDraft: SlideDraft? = nil
+    var selectedIDs: Set<NoteID> = []
+    var orderIDs: [NoteID] = []
+    var modifySlideID: NoteID? = nil
+    var modifySegIndex: Int? = nil
+    var gridLines: Int = 32
+    var gridAlign: Bool = true
+    var widthUnits: Int = 64
+    var lassoPoints: [CGPoint] = []
+    var rangeStart: Beat? = nil
+    var rangeEnd: Beat? = nil
+    var clip: [Note] = []
+
+    // MARK: 変更通知不要のドラッグ一時状態
+    @ObservationIgnored var holdWork: DispatchWorkItem? = nil
+    @ObservationIgnored var dragMode: LaneDragMode = .idle
+    @ObservationIgnored var dragMoved: Bool = false
+    @ObservationIgnored var dragTouchedID: NoteID? = nil
+    @ObservationIgnored var dragToggleOnTap: Bool = false
+    @ObservationIgnored var multiFingerTouchActive: Bool = false
+    @ObservationIgnored var selectionBeforeLaneTouch: Set<NoteID> = []
+    @ObservationIgnored var moveTargets: [(index: Int, orig: Note)] = []
+    @ObservationIgnored var moveAnchorBeat: Beat = .zero
+    @ObservationIgnored var moveMinBeat: Beat = .zero
+    @ObservationIgnored var moveLeftEdge: Double = 0.0
+    @ObservationIgnored var moveRightEdge: Double = 255.0
+    @ObservationIgnored var moveLastDelta: Beat = .zero
+    @ObservationIgnored var moveLastDX: Int = 0
+
+    @ObservationIgnored var segDragNoteID: NoteID? = nil
+    @ObservationIgnored var segDragIndex: Int = 0
+    @ObservationIgnored var segDragOrig: Seg? = nil
+    @ObservationIgnored var segDragGrab: CGSize = .zero
+    @ObservationIgnored var segDragUndoPushed: Bool = false
+
+    @ObservationIgnored var widthTargets: [(index: Int, orig: Note)] = []
+    @ObservationIgnored var widthUndoPushed: Bool = false
+
+    /// 操作型プラグインのツール離脱時に呼ばれるフック
+    @ObservationIgnored var onLeaveInteractivePlugin: (() -> Void)?
+    /// Slide modify 突入時に、単一選択されているスライドを自動ターゲット化するための判定フック
+    @ObservationIgnored var isSlideNote: ((NoteID) -> Bool)?
+
+    deinit {
+        holdWork?.cancel()
+    }
+
+    private func handleToolTransition(from oldValue: EditTool, to newValue: EditTool) {
+        if newValue == oldValue { return }
+        if oldValue == .slide { slideDraft = nil }
+        if newValue == .remove && !selectedIDs.isEmpty { selectedIDs = [] }
+        if oldValue == .selectRange { rangeStart = nil; rangeEnd = nil }
+        if oldValue == .lasso { lassoPoints = [] }
+        if oldValue == .slideModify { modifySlideID = nil }
+        if oldValue == .plugin && newValue != .plugin { onLeaveInteractivePlugin?() }
+        if oldValue == .slideModify || newValue == .slideModify { modifySegIndex = nil }
+        if newValue == .slideModify, selectedIDs.count == 1, let id = selectedIDs.first,
+           isSlideNote?(id) == true {
+            modifySlideID = id
+        }
+    }
+
+    /// 譜面リロード時に選択・一時操作状態を全クリアする
+    func resetForReload() {
+        selectedIDs = []
+        orderIDs = []
+        modifySlideID = nil
+        modifySegIndex = nil
+        slideDraft = nil
+        rangeStart = nil
+        rangeEnd = nil
+        lassoPoints = []
+    }
+}

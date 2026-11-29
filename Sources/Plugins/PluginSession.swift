@@ -11,7 +11,7 @@ import JavaScriptCore
 //   (画面の更新と同期するので、書き換えの途中が一瞬映ることがない。1つのイベントは 2 秒まで)
 
 /// プラグインがレーンの上に出している画像 (AddSprite)
-struct PluginSprite: Identifiable {
+struct PluginSprite: Identifiable, Equatable {
     let id: String               // AddSprite に渡した名前
     var image: String            // 画像のファイル名
     var dir: URL?                // 画像のあるフォルダ

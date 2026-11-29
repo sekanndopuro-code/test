@@ -4,49 +4,118 @@ import PhotosUI
 
 // MARK: - 右からスライドして出るウィンドウ (BPM list / Effect list / Information / SETTING)
 //
-// シート (下からせり上がる) ではなく、EditorView の上に重ねる「ただのビュー」。
-// 本家 (iPad Air 4 / 1180 × 820pt) の画面収録から測った値:
-//   ・右の端から横に滑って入る。かかる時間は約 0.15 秒 (出るのを待たない)
-//   ・ウィンドウは右のボタン列の上まで覆い、列のアイコンは見えなくなる。幅 445.5pt、
-//     上は画面の上端から 23.4pt、下は画面の下端から 22.7pt (どちらも高さの 2.8%) まで
-//   ・Add / Remove / 入力欄の高さは 44pt。入力欄と Add の間は 64pt あく
-//   ・黒の半透明 (下のレーンとノーツが薄く透ける)。縁は白の細い線。右上と右下は斜めに欠け、左の上 (92pt まで) が 7.5pt 外に出る
-//   ・Add / Remove / 入力欄は、白い縁取りの長方形
-// 本家は「値を入れて Add すると勝手に閉じる」が、ここでは再現しない。
-// 閉じるのは、ウィンドウより左 (範囲外) を触ったとき。閉じるときも横に滑って、すぐ消える。
+// `.scaleEffect` の外 (`NativeEditorOverlayLayer`) に実寸ネイティブ座標で配置する。
+// 本家 (iPad Air 4 / 1180 × 820pt) の実測値を iPad で忠実に維持しつつ、
+// iPhone 横画面では実寸ネイティブ pt で十分なタップ領域 (36pt+) と鮮明なフォントを描画する。
+// これにより従来の `KeyboardLifter`・`overlap / designScale`・`SideHitShape` を完全撤廃している。
 
 extension EditorState {
     /// 右ウィンドウを開く。右の端から滑って入る
     func openSidePanel(_ panel: SidePanel) {
-        popup = .none
-        withAnimation(SideWindow.openAnimation) { sidePanel = panel }
+        overlay.openSidePanel(panel)
     }
 
     /// 右ウィンドウを閉じる。右の端へ滑って消える
     func closeSidePanel() {
-        withAnimation(SideWindow.closeAnimation) { sidePanel = nil }
+        overlay.closeSidePanel()
     }
 }
 
-// MARK: - レイヤー (EditorView の overlay)
+// MARK: - 実寸スタイル (iPad 本家寸法 / iPhone コンパクト実寸)
+
+private struct SideWindowStyle {
+    let isCompact: Bool
+    let safeAreaTrailing: CGFloat
+
+    static let regular = SideWindowStyle(isCompact: false, safeAreaTrailing: 0)
+
+    var leadingPad: CGFloat { isCompact ? 20 : 34 }
+    var trailingPad: CGFloat { isCompact ? max(20, safeAreaTrailing + 6) : 34 }
+    var formTrailingExtra: CGFloat { isCompact ? 6 : 12 }
+
+    var titleFont: CGFloat { isCompact ? 17 : 22 }
+    var titleTop: CGFloat { isCompact ? 14 : 47 }
+
+    var rowFont: CGFloat { isCompact ? 13 : 15 }
+    var rowHeight: CGFloat { isCompact ? 28 : 31 }
+    var rowLeading: CGFloat { isCompact ? 10 : 16.5 }
+
+    var labelFont: CGFloat { isCompact ? 15 : 22 }
+    var labelWidth: CGFloat { isCompact ? 50 : 70 }
+
+    var fieldFont: CGFloat { isCompact ? 16 : 22 }
+    var placeholderFont: CGFloat { isCompact ? 13 : 18 }
+    var fieldWidth: CGFloat { isCompact ? 136 : 170 }
+    var fieldHeight: CGFloat { isCompact ? 36 : 44 }
+
+    var buttonFont: CGFloat { isCompact ? 17 : 26 }
+    var buttonMinHeight: CGFloat { isCompact ? 36 : 44 }
+    var smallButtonFont: CGFloat { isCompact ? 13 : 16 }
+    var smallButtonHeight: CGFloat { isCompact ? 36 : 44 }
+    var choiceFont: CGFloat { isCompact ? 15 : 22 }
+    var choiceHeight: CGFloat { isCompact ? 36 : 44 }
+
+    var settingTitleFont: CGFloat { isCompact ? 15 : 21 }
+    var checkTitleFont: CGFloat { isCompact ? 14 : 18 }
+    var checkBoxSize: CGFloat { isCompact ? 22 : 28 }
+    var checkMarkFont: CGFloat { isCompact ? 13 : 16 }
+
+    var formSpacing: CGFloat { isCompact ? 8 : 12 }
+    var sectionSpacing: CGFloat { isCompact ? 12 : 16 }
+    var buttonRowSpacing: CGFloat { isCompact ? 14 : 24 }
+    var buttonTopExtra: CGFloat { isCompact ? 8 : 52 }
+    var bottomPad: CGFloat { isCompact ? 14 : 35 }
+    var keyboardBottomPad: CGFloat { isCompact ? 8 : 15 }
+
+    /// 実寸ネイティブ座標における説明文サイズ。iPhone では `smallTextScale` (1.0〜3.0) を自然な実寸範囲に反映する
+    func noteFont(smallTextScale: Double) -> CGFloat {
+        guard isCompact else { return 11 }
+        return 10 + CGFloat(max(0, smallTextScale - 1)) * 4
+    }
+}
+
+private struct SideWindowStyleKey: EnvironmentKey {
+    static let defaultValue: SideWindowStyle = .regular
+}
+
+extension EnvironmentValues {
+    fileprivate var sideStyle: SideWindowStyle {
+        get { self[SideWindowStyleKey.self] }
+        set { self[SideWindowStyleKey.self] = newValue }
+    }
+}
+
+// MARK: - レイヤー (NativeEditorOverlayLayer 内・実寸 pt)
 
 /// 範囲外タップで閉じるための透明な層と、右ウィンドウ本体をまとめる。
 /// 開いていないときは、タッチを一切受けない (下のエディタにそのまま通る)。
 struct SidePanelLayer: View {
-    @ObservedObject var state: EditorState
-    @Environment(\.designScale) private var designScale
-    @State private var keyboardHeight: CGFloat = 0
+    let state: EditorState
+    let keyboard: KeyboardObserver
+    @Environment(\.editorLayout) private var layout
 
     var body: some View {
         GeometryReader { proxy in
             let size = proxy.size
-            // ウィンドウ幅は元の仕様のまま (v1/v2 でコンパクト時に広げる案を入れたが、
-            // 画面構成が大きく変わってしまったため撤去した。文字の拡大は PanelFont 側で効かせる)
-            let width = min(SideWindow.width, size.width * 0.62)
+            let style = SideWindowStyle(
+                isCompact: layout.isCompact,
+                safeAreaTrailing: layout.safeAreaInsets.trailing
+            )
+            let maxWidth: CGFloat = layout.isCompact ? 370 : SideWindow.width
+            let width = min(maxWidth, size.width * 0.62)
             let top = size.height * SideWindow.topRatio
-            // キーボードが出ているあいだは、ウィンドウの下端をキーボードの上へ上げる (入力欄が隠れない)
-            let bottom = keyboardHeight > 0 ? keyboardHeight + 8 : size.height * SideWindow.bottomRatio
-            let height = max(size.height - top - bottom, 240)
+
+            // キーボードが重なる高さ (実寸 pt)。PhonePreview の縮小枠内でも global 座標差で正確に計算する
+            let kbOverlap: CGFloat = {
+                guard keyboard.overlapHeight > 0 else { return 0 }
+                if let kbMinY = keyboard.keyboardMinY {
+                    return max(0, proxy.frame(in: .global).maxY - kbMinY)
+                }
+                return keyboard.overlapHeight
+            }()
+            let bottom = kbOverlap > 0 ? kbOverlap + 8 : size.height * SideWindow.bottomRatio
+            let minH: CGFloat = layout.isCompact ? 150 : 240
+            let height = max(size.height - top - bottom, minH)
 
             ZStack(alignment: .topTrailing) {
                 if let kind = state.sidePanel {
@@ -58,37 +127,15 @@ struct SidePanelLayer: View {
                         .transition(.identity)
                     SideWindow(state: state, kind: kind,
                                width: width, height: height, topGap: top,
-                               compact: keyboardHeight > 0)
+                               compact: kbOverlap > 0)
+                        .environment(\.sideStyle, style)
                         .zIndex(1)
                         .transition(.move(edge: .trailing))
                 }
             }
             .frame(width: size.width, height: size.height, alignment: .topTrailing)
-            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
-                guard let end = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue else { return }
-                // 基準は proxy.frame(in: .global) ではなく、DesignCanvas から Environment で渡された倍率 (designScale) で組み立てる。
-                // global の枠は scaleEffect を反映するかが前提になっていて、反映されないと
-                // 「画面下に付いているか」の判定も割り算も両方狂うため。
-                // DesignCanvas は画面いっぱい (上端 = 画面の上端) なので、この層の実寸の底辺 = 画面の下端。
-                // 実寸の画面の高さ = 設計の高さ (size.height = 820) × designScale
-                let screenH = size.height * designScale
-                // 画面の下にくっついているキーボードだけ避ける (フローティングのキーボードは避けない)。
-                // end は画面座標 (実寸 pt) で届く
-                let docked = end.maxY >= screenH - 1
-                let overlap = docked ? max(0, screenH - end.minY) : 0
-                // キーボードの重なりは「実寸 pt」、このビューの size は「設計 pt」。
-                // iPad では倍率が 約1 なので同じ値でよかったが、iPhone (倍率 約0.48) では
-                // そのまま引くと半分しか持ち上がらず、入力欄がキーボードに隠れていた。
-                // 倍率で割って、設計 pt に直してから使う
-                let overlapDesign = designScale > 0 ? overlap / designScale : overlap
-                withAnimation(.easeOut(duration: 0.22)) { keyboardHeight = overlapDesign }
-            }
         }
         .ignoresSafeArea(.keyboard, edges: .bottom)
-        // この層が自分でキーボードを避けている間は、画面全体を持ち上げる KeyboardLifter を止める (二重に上がるため)
-        .onAppear { KeyboardLifter.shared.sidePanelOpen = state.sidePanel != nil }
-        .onChange(of: state.sidePanel != nil) { open in KeyboardLifter.shared.sidePanelOpen = open }
-        .onDisappear { KeyboardLifter.shared.sidePanelOpen = false }
         .allowsHitTesting(state.sidePanel != nil)
     }
 }
@@ -99,6 +146,7 @@ struct SidePanelLayer: View {
 private struct SideWindowShape: Shape {
     func path(in r: CGRect) -> Path {
         let cham: CGFloat = 12
+        let upper = min(92.25, max(24, r.height * 0.25))
         var p = Path()
         p.move(to: CGPoint(x: r.minX, y: r.minY))
         p.addLine(to: CGPoint(x: r.maxX - cham, y: r.minY))
@@ -106,21 +154,22 @@ private struct SideWindowShape: Shape {
         p.addLine(to: CGPoint(x: r.maxX, y: r.maxY - cham))
         p.addLine(to: CGPoint(x: r.maxX - cham, y: r.maxY))
         p.addLine(to: CGPoint(x: r.minX + 7.5, y: r.maxY))
-        p.addLine(to: CGPoint(x: r.minX + 7.5, y: r.minY + 99.75))
-        p.addLine(to: CGPoint(x: r.minX, y: r.minY + 92.25))
+        p.addLine(to: CGPoint(x: r.minX + 7.5, y: r.minY + upper + 7.5))
+        p.addLine(to: CGPoint(x: r.minX, y: r.minY + upper))
         p.closeSubpath()
         return p
     }
 }
 
 struct SideWindow: View {
-    @ObservedObject var state: EditorState
+    let state: EditorState
     let kind: SidePanel
     let width: CGFloat
     let height: CGFloat
     let topGap: CGFloat
-    /// キーボードが出ているとき (縦が足りないので、説明文を隠す)
+    /// キーボードが出ているとき (縦が足りないので、説明文や余白を詰める)
     let compact: Bool
+    @Environment(\.sideStyle) private var style
 
     /// 出る: 勢いよく入って、最後にすっと止まる / 閉じる: すぐ出ていく
     static let openAnimation = Animation.easeOut(duration: 0.16)
@@ -131,12 +180,6 @@ struct SideWindow: View {
     /// 画面の高さに対する、上と下の空き (本家: 23.4 / 820 と 22.7 / 820。2360 x 1640 のスクリーンショットから実測)
     static let topRatio: CGFloat = 23.4 / 820
     static let bottomRatio: CGFloat = 22.7 / 820
-
-    /// 枠の左端 / 右端から、一覧の行 (選んだ行の灰色の帯) までの空き (本家の実測)。
-    /// 下の入力欄とボタンだけは、右がさらに 12pt 内側 (formTrailingExtra)
-    private static let leadingPad: CGFloat = 34
-    private static let trailingPad: CGFloat = 34
-    fileprivate static let formTrailingExtra: CGFloat = 12
 
     var body: some View {
         VStack(spacing: 0) {
@@ -151,8 +194,8 @@ struct SideWindow: View {
                 SettingWindowContent(state: state)
             }
         }
-        .padding(.leading, Self.leadingPad)
-        .padding(.trailing, Self.trailingPad)
+        .padding(.leading, style.leadingPad)
+        .padding(.trailing, style.trailingPad)
         // 枠の中の何もないところを触ったら、キーボードだけ下げる (ウィンドウは閉じない)
         .background(
             Color.clear
@@ -170,42 +213,6 @@ private func dismissKeyboard() {
     UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
 }
 
-// MARK: - 当たり判定の拡張 (BPM / Effect の入力欄とボタン)
-//
-// iPhone (コンパクト表示) では、設計 pt 44 の入力欄・ボタンが実寸 約21pt しかなく、指で狙えない。
-// さらに SwiftUI の TextField は、文字の 1 行ぶんしか反応しない。外したタッチは窓の背景に落ちて
-// dismissKeyboard() が走るので、「反応しない」うえに、出ていたキーボードまで閉じていた。
-// 見た目とレイアウトはそのままで、触れる範囲だけ上下に広げる (広げた分は、行の間隔でちょうど埋める)。
-
-private struct SideHitExtraKey: EnvironmentKey { static let defaultValue: CGFloat = 0 }
-
-extension EnvironmentValues {
-    /// 入力欄・ボタンの当たり判定を、見た目の上下へ広げる量 (設計 pt・片側)。0 = 見た目のまま
-    fileprivate var sideHitExtra: CGFloat {
-        get { self[SideHitExtraKey.self] }
-        set { self[SideHitExtraKey.self] = newValue }
-    }
-}
-
-/// 見た目の枠を、上下に extra ずつ広げた形 (contentShape 用。extra = 0 なら Rectangle と同じ)
-private struct SideHitShape: Shape {
-    var extra: CGFloat
-    func path(in r: CGRect) -> Path { Path(r.insetBy(dx: 0, dy: -extra)) }
-}
-
-extension SideWindow {
-    /// 当たり判定を片側へ広げる量 (設計 pt)。右ボタン列と同じ基準 (DesignScreen.hitLength = 実寸 約31pt) を使う。
-    /// iPad (コンパクトでない) では 0
-    fileprivate static func hitExtra(scale: CGFloat, phoneCompact: Bool) -> CGFloat {
-        max(0, (DesignScreen.hitLength(44, scale: scale, compact: phoneCompact) - 44) / 2)
-    }
-
-    /// 入力欄・ボタンの行どうしの間隔。広げた当たり判定が隣の行と重ならないように、広げた分だけ空ける (最低 12pt)
-    fileprivate static func formSpacing(hitExtra: CGFloat) -> CGFloat {
-        max(12, hitExtra * 2)
-    }
-}
-
 // MARK: - 部品 (白い縁取りの長方形が基本)
 
 private struct SidePressStyle: ButtonStyle {
@@ -216,13 +223,15 @@ private struct SidePressStyle: ButtonStyle {
 
 private struct SideTitle: View {
     let text: String
-    @Environment(\.panelFontBoost) private var fontBoost
+    var keyboardUp: Bool = false
+    @Environment(\.sideStyle) private var style
+
     var body: some View {
         Text(text)
-            .font(PanelFont.label(22, boost: fontBoost))
+            .font(PanelFont.label(style.titleFont))
             .foregroundColor(.white)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.top, 47)
+            .padding(.top, keyboardUp ? min(8, style.titleTop) : style.titleTop)
             .padding(.bottom, 2)
     }
 }
@@ -232,16 +241,16 @@ private struct SideListRow<Content: View>: View {
     let selected: Bool
     let action: () -> Void
     @ViewBuilder let content: () -> Content
-    @Environment(\.panelFontBoost) private var fontBoost
+    @Environment(\.sideStyle) private var style
 
     var body: some View {
         Button(action: action) {
             content()
-                .font(PanelFont.label(15, boost: fontBoost))
+                .font(PanelFont.label(style.rowFont))
                 .foregroundColor(selected ? Color.white : Color.panelBlue)
-                .padding(.leading, 16.5)
+                .padding(.leading, style.rowLeading)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .frame(height: 31)
+                .frame(height: style.rowHeight)
                 .background(selected ? Color.white.opacity(0.41) : Color.clear)
                 .contentShape(Rectangle())
         }
@@ -253,14 +262,14 @@ private struct SideListRow<Content: View>: View {
 private struct SideFormRow<Content: View>: View {
     let label: String
     @ViewBuilder let content: () -> Content
-    @Environment(\.panelFontBoost) private var fontBoost
+    @Environment(\.sideStyle) private var style
 
     var body: some View {
         HStack(spacing: 0) {
             Text(label)
-                .font(PanelFont.label(22, boost: fontBoost))
+                .font(PanelFont.label(style.labelFont))
                 .foregroundColor(.white)
-                .frame(width: 70, alignment: .leading)
+                .frame(width: style.labelWidth, alignment: .leading)
             Spacer(minLength: 0)
             content()
         }
@@ -271,14 +280,13 @@ private struct SideField: View {
     @Binding var text: String
     let placeholder: String
     let keyboard: UIKeyboardType
-    @Environment(\.panelFontBoost) private var fontBoost
-    @Environment(\.sideHitExtra) private var hitExtra
+    @Environment(\.sideStyle) private var style
     @FocusState private var focused: Bool
 
     var body: some View {
         TextField("", text: $text)
             .focused($focused)
-            .font(PanelFont.label(22, boost: fontBoost))
+            .font(PanelFont.label(style.fieldFont))
             .foregroundColor(.white)
             .tint(.white)
             .multilineTextAlignment(.center)
@@ -286,22 +294,21 @@ private struct SideField: View {
             .autocorrectionDisabled()
             .textInputAutocapitalization(.never)
             .padding(.horizontal, 6)
-            .frame(width: 170, height: 44)
-            // TextField は文字の 1 行ぶんしか反応しないので、枠の全面 (と、広げた上下) を触っても入力に入るようにする。
-            // 文字の行の上は、これまでどおり TextField 自身が受ける (カーソル位置の指定もそのまま)
+            .frame(width: style.fieldWidth, height: style.fieldHeight)
+            // TextField は文字の 1 行ぶんしか反応しないので、枠の全面を触っても入力に入るようにする
             .background(
                 Color.clear
-                    .contentShape(SideHitShape(extra: hitExtra))
+                    .contentShape(Rectangle())
                     .onTapGesture { focused = true }
             )
             .overlay(
                 Text(placeholder)
-                    .font(PanelFont.label(18, boost: fontBoost))
+                    .font(PanelFont.label(style.placeholderFont))
                     .foregroundColor(Color.white.opacity(0.3))
                     .opacity(text.isEmpty ? 1 : 0)
                     .allowsHitTesting(false)
             )
-            .overlay(Rectangle().stroke(Color.white, lineWidth: 2).allowsHitTesting(false))
+            .overlay(Rectangle().stroke(Color.white, lineWidth: style.isCompact ? 1.5 : 2).allowsHitTesting(false))
     }
 }
 
@@ -309,21 +316,20 @@ private struct SideField: View {
 private struct SideButton: View {
     let title: String
     let action: () -> Void
-    @Environment(\.panelFontBoost) private var fontBoost
-    @Environment(\.sideHitExtra) private var hitExtra
+    @Environment(\.sideStyle) private var style
 
     var body: some View {
         Button(action: action) {
-            // 長いラベルは「…」で切らずに折り返す (高さは最低 44pt。短いラベルは今までどおり 1 行・44pt)
+            // 長いラベルは「…」で切らずに折り返す (短いラベルは 1 行)
             Text(title)
-                .font(PanelFont.label(26, boost: fontBoost))
+                .font(PanelFont.label(style.buttonFont))
                 .foregroundColor(.white)
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
-                .padding(.vertical, 6)
-                .frame(maxWidth: .infinity, minHeight: 44)
-                .overlay(Rectangle().stroke(Color.white, lineWidth: 2))
-                .contentShape(SideHitShape(extra: hitExtra))
+                .padding(.vertical, style.isCompact ? 4 : 6)
+                .frame(maxWidth: .infinity, minHeight: style.buttonMinHeight)
+                .overlay(Rectangle().stroke(Color.white, lineWidth: style.isCompact ? 1.5 : 2))
+                .contentShape(Rectangle())
         }
         .buttonStyle(SidePressStyle())
     }
@@ -333,18 +339,17 @@ private struct SideButton: View {
 private struct SideSmallButton: View {
     let title: String
     let action: () -> Void
-    @Environment(\.panelFontBoost) private var fontBoost
-    @Environment(\.sideHitExtra) private var hitExtra
+    @Environment(\.sideStyle) private var style
 
     var body: some View {
         Button(action: action) {
             Text(title)
-                .font(PanelFont.label(16, boost: fontBoost))
+                .font(PanelFont.label(style.smallButtonFont))
                 .foregroundColor(.white)
-                .padding(.horizontal, 10)
-                .frame(height: 44)
+                .padding(.horizontal, style.isCompact ? 8 : 10)
+                .frame(height: style.smallButtonHeight)
                 .overlay(Rectangle().stroke(Color.white.opacity(0.7), lineWidth: 1.5))
-                .contentShape(SideHitShape(extra: hitExtra))
+                .contentShape(Rectangle())
         }
         .buttonStyle(SidePressStyle())
     }
@@ -355,21 +360,20 @@ private struct SideChoice: View {
     let title: String
     let selected: Bool
     let action: () -> Void
-    @Environment(\.panelFontBoost) private var fontBoost
-    @Environment(\.sideHitExtra) private var hitExtra
+    @Environment(\.sideStyle) private var style
 
     var body: some View {
         Button(action: action) {
             Text(title)
-                .font(PanelFont.label(22, boost: fontBoost))
+                .font(PanelFont.label(style.choiceFont))
                 .foregroundColor(selected ? Color.panelBlue : Color.white)
                 .lineLimit(1)
                 .minimumScaleFactor(0.6)          // 「sample-normal」のような長い名前も、半分の幅に収める
                 .padding(.horizontal, 4)
                 .frame(maxWidth: .infinity)
-                .frame(height: 44)
-                .overlay(Rectangle().stroke(selected ? Color.panelBlue : Color.white, lineWidth: 2))
-                .contentShape(SideHitShape(extra: hitExtra))
+                .frame(height: style.choiceHeight)
+                .overlay(Rectangle().stroke(selected ? Color.panelBlue : Color.white, lineWidth: style.isCompact ? 1.5 : 2))
+                .contentShape(Rectangle())
         }
         .buttonStyle(SidePressStyle())
     }
@@ -378,17 +382,16 @@ private struct SideChoice: View {
 // MARK: - BPM list
 
 private struct BPMWindowContent: View {
-    @ObservedObject var state: EditorState
+    let state: EditorState
     /// キーボードが出ているとき (縦が足りないので、入力欄とボタンの間をつめる)
     let compact: Bool
-    @Environment(\.designScale) private var designScale
-    @Environment(\.editorCompact) private var phoneCompact
+    @Environment(\.sideStyle) private var style
     @State private var selectedID: UUID?
     @State private var beatText: String
     @State private var bpmText: String
 
     init(state: EditorState, compact: Bool) {
-        self._state = ObservedObject(wrappedValue: state)
+        self.state = state
         self.compact = compact
         // 開いた最初のフレームから値が入っているように、onAppear ではなくここで決める
         self._beatText = State(initialValue: state.snapBeat(state.currentBeat()).label)
@@ -397,12 +400,9 @@ private struct BPMWindowContent: View {
         self._bpmText = State(initialValue: first)
     }
 
-    /// iPhone のとき、入力欄とボタンの当たり判定を広げる量 (iPad は 0)
-    private var hitExtra: CGFloat { SideWindow.hitExtra(scale: designScale, phoneCompact: phoneCompact) }
-
     var body: some View {
         VStack(spacing: 0) {
-            SideTitle(text: "BPM list")
+            SideTitle(text: "BPM list", keyboardUp: compact)
 
             ScrollView {
                 VStack(spacing: 0) {
@@ -417,7 +417,7 @@ private struct BPMWindowContent: View {
                                 Text(tp.beat.label)
                                     .lineLimit(1)
                                     .fixedSize()
-                                    .frame(width: 57, alignment: .leading)
+                                    .frame(width: style.isCompact ? 50 : 57, alignment: .leading)
                                 Text(String(format: "%.3f", tp.bpm))
                                     .frame(maxWidth: .infinity)
                             }
@@ -428,7 +428,7 @@ private struct BPMWindowContent: View {
             .frame(maxHeight: .infinity)
 
             // 本家: Beat と BPM の行の間は 56pt、BPM の入力欄と Add / Remove の間は 64pt、ボタンの下は 35pt
-            VStack(spacing: SideWindow.formSpacing(hitExtra: hitExtra)) {
+            VStack(spacing: style.formSpacing) {
                 SideFormRow(label: "Beat") {
                     HStack(spacing: 8) {
                         SideSmallButton(title: "現在位置") {
@@ -440,7 +440,7 @@ private struct BPMWindowContent: View {
                 SideFormRow(label: "BPM") {
                     SideField(text: $bpmText, placeholder: "132", keyboard: .decimalPad)
                 }
-                HStack(spacing: 24) {
+                HStack(spacing: style.buttonRowSpacing) {
                     SideButton(title: "Add") {
                         if let b = Beat.parse(beatText), let v = Double(bpmText) {
                             state.addOrReplaceBPM(beat: b, bpm: v)
@@ -460,12 +460,11 @@ private struct BPMWindowContent: View {
                         selectedID = state.chart.times.first?.id
                     }
                 }
-                .padding(.top, compact ? 0 : 52)
+                .padding(.top, compact ? 0 : style.buttonTopExtra)
             }
-            .environment(\.sideHitExtra, hitExtra)
-            .padding(.trailing, SideWindow.formTrailingExtra)
-            .padding(.top, 10)
-            .padding(.bottom, compact ? 15 : 35)
+            .padding(.trailing, style.formTrailingExtra)
+            .padding(.top, compact ? 4 : 10)
+            .padding(.bottom, compact ? style.keyboardBottomPad : style.bottomPad)
         }
     }
 }
@@ -473,28 +472,23 @@ private struct BPMWindowContent: View {
 // MARK: - Effect list (scroll / jump)
 
 private struct EffectWindowContent: View {
-    @ObservedObject var state: EditorState
+    let state: EditorState
     let compact: Bool
-    @Environment(\.panelFontBoost) private var fontBoost
-    @Environment(\.designScale) private var designScale
-    @Environment(\.editorCompact) private var phoneCompact
+    @Environment(\.sideStyle) private var style
     @State private var selectedID: UUID? = nil
     @State private var beatText: String
     @State private var kind: EffectPoint.Kind = .scroll
     @State private var valueText = "1"
 
     init(state: EditorState, compact: Bool) {
-        self._state = ObservedObject(wrappedValue: state)
+        self.state = state
         self.compact = compact
         self._beatText = State(initialValue: state.snapBeat(state.currentBeat()).label)
     }
 
-    /// iPhone のとき、入力欄とボタンの当たり判定を広げる量 (iPad は 0)
-    private var hitExtra: CGFloat { SideWindow.hitExtra(scale: designScale, phoneCompact: phoneCompact) }
-
     var body: some View {
         VStack(spacing: 0) {
-            SideTitle(text: "Effect list")
+            SideTitle(text: "Effect list", keyboardUp: compact)
 
             // effect は 1000 件を超える譜面もあるので、見えている行だけ作る (LazyVStack)。
             // 全行を一度に作ると、開くのにとても時間がかかっていた
@@ -503,11 +497,11 @@ private struct EffectWindowContent: View {
                 LazyVStack(spacing: 0) {
                     if effects.isEmpty {
                         Text("effect はまだありません")
-                            .font(PanelFont.label(15, boost: fontBoost))
+                            .font(PanelFont.label(style.rowFont))
                             .foregroundColor(Color.white.opacity(0.5))
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.leading, 16.5)
-                            .frame(height: 31)
+                            .padding(.leading, style.rowLeading)
+                            .frame(height: style.rowHeight)
                     }
                     ForEach(effects) { e in
                         SideListRow(selected: e.id == selectedID, action: {
@@ -520,12 +514,12 @@ private struct EffectWindowContent: View {
                                 Text(e.beat.label)
                                     .lineLimit(1)
                                     .fixedSize()
-                                    .frame(width: 100, alignment: .leading)
+                                    .frame(width: style.isCompact ? 78 : 100, alignment: .leading)
                                 Text(e.kind.label)
-                                    .frame(width: 70, alignment: .leading)
+                                    .frame(width: style.isCompact ? 54 : 70, alignment: .leading)
                                 Text(e.valueText)
                                     .frame(maxWidth: .infinity, alignment: .trailing)
-                                    .padding(.trailing, 16.5)
+                                    .padding(.trailing, style.rowLeading)
                             }
                         }
                     }
@@ -533,7 +527,7 @@ private struct EffectWindowContent: View {
             }
             .frame(maxHeight: .infinity)
 
-            VStack(spacing: SideWindow.formSpacing(hitExtra: hitExtra)) {
+            VStack(spacing: style.formSpacing) {
                 SideFormRow(label: "Beat") {
                     HStack(spacing: 8) {
                         SideSmallButton(title: "現在位置") {
@@ -542,7 +536,7 @@ private struct EffectWindowContent: View {
                         SideField(text: $beatText, placeholder: "8:0/4", keyboard: .numbersAndPunctuation)
                     }
                 }
-                HStack(spacing: 24) {
+                HStack(spacing: style.buttonRowSpacing) {
                     SideChoice(title: "scroll", selected: kind == .scroll) { kind = .scroll }
                     SideChoice(title: "jump", selected: kind == .jump) { kind = .jump }
                 }
@@ -555,12 +549,12 @@ private struct EffectWindowContent: View {
                     Text(kind == .scroll
                          ? "scroll: その拍から、譜面の流れる速さが 値 倍になります (1 = 普通 / 0 = 止まる / マイナス = 逆走)。"
                          : "jump: その拍になった瞬間、譜面が先へ一気に飛びます。値は ms で、1000 = 1 秒間に進む距離ぶん (そのときの scroll の値に比例: scroll 0 なら飛ばず、2 なら 2 倍飛びます)。")
-                        .font(.system(size: 11 * state.smallTextBoost))
+                        .font(.system(size: style.noteFont(smallTextScale: state.smallTextScale)))
                         .foregroundColor(Color.white.opacity(0.55))
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .fixedSize(horizontal: false, vertical: true)
                 }
-                HStack(spacing: 24) {
+                HStack(spacing: style.buttonRowSpacing) {
                     SideButton(title: "Add") {
                         let text = valueText.normalizedForNumberInput
                         // 拍はマイナスも可 (曲の頭より前に置く effect)。値のマイナスは、scroll なら逆走 / jump なら奥へ戻る
@@ -583,10 +577,9 @@ private struct EffectWindowContent: View {
                     }
                 }
             }
-            .environment(\.sideHitExtra, hitExtra)
-            .padding(.trailing, SideWindow.formTrailingExtra)
-            .padding(.top, 10)
-            .padding(.bottom, compact ? 15 : 35)
+            .padding(.trailing, style.formTrailingExtra)
+            .padding(.top, compact ? 4 : 10)
+            .padding(.bottom, compact ? style.keyboardBottomPad : style.bottomPad)
         }
     }
 }
@@ -604,34 +597,34 @@ private struct SideWideField: View {
     @Binding var text: String
     var keyboard: UIKeyboardType = .default
     var isFileName = false      // ファイル名の欄は、先頭を勝手に大文字にしない
-    @Environment(\.panelFontBoost) private var fontBoost
+    @Environment(\.sideStyle) private var style
 
     var body: some View {
         TextField("", text: $text)
-            .font(PanelFont.label(22, boost: fontBoost))
+            .font(PanelFont.label(style.fieldFont))
             .foregroundColor(.white)
             .tint(.white)
             .multilineTextAlignment(.leading)
             .keyboardType(keyboard)
             .autocorrectionDisabled()
             .textInputAutocapitalization(isFileName ? TextInputAutocapitalization.never : nil)
-            .padding(.horizontal, 12)
+            .padding(.horizontal, style.isCompact ? 8 : 12)
             .frame(maxWidth: .infinity)
-            .frame(height: 44)
-            .overlay(Rectangle().stroke(Color.white, lineWidth: 2))
+            .frame(height: style.fieldHeight)
+            .overlay(Rectangle().stroke(Color.white, lineWidth: style.isCompact ? 1.5 : 2))
     }
 }
 
 private struct InformationWindowContent: View {
-    @ObservedObject var state: EditorState
-    @Environment(\.panelFontBoost) private var fontBoost
+    let state: EditorState
+    @Environment(\.sideStyle) private var style
     @State private var offsetText: String
     @State private var soundText: String        // 曲のファイル (mc の sound)
     @State private var backgroundText: String   // 背景ファイル (mc の meta.background)
     @State private var photoItem: PhotosPickerItem? = nil
 
     init(state: EditorState) {
-        self._state = ObservedObject(wrappedValue: state)
+        self.state = state
         // 開いた最初のフレームから値が入っているように、ここで決める
         self._offsetText = State(initialValue: String(state.chart.offsetMs))
         // mc に名前が書いていないときは、読み込んだファイルの名前を出す
@@ -669,36 +662,36 @@ private struct InformationWindowContent: View {
                     }
                 }
                 Text(audioInfo)
-                    .font(.system(size: 11 * state.smallTextBoost))
+                    .font(.system(size: style.noteFont(smallTextScale: state.smallTextScale)))
                     .foregroundColor(Color.white.opacity(0.55))
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(.top, 14)
-            .padding(.bottom, 35)
+            .padding(.top, style.isCompact ? 10 : 14)
+            .padding(.bottom, style.bottomPad)
         }
         .scrollDismissesKeyboard(.interactively)
         .frame(maxHeight: .infinity)
         // 打っている途中の "-" だけなどは数として読めないので、読めたときだけ反映する (マイナスのオフセットも打てる)
-        .onChange(of: offsetText) { text in
+        .onChange(of: offsetText) { _, text in
             if let v = Int(text.trimmingCharacters(in: .whitespaces)), v != state.chart.offsetMs {
                 state.setOffset(v)
             }
         }
         // ファイル名は、打った文字をそのまま mc に書く (空にもできる。空のときは、読み込んだファイルの名前が使われる)
-        .onChange(of: soundText) { text in
+        .onChange(of: soundText) { _, text in
             if text == state.chart.soundFile { return }
             if text.isEmpty && state.chart.soundEntries.isEmpty { return }   // 無いものを、空の名前で作らない
             state.chart.soundFile = text
             state.metaChanged()
         }
-        .onChange(of: backgroundText) { text in
+        .onChange(of: backgroundText) { _, text in
             if text == state.chart.metaString(["background"]) { return }
             state.chart.setMetaString(["background"], text)
             state.metaChanged()
         }
         // 写真を選んだら、背景に入れ替える。変換 (HEIC → JPEG など) は重いので、別スレッドで行う
-        .onChange(of: photoItem) { item in
+        .onChange(of: photoItem) { _, item in
             guard let item = item else { return }
             Task {
                 let raw = try? await item.loadTransferable(type: Data.self)
@@ -725,11 +718,11 @@ private struct InformationWindowContent: View {
     private var photoButton: some View {
         PhotosPicker(selection: $photoItem, matching: .images) {
             Text("写真から読み込む")
-                .font(PanelFont.label(22, boost: fontBoost))
+                .font(PanelFont.label(style.fieldFont))
                 .foregroundColor(.white)
                 .frame(maxWidth: .infinity)
-                .frame(height: 44)
-                .overlay(Rectangle().stroke(Color.white, lineWidth: 2))
+                .frame(height: style.fieldHeight)
+                .overlay(Rectangle().stroke(Color.white, lineWidth: style.isCompact ? 1.5 : 2))
                 .contentShape(Rectangle())
         }
         .buttonStyle(SidePressStyle())
@@ -748,15 +741,15 @@ private struct InformationWindowContent: View {
 
     /// 名前を上に、中身を下に (本家: 1 組 89pt おき)
     private func labeled<Content: View>(_ label: String, @ViewBuilder _ content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: style.isCompact ? 4 : 6) {
             Text(label)
-                .font(PanelFont.label(22, boost: fontBoost))
+                .font(PanelFont.label(style.labelFont))
                 .foregroundColor(.white)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .frame(height: 26)
+                .frame(height: style.isCompact ? 20 : 26)
             content()
         }
-        .padding(.bottom, 13)
+        .padding(.bottom, style.isCompact ? 10 : 13)
     }
 
     private func metaBinding(_ path: [String]) -> Binding<String> {
@@ -784,13 +777,8 @@ private struct SideDivider: View {
 }
 
 private struct SettingWindowContent: View {
-    @ObservedObject var state: EditorState
-    @Environment(\.panelFontBoost) private var fontBoost
-    @Environment(\.designScale) private var designScale
-    @Environment(\.editorCompact) private var phoneCompact
-
-    /// iPhone のとき、ノーツサウンドの種類ボタンの当たり判定を広げる量 (iPad は 0)
-    private var hitExtra: CGFloat { SideWindow.hitExtra(scale: designScale, phoneCompact: phoneCompact) }
+    @Bindable var state: EditorState
+    @Environment(\.sideStyle) private var style
 
     // SwiftUI の VStack は 1 つのブロックに 10 個までしか並べられないので、まとまりごとに分けてある
     var body: some View {
@@ -798,7 +786,7 @@ private struct SettingWindowContent: View {
             SideTitle(text: "SETTING")
 
             ScrollView(.vertical, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: style.sectionSpacing) {
                     volumeRows
                     SideDivider()
                     backgroundRows
@@ -816,7 +804,7 @@ private struct SettingWindowContent: View {
                     }
                 }
                 .padding(.top, 8)
-                .padding(.bottom, 35)
+                .padding(.bottom, style.bottomPad)
             }
             .frame(maxHeight: .infinity)
         }
@@ -824,7 +812,7 @@ private struct SettingWindowContent: View {
 
     /// 曲の音量 / ノーツサウンドの音量 / ノーツサウンドの種類
     private var volumeRows: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: style.sectionSpacing) {
             sliderRow(title: "曲の音量", text: percent(state.musicVolume),
                       value: $state.musicVolume, range: 0...1, step: 0.05, onEditingChanged: nil)
 
@@ -841,22 +829,21 @@ private struct SettingWindowContent: View {
     /// ノーツサウンドの種類 (hit / hit-1 / hit-2 / sample-normal)。選んでいるものが水色 (保存される)。
     /// 押した時に1回鳴らして、音を確かめられる
     private var noteSoundRows: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: style.sectionSpacing) {
             Text("ノーツサウンドの種類")
-                .font(PanelFont.label(21, boost: fontBoost))
+                .font(PanelFont.label(style.settingTitleFont))
                 .foregroundColor(.white)
 
-            VStack(spacing: SideWindow.formSpacing(hitExtra: hitExtra)) {
-                HStack(spacing: 16) {
+            VStack(spacing: style.formSpacing) {
+                HStack(spacing: style.isCompact ? 10 : 16) {
                     soundChoice(.hit)
                     soundChoice(.hit1)
                 }
-                HStack(spacing: 16) {
+                HStack(spacing: style.isCompact ? 10 : 16) {
                     soundChoice(.hit2)
                     soundChoice(.sampleNormal)
                 }
             }
-            .environment(\.sideHitExtra, hitExtra)
 
             note("ノーツサウンドは、再生中にノーツが再生ラインに触れる瞬間と、テストプレイで叩いた瞬間に鳴ります。0% で消せます。ノーツが同時に来たときは、個数が多いほど大きな音で鳴ります (\(KeySound.maxChord) 個以上は同じ大きさ)。")
         }
@@ -873,7 +860,7 @@ private struct SettingWindowContent: View {
     @ViewBuilder
     private var backgroundRows: some View {
         if state.bgImage != nil {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: style.sectionSpacing) {
                 sliderRow(title: "背景画像の暗さ", text: percent(state.bgDim),
                           value: $state.bgDim, range: 0...0.95, step: 0.05, onEditingChanged: nil)
                 SideDivider()
@@ -881,9 +868,9 @@ private struct SettingWindowContent: View {
         }
     }
 
-    /// チェックボックス 8 つ
+    /// チェックボックス 10 個
     private var checkRows: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: style.sectionSpacing) {
             checkRow(title: "立ち上がりをはっきりさせる (伸ばす窓を小さく)",
                      note: "伸ばした音の、ドラムなどの出だしのにじみが約半分になります (0.1倍で前46ms・後74ms → 前26ms・後36ms)。そのかわり 60Hz付近の低音が少しゆらぎます。次の再生から変わります。",
                      isOn: $state.sharpStretch)
@@ -949,7 +936,7 @@ private struct SettingWindowContent: View {
     private var playInfoText: some View {
         if !state.playInfo.isEmpty {
             Text(state.playInfo)
-                .font(.system(size: 11 * state.smallTextBoost, design: .monospaced))
+                .font(.system(size: style.noteFont(smallTextScale: state.smallTextScale), design: .monospaced))
                 .foregroundColor(Color.laneCyan.opacity(0.8))
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -961,7 +948,7 @@ private struct SettingWindowContent: View {
 
     private func note(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: 11 * state.smallTextBoost))
+            .font(.system(size: style.noteFont(smallTextScale: state.smallTextScale)))
             .foregroundColor(Color.white.opacity(0.55))
             .frame(maxWidth: .infinity, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
@@ -974,11 +961,11 @@ private struct SettingWindowContent: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack {
                 Text(title)
-                    .font(PanelFont.label(21, boost: fontBoost))
+                    .font(PanelFont.label(style.settingTitleFont))
                     .foregroundColor(.white)
                 Spacer(minLength: 8)
                 Text(text)
-                    .font(PanelFont.label(21, boost: fontBoost))
+                    .font(PanelFont.label(style.settingTitleFont))
                     .foregroundColor(Color.panelBlue)
             }
             Slider(value: value, in: range, step: step, onEditingChanged: { editing in
@@ -1007,7 +994,7 @@ private struct SettingWindowContent: View {
 
     /// 波形 / スペクトログラムをレーンの背景に重ねる (保存される。初期値オフ)。オンにした最初の 1 回だけ曲を計算する (AudioVisuals.swift)
     private var audioVisualRows: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: style.sectionSpacing) {
             checkRow(title: "波形を表示", isOn: $state.showWaveform)
             SideDivider()
             checkRow(title: "スペクトログラムを表示", isOn: $state.showSpectrogram)
@@ -1017,7 +1004,7 @@ private struct SettingWindowContent: View {
     /// 表示の調整 (主に iPhone 向け): 小さい文字の拡大率 / UI調整モード / Adv. メニューの幅 / ノーツの切り取り。どれも保存される
     /// (VStack の 1 ブロックは 10 個までなので、まとまりごとに分けてある)
     private var displayRows: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: style.sectionSpacing) {
             textSizeRows
             SideDivider()
             noteHeightRow
@@ -1030,7 +1017,7 @@ private struct SettingWindowContent: View {
 
     /// 小さい文字の大きさ (100% 〜 300%)
     private var textSizeRows: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: style.sectionSpacing) {
             sliderRow(title: "小さい文字の大きさ", text: percent(state.smallTextScale),
                       value: $state.smallTextScale, range: EditorState.smallTextScaleRange, step: 0.05,
                       onEditingChanged: nil)
@@ -1045,7 +1032,7 @@ private struct SettingWindowContent: View {
 
     /// ノーツの縦幅 (100% 〜 240%、保存される)。タップ / ウィップの棒の見た目の高さと、触れる範囲 (当たり判定) の高さが、同じ倍率で変わる
     private var noteHeightRow: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: style.sectionSpacing) {
             sliderRow(title: "ノーツの縦幅", text: percent(state.noteHeightScale),
                       value: $state.noteHeightScale, range: EditorState.noteHeightScaleRange, step: 0.05,
                       onEditingChanged: nil)
@@ -1066,7 +1053,7 @@ private struct SettingWindowContent: View {
 
     /// プラグインメニューの幅 / ノーツの切り取り / はみ出しノーツ
     private var advAndClipRows: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: style.sectionSpacing) {
             sliderRow(title: "プラグインメニューの幅", text: "\(Int(state.advPanelWidth))pt",
                       value: $state.advPanelWidth, range: EditorState.advPanelWidthRange, step: 4,
                       onEditingChanged: nil)
@@ -1097,24 +1084,24 @@ private struct SettingWindowContent: View {
             Button {
                 isOn.wrappedValue.toggle()
             } label: {
-                HStack(spacing: 12) {
+                HStack(spacing: style.isCompact ? 10 : 12) {
                     ZStack {
                         Rectangle()
-                            .stroke(isOn.wrappedValue ? Color.panelBlue : Color.white, lineWidth: 2)
+                            .stroke(isOn.wrappedValue ? Color.panelBlue : Color.white, lineWidth: style.isCompact ? 1.5 : 2)
                         if isOn.wrappedValue {
                             Image(systemName: "checkmark")
-                                .font(.system(size: 16, weight: .bold))
+                                .font(.system(size: style.checkMarkFont, weight: .bold))
                                 .foregroundColor(Color.panelBlue)
                         }
                     }
-                    .frame(width: 28, height: 28)
+                    .frame(width: style.checkBoxSize, height: style.checkBoxSize)
                     Text(title)
-                        .font(PanelFont.label(18, boost: fontBoost))
+                        .font(PanelFont.label(style.checkTitleFont))
                         .foregroundColor(.white)
                         .multilineTextAlignment(.leading)
                     Spacer(minLength: 0)
                 }
-                .frame(minHeight: 36)
+                .frame(minHeight: style.isCompact ? 32 : 36)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)

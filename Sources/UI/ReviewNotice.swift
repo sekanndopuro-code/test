@@ -51,7 +51,7 @@ struct ReviewNoticeLayer: View {
             .opacity(opacity)
             .padding(.top, 22)
             .allowsHitTesting(false)
-            .onChange(of: tick) { _ in show() }
+            .onChange(of: tick) { _, _ in show() }
     }
 
     private func show() {

@@ -71,6 +71,15 @@ enum PhonePreview {
     static var isAvailable: Bool {
         UIDevice.current.userInterfaceIdiom == .pad
     }
+
+    /// iPhone 実機、または iPad 上で iPhone プレビューが有効か
+    static var isPhoneLike: Bool {
+        if isAvailable {
+            let raw = UserDefaults.standard.string(forKey: deviceKey) ?? ""
+            return PhonePreviewDevice(rawValue: raw)?.size != nil
+        }
+        return UIDevice.current.userInterfaceIdiom == .phone
+    }
 }
 
 /// アプリ全体を包む。プレビューがオフ (または iPad 以外) のときは、中身をそのまま出すだけで何も変えない
@@ -108,6 +117,7 @@ struct PhonePreviewHost<Content: View>: View {
                 .overlay(PhoneBezelOverlay(device: device))
                 .overlay(shape.stroke(Color.white.opacity(0.35), lineWidth: 2))
                 .scaleEffect(realSize ? PhonePreview.realSizeScale : 1)
+                .environment(\.phonePreviewDevice, device)
         }
         .overlay(alignment: .top) {
             caption(device: device, size: size)

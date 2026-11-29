@@ -265,12 +265,12 @@ final class PluginImagePreviewModel: ObservableObject {
 // MARK: - 画面
 
 struct PluginImagePreviewCard: View {
-    @ObservedObject var state: EditorState
+    let state: EditorState
     let dialog: PluginDialog
     @StateObject private var model: PluginImagePreviewModel
 
     init(state: EditorState, dialog: PluginDialog) {
-        _state = ObservedObject(wrappedValue: state)
+        self.state = state
         self.dialog = dialog
         _model = StateObject(wrappedValue: PluginImagePreviewModel(data: dialog.imageData, params: dialog.imageParams))
     }

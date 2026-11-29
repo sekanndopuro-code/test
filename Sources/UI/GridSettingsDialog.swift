@@ -63,7 +63,7 @@ private struct GridDialogButtonStyle: ButtonStyle {
 }
 
 struct GridSettingsDialog: View {
-    @ObservedObject var state: EditorState
+    let state: EditorState
     @Environment(\.panelFontBoost) private var fontBoost
 
     /// 編集中の値。「完了」で state に書き込み、「戻る」なら捨てる (今までのシートと同じ)

@@ -63,17 +63,8 @@ struct RootView: View {
     var body: some View {
         ZStack {
             if let st = editor {
-                // どの画面比率でも、高さ 820pt の設計画面に載せる (DesignCanvas / EditorView.swift)
-                DesignCanvas { EditorView(state: st) }
-                    // 本家と同じく、画面の下端 (ホームインジケータの下) までUIを続ける。
-                    // .all = キーボードの分も無視する (キーボードが出ても画面の高さが縮まず、倍率が変わらない)。
-                    // BPM / Effect のウィンドウは、SwiftUI の標準のキーボード回避で、キーボードの高さぶんだけ上がる
-                    .ignoresSafeArea(.all, edges: [.top, .leading, .trailing, .bottom])
-                    // 下端を「遅延」にして、ホームバー (画面下の横棒) を半透明のままにする。本家 Malody と同じく、
-                    // はっきり上へ持ち上げるまでは反応しない (横になぞる動きでは、白くならず、アプリの切り替えも起きない)。
-                    // ホームバーを隠す (persistentSystemOverlays(.hidden)) と、下端に触れた瞬間に白く出て反応してしまうので、隠さない。
-                    // (ノーツ幅スライダーやレーン下側のドラッグで、うっかりホーム画面へ戻るのを防ぐ。ホームへ戻るときは、下端から2回スワイプする)
-                    .defersSystemGestures(on: .bottom)
+                // 2 層構成: 下層は Malody 820pt 設計キャンバス、上層 (サイドパネル・ダイアログ・トースト・UI調整) は実寸ネイティブ座標
+                EditorHostView(state: st)
             } else {
                 importView
             }
@@ -90,10 +81,8 @@ struct RootView: View {
             importMode = .files
             importFiles([url])
         }
-        // キーボードが出たとき、入力中の欄が見えるよう画面を持ち上げる仕組みを起動する。
         // 起動直後に 1 回だけ前回の残骸ステージングファイルを掃除する。
         .onAppear {
-            KeyboardLifter.shared.start()
             if !didCleanupStaging {
                 didCleanupStaging = true
                 Task.detached(priority: .utility) { MediaStaging.cleanupAll() }

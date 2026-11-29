@@ -12,7 +12,7 @@ struct AdvPanel: View {
     /// 実際の幅は state.advPanelWidth (SETTING の「プラグインメニューの幅」で変更でき、保存される)
     static let width: CGFloat = 196
 
-    @ObservedObject var state: EditorState
+    let state: EditorState
     @ObservedObject private var store = PluginStore.shared
 
     /// 小さい文字の拡大率 (SETTING の「小さい文字の大きさ」。iPhone 表示のときだけ 1 より大きい)
@@ -40,7 +40,7 @@ struct AdvPanel: View {
         .frame(maxHeight: .infinity)
         .background(Color(white: 0.06))
         .overlay(Rectangle().fill(Color.white.opacity(0.3)).frame(width: 1), alignment: .trailing)
-        .onChange(of: state.advOpen) { open in
+        .onChange(of: state.advOpen) { _, open in
             if open { store.reload() }      // Files アプリで Plugins フォルダをいじったあと、開いたときに読み直す
         }
     }
@@ -238,7 +238,8 @@ struct AdvPanel: View {
 
 /// 画面全体の上に重ねる。出ている間はほかの操作を受けない (プラグインはここで答えを待っている)
 struct PluginDialogLayer: View {
-    @ObservedObject var state: EditorState
+    let state: EditorState
+    let keyboard: KeyboardObserver
 
     var body: some View {
         if let d = state.pluginDialog {
@@ -247,7 +248,7 @@ struct PluginDialogLayer: View {
                 PluginImagePreviewCard(state: state, dialog: d)
                     .id(d.id)
             } else {
-                PluginDialogCard(state: state, dialog: d)
+                PluginDialogCard(state: state, dialog: d, keyboard: keyboard)
                     .id(d.id)
             }
         }
@@ -255,84 +256,101 @@ struct PluginDialogLayer: View {
 }
 
 struct PluginDialogCard: View {
-    @ObservedObject var state: EditorState
+    let state: EditorState
     let dialog: PluginDialog
+    let keyboard: KeyboardObserver
     @State private var text: String
     @FocusState private var focused: Bool
 
-    init(state: EditorState, dialog: PluginDialog) {
-        _state = ObservedObject(wrappedValue: state)
+    init(state: EditorState, dialog: PluginDialog, keyboard: KeyboardObserver) {
+        self.state = state
         self.dialog = dialog
+        self.keyboard = keyboard
         _text = State(initialValue: dialog.defaultText)
     }
 
     var body: some View {
-        ZStack(alignment: .top) {
-            Color.black.opacity(0.55)
-                .ignoresSafeArea()
-                .contentShape(Rectangle())
-                .onTapGesture {}
-            VStack(spacing: 12) {
-                Text(dialog.title)
-                    .font(.system(size: 15, weight: .bold))
-                    .foregroundColor(Color.laneCyan)
-                    .multilineTextAlignment(.center)
-                if !dialog.message.isEmpty {
-                    ScrollView(.vertical) {
-                        Text(dialog.message)
-                            .font(.system(size: 14))
-                            .foregroundColor(.white)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .frame(maxHeight: 170)
+        GeometryReader { proxy in
+            let bottomOverlap: CGFloat = {
+                guard keyboard.overlapHeight > 0 else { return 0 }
+                if let kbMinY = keyboard.keyboardMinY {
+                    return max(0, proxy.frame(in: .global).maxY - kbMinY)
                 }
-                if dialog.kind == .input {
-                    TextField("", text: $text)
-                        .textFieldStyle(.roundedBorder)
-                        .focused($focused)
-                        .onSubmit { state.resolvePluginDialog(text) }
-                        .onAppear { focused = true }
-                }
-                if dialog.kind == .choice {
-                    // GetUserOption: 選択肢の一覧 (多いときは縦にスクロール)。押したものの番号 (0 始まり) を答えにする
-                    ScrollView(.vertical) {
-                        VStack(spacing: 6) {
-                            ForEach(0..<dialog.options.count, id: \.self) { i in
-                                Button {
-                                    state.resolvePluginDialog(String(i))
-                                } label: {
-                                    Text(dialog.options[i])
-                                        .font(.system(size: 14, weight: .semibold))
-                                        .foregroundColor(.white)
-                                        .frame(maxWidth: .infinity)
-                                        .padding(.vertical, 9)
-                                        .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.1)))
+                return keyboard.overlapHeight
+            }()
+            let availableH = max(120, proxy.size.height - bottomOverlap - 24)
+
+            ZStack(alignment: .top) {
+                Color.black.opacity(0.55)
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture {}
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(spacing: 12) {
+                        Text(dialog.title)
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundColor(Color.laneCyan)
+                            .multilineTextAlignment(.center)
+                        if !dialog.message.isEmpty {
+                            ScrollView(.vertical) {
+                                Text(dialog.message)
+                                    .font(.system(size: 14))
+                                    .foregroundColor(.white)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .frame(maxHeight: bottomOverlap > 0 ? 90 : 170)
+                        }
+                        if dialog.kind == .input {
+                            TextField("", text: $text)
+                                .textFieldStyle(.roundedBorder)
+                                .focused($focused)
+                                .onSubmit { state.resolvePluginDialog(text) }
+                                .onAppear { focused = true }
+                        }
+                        if dialog.kind == .choice {
+                            // GetUserOption: 選択肢の一覧 (多いときは縦にスクロール)。押したものの番号 (0 始まり) を答えにする
+                            ScrollView(.vertical) {
+                                VStack(spacing: 6) {
+                                    ForEach(0..<dialog.options.count, id: \.self) { i in
+                                        Button {
+                                            state.resolvePluginDialog(String(i))
+                                        } label: {
+                                            Text(dialog.options[i])
+                                                .font(.system(size: 14, weight: .semibold))
+                                                .foregroundColor(.white)
+                                                .frame(maxWidth: .infinity)
+                                                .padding(.vertical, 9)
+                                                .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.1)))
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
                                 }
-                                .buttonStyle(.plain)
+                            }
+                            .frame(maxHeight: 300)
+                        }
+                        HStack(spacing: 12) {
+                            if dialog.kind == .input || dialog.kind == .choice {
+                                Button("キャンセル") { state.resolvePluginDialog(nil) }
+                                    .buttonStyle(.bordered)
+                            }
+                            if dialog.kind != .choice {
+                                Button("OK") {
+                                    state.resolvePluginDialog(dialog.kind == .input ? text : "")
+                                }
+                                .buttonStyle(.borderedProminent)
                             }
                         }
                     }
-                    .frame(maxHeight: 300)
+                    .padding(16)
                 }
-                HStack(spacing: 12) {
-                    if dialog.kind == .input || dialog.kind == .choice {
-                        Button("キャンセル") { state.resolvePluginDialog(nil) }
-                            .buttonStyle(.bordered)
-                    }
-                    if dialog.kind != .choice {
-                        Button("OK") {
-                            state.resolvePluginDialog(dialog.kind == .input ? text : "")
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
-                }
+                .frame(maxWidth: 420, maxHeight: availableH)
+                .fixedSize(horizontal: false, vertical: true)
+                .background(RoundedRectangle(cornerRadius: 12).fill(Color(white: 0.12)))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.35), lineWidth: 1))
+                .padding(.top, bottomOverlap > 0 ? 12 : 24)
+                .padding(.horizontal, 16)
             }
-            .padding(16)
-            .frame(maxWidth: 420)
-            .background(RoundedRectangle(cornerRadius: 12).fill(Color(white: 0.12)))
-            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.35), lineWidth: 1))
-            .padding(.top, 24)
-            .padding(.horizontal, 16)
+            .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
         }
     }
 }

@@ -163,15 +163,15 @@ extension EditorState {
     /// 譜面全体の全スライドで、同一スライド内の seg 配列に同じ beat があれば後の要素を 1/65536 (2^16) 刻みで後ろへずらす。
     /// 重複が 0 件なら「0 issue found」を出し、1 件以上直したら Undo を積んで件数をトースト表示する
     func reviewFixDuplicateSegBeats() {
-        var updatedNotes = chart.notes
-        let result = Self.deduplicateSegBeats(in: &updatedNotes)
+        var result: (slides: Int, segs: Int) = (0, 0)
+        mutateChart { c in
+            result = Self.deduplicateSegBeats(in: &c.notes)
+            return result.segs > 0
+        }
         guard result.segs > 0 else {
             reviewNoticeTick &+= 1
             return
         }
-        pushUndo()
-        chart.notes = updatedNotes
-        chartChanged()
         showToast("\(result.slides) 本のスライドで \(result.segs) 個の重複を修正しました (Undo で戻せます)", seconds: 3.0)
     }
 
@@ -207,18 +207,18 @@ extension EditorState {
             showToast("はみ出しているノーツはありません", seconds: 2.6)
             return
         }
-        pushUndo()
-        for i in chart.notes.indices {
-            let n = chart.notes[i]
-            var relMin = 0
-            var relMax = 0
-            for s in n.segs {
-                relMin = min(relMin, s.x)
-                relMax = max(relMax, s.x)
+        mutateChart { c in
+            for i in c.notes.indices {
+                let n = c.notes[i]
+                var relMin = 0
+                var relMax = 0
+                for s in n.segs {
+                    relMin = min(relMin, s.x)
+                    relMax = max(relMax, s.x)
+                }
+                c.notes[i].x = self.laneFittedHead(n.x, width: n.w, relMin: relMin, relMax: relMax, origHead: nil)
             }
-            chart.notes[i].x = laneFittedHead(n.x, width: n.w, relMin: relMin, relMax: relMax, origHead: nil)
         }
-        chartChanged()
         let (rest, _) = overflowNotes()
         if rest == 0 {
             showToast("\(count) 個のノーツを枠に収めました (Undo で戻せます)", seconds: 2.6)
@@ -267,6 +267,7 @@ extension EditorState {
     func quitEditor() {
         popup = .none
         if isPlaying { pause() }
+        settings.flushPendingSaves()
         saveNow()
         if diskConflict { return }     // Malody 側が書き換えていて保存を止めたとき: 確認ダイアログの返事を待つ (閉じると、このエディタの編集が消える)
         onClose?()

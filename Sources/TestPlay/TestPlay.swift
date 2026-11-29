@@ -584,7 +584,7 @@ struct TestPlayScreen: View {
         }
         // fullScreenCover が出ている間、エディタ側のタッチエフェクトは外れる (EditorView の .background を参照)。
         // プレイ中の指の位置の表示は、エディタのチェックボックスと同じ ON/OFF に従う
-        .background(TouchEffectInstaller(enabled: launch.touchEffect))
+        .background(WindowTouchOverlayInstaller(touchEffectEnabled: launch.touchEffect))
         .statusBarHidden(true)      // fullScreenCover は別の画面扱いなので、ここにも付ける
         .persistentSystemOverlays(.hidden)      // ホームバーも同じ (EditorView と同じ設定。RootView を参照)
         .defersSystemGestures(on: .bottom)

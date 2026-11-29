@@ -6,15 +6,18 @@ import UIKit
 /// TimelineView の中の Canvas は、クロージャが timeline.date を使っていないと
 /// SwiftUI が「中身は変わっていない」と判断して再描画しない。
 /// → 毎フレーム変わる値 (frame) をクロージャに取り込ませて、必ず描き直させる。
-struct FrameCanvas: View {
-    @ObservedObject var state: EditorState
+struct FrameCanvas<Trigger: Equatable>: View {
+    let isPlaying: Bool
+    let trigger: Trigger
     let draw: (GraphicsContext, CGSize) -> Void
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: nil, paused: !state.isPlaying)) { timeline in
+        TimelineView(.animation(minimumInterval: nil, paused: !isPlaying)) { timeline in
             let frame = timeline.date.timeIntervalSinceReferenceDate
+            let sig = trigger
             Canvas { ctx, size in
                 _ = frame
+                _ = sig
                 draw(ctx, size)      // 時計は EditorState の CADisplayLink が進める (ここでは読むだけ)
             }
         }
@@ -27,19 +30,20 @@ struct FrameCanvas: View {
 /// 帯・タイムライン・レーン・右ボタン列は透明に描くので、画像がすべての下に透けて見える。
 /// 画像が無いときは、これまでどおり真っ黒。暗さは SETTING の「背景画像の暗さ」で変える
 struct EditorBackground: View {
-    @ObservedObject var state: EditorState
+    let document: ChartDocument
+    let settings: EditorSettings
 
     var body: some View {
         GeometryReader { geo in
             ZStack {
                 Color.black
-                if let img = state.bgImage {
+                if let img = document.bgImage {
                     Image(uiImage: img)
                         .resizable()
                         .scaledToFill()
                         .frame(width: geo.size.width, height: geo.size.height)
                         .clipped()
-                    Color.black.opacity(state.bgDim)
+                    Color.black.opacity(settings.bgDim)
                 }
             }
             .frame(width: geo.size.width, height: geo.size.height)
@@ -51,8 +55,36 @@ struct EditorBackground: View {
 
 // MARK: - 譜面レーン
 
+private struct LaneCanvasTrigger: Equatable {
+    let viewBeat: Double
+    let zoomLevel: Double
+    let snapDen: Int
+    let fxMode: Bool
+    let compactLayout: Bool
+    let audioVisualRevision: Int
+    let docRevision: Int
+    let notesRevision: Int
+    let editing: Bool
+    let tool: EditTool
+    let selectedIDs: Set<NoteID>
+    let orderIDs: [NoteID]
+    let slideDraft: SlideDraft?
+    let modifySlideID: NoteID?
+    let modifySegIndex: Int?
+    let gridLines: Int
+    let lassoPoints: [CGPoint]
+    let rangeStart: Beat?
+    let rangeEnd: Beat?
+    let pluginSprites: [PluginSprite]
+    let clipNotesToTrack: Bool
+    let noteHeightScale: Double
+    let showWaveform: Bool
+    let showSpectrogram: Bool
+    let clampToSongLength: Bool
+}
+
 struct LaneView: View {
-    @ObservedObject var state: EditorState
+    let state: EditorState
 
     /// 1回のタッチ (指を置いてから離すまで) の使い道。最初の1回で決まり、離すまで変わらない
     private enum Session {
@@ -71,7 +103,44 @@ struct LaneView: View {
     /// レーンの右隣のボタン列の幅 (ノーツがレーンの右端からはみ出したとき、この下まで描く)。UI調整モードで変えた幅に従う
     private var spillRight: CGFloat { state.rightPanelWidth }
 
+    private var canvasTrigger: LaneCanvasTrigger {
+        let vp = state.viewport
+        let doc = state.document
+        let t = state.tools
+        let ov = state.overlay
+        let st = state.settings
+        return LaneCanvasTrigger(
+            viewBeat: vp.viewBeat,
+            zoomLevel: vp.zoomLevel,
+            snapDen: vp.snapDen,
+            fxMode: vp.fxMode,
+            compactLayout: vp.compactLayout,
+            audioVisualRevision: vp.audioVisualRevision,
+            docRevision: doc.revision,
+            notesRevision: doc.chart.notesRevision,
+            editing: t.editing,
+            tool: t.tool,
+            selectedIDs: t.selectedIDs,
+            orderIDs: t.orderIDs,
+            slideDraft: t.slideDraft,
+            modifySlideID: t.modifySlideID,
+            modifySegIndex: t.modifySegIndex,
+            gridLines: t.gridLines,
+            lassoPoints: t.lassoPoints,
+            rangeStart: t.rangeStart,
+            rangeEnd: t.rangeEnd,
+            pluginSprites: ov.pluginSprites,
+            clipNotesToTrack: st.clipNotesToTrack,
+            noteHeightScale: st.noteHeightScale,
+            showWaveform: st.showWaveform,
+            showSpectrogram: st.showSpectrogram,
+            clampToSongLength: st.clampToSongLength
+        )
+    }
+
     var body: some View {
+        let playing = state.viewport.isPlaying
+        let trigger = canvasTrigger
         GeometryReader { proxy in
             let size = proxy.size
             // レーンの左端が、エディタ全体の左端からどれだけ右にあるか (左の帯・シークバー・Adv. メニューの幅。Adv. の開閉アニメーションにも追従する)
@@ -83,14 +152,14 @@ struct LaneView: View {
                 .contentShape(Rectangle())
                 .gesture(laneGesture(size: size))
                 .simultaneousGesture(pinchGesture)
-                .onChange(of: pinchActive) { active in
+                .onChange(of: pinchActive) { _, active in
                     if !active { pinchStart = nil }    // ピンチの onEnded が届かなかった場合の保険
                 }
                 .overlay(alignment: .topLeading) {
                     // 枠をはみ出したノーツ (リボン・点・棒) も、本家と同じく左の帯・シークバー・右のボタン列の下まで描く。
                     // 描画の座標は、いつものレーンの座標のまま (左へ spillL だけ平行移動して描くので、はみ出しは負の x になる)。
                     // 当たり判定は、レーンの枠の中のまま変わらない (上の gesture はレーンの大きさの Color.clear にだけ付いている)。
-                    FrameCanvas(state: state) { ctx, _ in
+                    FrameCanvas(isPlaying: playing, trigger: trigger) { ctx, _ in
                         var c = ctx
                         c.translateBy(x: spillL, y: 0)
                         LaneRenderer.draw(ctx: c, size: size, state: state)
@@ -290,7 +359,7 @@ struct LaneWidthSlider: View {
                         onEnded()
                     }
             )
-            .onChange(of: touching) { active in
+            .onChange(of: touching) { _, active in
                 // システムジェスチャーや2本目の指でタッチが取り消されると、onEnded は届かない。
                 // そのまま grab が残ると、次のタッチで onBegan が呼ばれず、選択中のノーツの幅が変わらなくなる (onEnded は何度呼んでも安全)
                 if !active {
@@ -311,6 +380,15 @@ struct LaneWidthSlider: View {
 
 // MARK: - 左の縦長タイムライン (ノーツ配置中のスクロール用) + ズーム
 
+private struct StripCanvasTrigger: Equatable {
+    let viewBeat: Double
+    let zoomLevel: Double
+    let snapDen: Int
+    let compactLayout: Bool
+    let stripWidth: CGFloat
+    let clampToSongLength: Bool
+}
+
 struct StripView: View {
     /// 左の帯 (拍の番号と目盛り) の幅。本家 (iPad Air 4 の横画面 1180pt) では 約 145pt。
     /// この幅 + シークバー 66 + 時刻 38 で、レーン (左の番号の欄 25.2pt を含む) の左端が 249pt になる。
@@ -318,7 +396,7 @@ struct StripView: View {
     /// これは従来 (本家) の幅。実際の幅は state.stripWidth (UI調整モードで広げられる。UIAdjust.swift)
     static let width: CGFloat = UIAdjust.stripWidthDefault
 
-    @ObservedObject var state: EditorState
+    let state: EditorState
     @Environment(\.editorCompact) private var compact
     @Environment(\.designScale) private var designScale
     @Environment(\.notchBand) private var notchBand
@@ -327,9 +405,18 @@ struct StripView: View {
     @GestureState private var touching = false      // 指が触れている間だけ true (取り消されても自動で false に戻る)
 
     var body: some View {
+        let playing = state.viewport.isPlaying
+        let trigger = StripCanvasTrigger(
+            viewBeat: state.viewport.viewBeat,
+            zoomLevel: state.viewport.zoomLevel,
+            snapDen: state.viewport.snapDen,
+            compactLayout: state.viewport.compactLayout,
+            stripWidth: state.settings.stripWidth,
+            clampToSongLength: state.settings.clampToSongLength
+        )
         GeometryReader { proxy in
             ZStack(alignment: .topLeading) {
-                FrameCanvas(state: state) { ctx, size in
+                FrameCanvas(isPlaying: playing, trigger: trigger) { ctx, size in
                     StripRenderer.draw(ctx: ctx, size: size, state: state)
                 }
                 .contentShape(Rectangle())
@@ -350,7 +437,7 @@ struct StripView: View {
                         }
                         .onEnded { _ in origin = nil }
                 )
-                .onChange(of: touching) { active in
+                .onChange(of: touching) { _, active in
                     if !active { origin = nil }     // 取り消されて onEnded が届かなくても、次のドラッグが古い位置から始まらないように
                 }
 
@@ -483,7 +570,7 @@ struct ZoomButton: View {
 /// 再生ボタンはシークバーの幅からレーン側へはみ出して、時刻表示の上まで広がる (レーンには掛けない)。
 /// シークバーをドラッグしている間 (seeking) は、ボタンを透明にして下のシークバーを見えるようにする。
 struct SeekPanel: View {
-    @ObservedObject var state: EditorState
+    let state: EditorState
     @State private var seeking = false
 
     static let seekWidth: CGFloat = 66
@@ -523,15 +610,33 @@ struct SeekPanel: View {
     }
 }
 
+private struct SeekCanvasTrigger: Equatable {
+    let viewBeat: Double
+    let zoomLevel: Double
+    let docRevision: Int
+    let notesRevision: Int
+    let clampToSongLength: Bool
+    let songDuration: Double
+}
+
 struct SeekView: View {
-    @ObservedObject var state: EditorState
+    let state: EditorState
     @Binding var seeking: Bool
     @State private var dragging = false
     @GestureState private var touching = false      // 指が触れている間だけ true (取り消されても自動で false に戻る)
 
     var body: some View {
+        let playing = state.viewport.isPlaying
+        let trigger = SeekCanvasTrigger(
+            viewBeat: state.viewport.viewBeat,
+            zoomLevel: state.viewport.zoomLevel,
+            docRevision: state.document.revision,
+            notesRevision: state.document.chart.notesRevision,
+            clampToSongLength: state.settings.clampToSongLength,
+            songDuration: state.document.songDuration
+        )
         GeometryReader { proxy in
-            FrameCanvas(state: state) { ctx, size in
+            FrameCanvas(isPlaying: playing, trigger: trigger) { ctx, size in
                 SeekRenderer.draw(ctx: ctx, size: size, state: state)
             }
             .contentShape(Rectangle())
@@ -551,7 +656,7 @@ struct SeekView: View {
                         state.seekEnd()
                     }
             )
-            .onChange(of: touching) { active in
+            .onChange(of: touching) { _, active in
                 seeking = active
                 if !active && dragging {        // 取り消されて onEnded が届かなかったとき (seekEnd は何度呼んでも安全)
                     dragging = false
@@ -570,7 +675,7 @@ struct SeekView: View {
 /// 離した時に切り替える従来の動きに戻したい場合は、下の gesture を Button { state.togglePlay() } に置き換える。
 /// dimmed (シークバーをドラッグ中) のときは透明にして、タッチも受けない。
 struct PlayToggleButton: View {
-    @ObservedObject var state: EditorState
+    let state: EditorState
     var dimmed: Bool = false
     /// 押せる範囲の大きさ (従来の縦長の長方形)
     var hitSize: CGSize
@@ -620,17 +725,35 @@ struct PlayToggleButton: View {
         .opacity(dimmed ? 0 : 1)
         .animation(.easeOut(duration: 0.12), value: dimmed)
         .allowsHitTesting(!dimmed)
-        .onChange(of: touching) { active in
+        .onChange(of: touching) { _, active in
             if !active { pressed = false }      // 取り消されても、次のタップが無視されないように
         }
     }
 }
 
+private struct TimeLabelCanvasTrigger: Equatable {
+    let viewBeat: Double
+    let docRevision: Int
+    let notesRevision: Int
+    let compactLayout: Bool
+    let clampToSongLength: Bool
+    let songDuration: Double
+}
+
 struct TimeLabelView: View {
-    @ObservedObject var state: EditorState
+    let state: EditorState
 
     var body: some View {
-        FrameCanvas(state: state) { ctx, size in
+        let playing = state.viewport.isPlaying
+        let trigger = TimeLabelCanvasTrigger(
+            viewBeat: state.viewport.viewBeat,
+            docRevision: state.document.revision,
+            notesRevision: state.document.chart.notesRevision,
+            compactLayout: state.viewport.compactLayout,
+            clampToSongLength: state.settings.clampToSongLength,
+            songDuration: state.document.songDuration
+        )
+        FrameCanvas(isPlaying: playing, trigger: trigger) { ctx, size in
             TimeLabelRenderer.draw(ctx: ctx, size: size, state: state)
         }
     }
@@ -638,28 +761,42 @@ struct TimeLabelView: View {
 
 // MARK: - 右端のボタン列
 
-/// 右ボタン列の1つぶん。本家と同じく、枠も文字 (キャプション) も無く、アイコンだけを置く。
-/// 押せる範囲は、ボタン列の幅 × 1つぶんの高さ (RightPanel が決める) いっぱいまで広げてある。
-/// 選択中はアイコンがシアンになる。badge は、アイコンの右上に重ねる小さな数字 (Order で選んだ数など)
-struct PanelButton: View {
+/// 右ボタン列の1つぶん。ジェネリック `@ViewBuilder` により `AnyView` の型消去オーバーヘッドをゼロ化。
+struct PanelButton<Icon: View>: View {
     let glyph: String
     var active: Bool = false
     var dimmed: Bool = false
     var badge: String? = nil
-    /// 文字 (glyph) の代わりに出すアイコン。引数は今のボタンの文字色 (選択中はシアン)
-    var icon: ((Color) -> AnyView)? = nil
+    private let hasCustomIcon: Bool
+    private let icon: (Color) -> Icon
     let action: () -> Void
     /// アイコンの拡大率 (UI調整モードで右ボタン列を広げたとき。RightPanel が入れる。1 = 従来の大きさ)
     @Environment(\.panelIconScale) private var iconScale
+
+    init(
+        glyph: String,
+        active: Bool = false,
+        dimmed: Bool = false,
+        badge: String? = nil,
+        @ViewBuilder icon: @escaping (Color) -> Icon,
+        action: @escaping () -> Void
+    ) {
+        self.glyph = glyph
+        self.active = active
+        self.dimmed = dimmed
+        self.badge = badge
+        self.hasCustomIcon = true
+        self.icon = icon
+        self.action = action
+    }
 
     var body: some View {
         let fg = active ? Color.panelBlue : (dimmed ? Color.white.opacity(0.35) : Color.white)
         Button(action: action) {
             ZStack {
-                if let icon = icon {
+                if hasCustomIcon {
                     icon(fg)
                 } else {
-                    // 本家のアイコン (高さ 約36pt) と同じくらいの存在感になるよう、文字を大きく
                     Text(glyph)
                         .font(.system(size: 30, weight: .semibold))
                         .foregroundColor(fg)
@@ -671,7 +808,7 @@ struct PanelButton: View {
                         .offset(x: 22, y: -21)
                 }
             }
-            .scaleEffect(iconScale)         // 押せる範囲 (下の frame) は、列の幅 × 1つぶんの高さのまま
+            .scaleEffect(iconScale)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .contentShape(Rectangle())
         }
@@ -679,111 +816,102 @@ struct PanelButton: View {
     }
 }
 
-struct RightPanel: View {
-    @ObservedObject var state: EditorState
-    @Environment(\.editorCompact) private var compact
+extension PanelButton where Icon == EmptyView {
+    init(
+        glyph: String,
+        active: Bool = false,
+        dimmed: Bool = false,
+        badge: String? = nil,
+        action: @escaping () -> Void
+    ) {
+        self.glyph = glyph
+        self.active = active
+        self.dimmed = dimmed
+        self.badge = badge
+        self.hasCustomIcon = false
+        self.icon = { _ in EmptyView() }
+        self.action = action
+    }
+}
 
-    // ── 本家 (iPad Air 4 / 横画面 1180 × 820pt) のスクリーンショットから実測した値 ──
-    /// ボタン列の幅 (左の細い白線から画面の右端まで。アイコンの中心はその真ん中)。これは従来 (本家) の幅。
-    /// 実際の幅は state.rightPanelWidth (UI調整モードで広げられる。UIAdjust.swift)
+struct RightPanel: View {
+    let state: EditorState
+    @Environment(\.editorLayout) private var layout
+
     static let width: CGFloat = UIAdjust.panelWidthDefault
-    /// アイコンの中心どうしの間隔 (本家: 68.45〜68.6pt)。アイコン自体は高さ 36pt なので、上下に 約32pt の余白が入る
     static let slotPitch: CGFloat = 68.5
-    /// 最初のアイコンの中心は画面の上端から 45pt、最後のアイコンの中心は下端から 45pt (= 1つぶんの枠の上下に 10.75pt)
     static let edgeInset: CGFloat = 10.75
-    /// 下に固定する 2つ (再生速度 / 分割)
     private static let bottomCount = 2
-    /// ポップアップ (再生速度 / 分割のメニュー) の右端が、ボタン列の左端から空ける間隔 (本家: 約 10.8pt)
     static let sideGap: CGFloat = 10.8
-    /// EDIT 中の名前 (Back / Note ...) の箱の右端が、ボタン列の左端から空ける間隔 (本家: 約 12.4pt)
     static let labelGap: CGFloat = 12.4
-    /// ポップアップの下端が、画面の下端から浮く高さ (本家: 約 2.5pt)
     static let popupBottomInset: CGFloat = 2.5
 
-    /// EDIT 中のアイコンの左に出る名前の濃さ。EDIT に入って 2.6 秒たつと、0.7 秒かけて消える (本家と同じ)
     @State private var labelAlpha: Double = 1
     @State private var labelFade: DispatchWorkItem? = nil
 
-    /// コンパクト表示 (iPhone) での上下の追加の空き (設計 pt)。
-    /// 画面の角丸の範囲に、最初と最後のアイコンが掛からないようにする。
-    /// 最初のアイコンの中心は 45pt (実寸 約22pt) しか離れておらず、鉛筆 (EDIT) などが角で切れていた。
-    /// 値は半径 55pt の機種 (iPhone 16 Pro 系の画面。高さ 402pt) 基準:
-    /// 最初のアイコンの中心が実寸 約46pt の高さに来て、アイコンの右端寄りでも角丸の弧より下に収まる。
-    /// 角の丸みは機種で違うので、実際の余白は半径に比例させる (DisplayShape.edgeMargin。直角の画面は 0)。
-    /// この値は、半径を推定できないとき (DisplayShape が画面を取れないとき) のままの余白
     static let compactEdgeExtra: CGFloat = 52
 
-    /// 上下の空き (コンパクト表示では、画面の角の丸みに合わせて、角丸ぶん広い)
-    static func edgeInset(compact: Bool) -> CGFloat {
-        edgeInset + (compact ? DisplayShape.edgeMargin : 0)
+    /// 上下の空き (コンパクト表示では、EditorLayoutMetrics の角丸余白を加える)
+    static func edgeInset(compact: Bool, edgeMargin: CGFloat? = nil) -> CGFloat {
+        guard compact else { return edgeInset }
+        return edgeInset + (edgeMargin ?? compactEdgeExtra)
     }
 
-    /// アイコンの中心どうしの間隔。本家の間隔を基本にして、入りきらないとき (EDIT 中のボタンが多いとき・小さい画面) だけ詰める。
-    /// 上の並びのボタン数は、EDIT 中は 9 (アイコンが増える。LASSO は More メニューの中)、通常は 6
-    /// iconScale > 1 (UI調整モードでアイコンを大きくしているとき) は、アイコンの縁から縁までのすき間を従来のまま保つため、
-    /// 大きくなったぶんだけ間隔を広げる。広げられる限度は iconScaleLimit (それ以下の拡大率で呼ぶこと)
-    /// hideUndoRedo = true (SETTING の「Undo / Redo を 2 点 / 3 点同時押しで行う」がオン) のときは、EDIT 中の ↶ ↷ の行が無いので、1 つ少ない 8 で数える
     static func pitch(forHeight height: CGFloat, editing: Bool, compact: Bool = false, iconScale: CGFloat = 1,
-                      hideUndoRedo: Bool = false) -> CGFloat {
-        let base = basePitch(forHeight: height, editing: editing, compact: compact, hideUndoRedo: hideUndoRedo)
+                      hideUndoRedo: Bool = false, edgeMargin: CGFloat? = nil) -> CGFloat {
+        let base = basePitch(forHeight: height, editing: editing, compact: compact, hideUndoRedo: hideUndoRedo, edgeMargin: edgeMargin)
         return base + PanelIconView.refHeight * max(0, iconScale - 1)
     }
 
-    /// 上に並ぶアイコンの数。通常は 6、EDIT 中は 9 (↶ ↷ を消しているときは 8)
     private static func topCount(editing: Bool, hideUndoRedo: Bool) -> Int {
         guard editing else { return 6 }
         return hideUndoRedo ? 8 : 9
     }
 
-    /// 従来の間隔 (アイコンを大きくしていないとき)
-    private static func basePitch(forHeight height: CGFloat, editing: Bool, compact: Bool, hideUndoRedo: Bool) -> CGFloat {
+    private static func basePitch(forHeight height: CGFloat, editing: Bool, compact: Bool,
+                                  hideUndoRedo: Bool, edgeMargin: CGFloat?) -> CGFloat {
         let count = topCount(editing: editing, hideUndoRedo: hideUndoRedo)
-        return min(slotPitch, (height - edgeInset(compact: compact) * 2) / CGFloat(count + bottomCount))
+        return min(slotPitch, (height - edgeInset(compact: compact, edgeMargin: edgeMargin) * 2) / CGFloat(count + bottomCount))
     }
 
-    /// 縦に収まる範囲での、アイコンの拡大率の上限 (1 = 従来の大きさ)。
-    /// 従来の「アイコンの縁から縁までのすき間」(間隔 − アイコンの高さ) を保ったまま、並ぶ数ぶんが画面の高さに収まる最大の大きさ。
-    /// EDIT 中はアイコンが多く、従来の間隔がすでに縦いっぱいなので、通常の列より上限が低い
-    /// (iPhone では 1 = 大きくならない。iPad で約 1.1 倍)
-    /// hideUndoRedo = true のときは、EDIT 中の列のアイコンが 1 つ少ない (8 個) ので、そのぶん上限が高くなる
-    /// (UI調整モードの「EDIT中は ◯%」が増える。通常の列 (6 個) の上限は変わらないので、右メニューの幅の上限 `UIAdjust.maxPanelWidth` はそのまま)
-    static func iconScaleLimit(forHeight height: CGFloat, editing: Bool, compact: Bool, hideUndoRedo: Bool = false) -> CGFloat {
+    static func iconScaleLimit(forHeight height: CGFloat, editing: Bool, compact: Bool,
+                               hideUndoRedo: Bool = false, edgeMargin: CGFloat? = nil) -> CGFloat {
         let count = CGFloat(topCount(editing: editing, hideUndoRedo: hideUndoRedo) + bottomCount)
-        let room = (height - edgeInset(compact: compact) * 2) / count      // 1つぶんに使える縦の長さ
-        let gap = basePitch(forHeight: height, editing: editing, compact: compact, hideUndoRedo: hideUndoRedo) - PanelIconView.refHeight
+        let room = (height - edgeInset(compact: compact, edgeMargin: edgeMargin) * 2) / count
+        let gap = basePitch(forHeight: height, editing: editing, compact: compact, hideUndoRedo: hideUndoRedo, edgeMargin: edgeMargin) - PanelIconView.refHeight
         return max(1, (room - gap) / PanelIconView.refHeight)
     }
 
-    /// いまの列 (EDIT 中か) で実際に使うアイコンの拡大率 = 要求 (列の幅 ÷ 58) と、縦に収まる上限の小さいほう
     static func effectiveIconScale(requested: CGFloat, forHeight height: CGFloat, editing: Bool, compact: Bool,
-                                   hideUndoRedo: Bool = false) -> CGFloat {
-        max(1, min(requested, iconScaleLimit(forHeight: height, editing: editing, compact: compact, hideUndoRedo: hideUndoRedo)))
+                                   hideUndoRedo: Bool = false, edgeMargin: CGFloat? = nil) -> CGFloat {
+        max(1, min(requested, iconScaleLimit(forHeight: height, editing: editing, compact: compact,
+                                             hideUndoRedo: hideUndoRedo, edgeMargin: edgeMargin)))
     }
 
-    /// EDIT 中の More ボタン (上から 8 番目) の中心の高さ。More メニューは、これを基準に置く
     static func moreCenterY(forHeight height: CGFloat, compact: Bool = false, iconScale: CGFloat = 1,
-                            hideUndoRedo: Bool = false) -> CGFloat {
-        let p = pitch(forHeight: height, editing: true, compact: compact, iconScale: iconScale, hideUndoRedo: hideUndoRedo)
-        return edgeInset(compact: compact) + p * 7.5
+                            hideUndoRedo: Bool = false, edgeMargin: CGFloat? = nil) -> CGFloat {
+        let p = pitch(forHeight: height, editing: true, compact: compact, iconScale: iconScale,
+                      hideUndoRedo: hideUndoRedo, edgeMargin: edgeMargin)
+        return edgeInset(compact: compact, edgeMargin: edgeMargin) + p * 7.5
     }
 
-    /// META 中の Review ボタン (上から 4 番目) の中心の高さ。Review メニューは、これを基準に置く
-    static func reviewCenterY(forHeight height: CGFloat, compact: Bool = false, iconScale: CGFloat = 1) -> CGFloat {
-        let p = pitch(forHeight: height, editing: false, compact: compact, iconScale: iconScale)
-        return edgeInset(compact: compact) + p * 3.5
+    static func reviewCenterY(forHeight height: CGFloat, compact: Bool = false, iconScale: CGFloat = 1,
+                              edgeMargin: CGFloat? = nil) -> CGFloat {
+        let p = pitch(forHeight: height, editing: false, compact: compact, iconScale: iconScale, edgeMargin: edgeMargin)
+        return edgeInset(compact: compact, edgeMargin: edgeMargin) + p * 3.5
     }
 
     var body: some View {
+        let compact = layout.isCompact
+        let margin = layout.edgeMargin
         GeometryReader { proxy in
-            // UI調整モードで広げた幅に比例して、アイコンを大きくする (縦に収まる範囲まで。EDIT 中は上限が低い)
-            let hideUR = state.twoFingerUndoRedo        // ↶ ↷ を出さないとき (指のタップで Undo / Redo)
+            let hideUR = state.twoFingerUndoRedo
             let iconScale = Self.effectiveIconScale(requested: state.rightPanelWidth / Self.width,
                                                     forHeight: proxy.size.height, editing: state.editing, compact: compact,
-                                                    hideUndoRedo: hideUR)
+                                                    hideUndoRedo: hideUR, edgeMargin: margin)
             let pitch = Self.pitch(forHeight: proxy.size.height, editing: state.editing, compact: compact, iconScale: iconScale,
-                                   hideUndoRedo: hideUR)
+                                   hideUndoRedo: hideUR, edgeMargin: margin)
             VStack(spacing: 0) {
-                // EDIT / Back で、アイコン列が右へ滑って入れ替わる (入れ替わり中は 2つが重なるので ZStack に入れる)
                 ZStack(alignment: .top) {
                     if state.editing {
                         editButtons(pitch: pitch)
@@ -799,61 +927,55 @@ struct RightPanel: View {
                 .animation(.easeInOut(duration: 0.2), value: state.editing)
                 .animation(.easeInOut(duration: 0.2), value: state.metaOpen)
                 Spacer(minLength: 0)
-                // 下の2つは本家と同じ絵 (上: 再生速度のメーター / 下: 分割 LFB の定規)。メニューが開いても色は変えない (本家も白のまま)
-                PanelButton(glyph: "⏱", icon: { AnyView(PanelIconView(kind: .speed, color: $0)) }) {
+                PanelButton(glyph: "⏱", icon: { PanelIconView(kind: .speed, color: $0) }) {
                     state.popup = state.popup == .speed ? .none : .speed
                 }
                 .frame(height: pitch)
-                PanelButton(glyph: "▤", icon: { AnyView(PanelIconView(kind: .divide, color: $0)) }) {
+                PanelButton(glyph: "▤", icon: { PanelIconView(kind: .divide, color: $0) }) {
                     state.popup = state.popup == .divide ? .none : .divide
                 }
                 .frame(height: pitch)
             }
             .environment(\.panelIconScale, iconScale)
-            .padding(.vertical, Self.edgeInset(compact: compact))
+            .padding(.vertical, Self.edgeInset(compact: compact, edgeMargin: margin))
             .overlay(alignment: .topLeading) {
-                labelColumn(pitch: pitch)
+                labelColumn(pitch: pitch, compact: compact, edgeMargin: margin)
                     .animation(.easeInOut(duration: 0.2), value: state.editing)
                     .animation(.easeInOut(duration: 0.2), value: state.metaOpen)
             }
             .overlay(alignment: .bottom) {
-                // 保存の状態 (オートセーブ)。下の2つのアイコンの上の余白に、小さく出す (レイアウトには影響しない)
                 Text(state.saveStatus)
                     .font(.system(size: compact ? 12 : 9))
                     .foregroundColor(Color.white.opacity(0.55))
                     .multilineTextAlignment(.center)
                     .frame(width: state.rightPanelWidth - 4)
-                    .padding(.bottom, Self.edgeInset(compact: compact) + pitch * CGFloat(Self.bottomCount) + 1)
+                    .padding(.bottom, Self.edgeInset(compact: compact, edgeMargin: margin) + pitch * CGFloat(Self.bottomCount) + 1)
                     .allowsHitTesting(false)
             }
         }
-        // BPM / Effect の右ウィンドウが開いているあいだは、本家と同じくアイコンが見えなくなる (ウィンドウが列の上まで覆う)
         .opacity(state.sidePanel == nil ? 1 : 0)
         .frame(width: state.rightPanelWidth)
         .frame(maxHeight: .infinity)
-        .background(Color.black.opacity(0.35))           // 背景画像とはみ出したノーツが透けて見える
-        .overlay(Rectangle().fill(Color.white.opacity(0.6)).frame(width: 1), alignment: .leading)   // 本家は左端に細い白線
-        .onChange(of: state.editing) { editing in
+        .background(Color.black.opacity(0.35))
+        .overlay(Rectangle().fill(Color.white.opacity(0.6)).frame(width: 1), alignment: .leading)
+        .onChange(of: state.editing) { _, editing in
             restartLabelTimer(editing)
         }
-        .onChange(of: state.metaOpen) { open in
+        .onChange(of: state.metaOpen) { _, open in
             restartLabelTimer(open)
         }
     }
 
-    /// EDIT 中のアイコンの左に出る名前 (上から、editButtons の並びと同じ順)
     private var editLabels: [String] {
         let labels = ["Back", "Note", "Wipe", state.slideDraft != nil ? "Done" : "Slide", "Remove",
                       "Order", "Adv.", "More"]
-        return state.twoFingerUndoRedo ? labels : labels + ["Undo / Redo"]      // 指のタップで Undo / Redo するときは、ボタンが無い
+        return state.twoFingerUndoRedo ? labels : labels + ["Undo / Redo"]
     }
 
-    /// META 中のアイコンの左に出る名前 (上から、metaButtons の並びと同じ順)
     private var metaLabels: [String] { ["Back", "Information", "More", "Review", "Quit"] }
 
-    /// 名前の列。ボタン列の左端のすぐ左 (レーンの上) に、右そろえで並ぶ。タッチは下のレーンへ通す
     @ViewBuilder
-    private func labelColumn(pitch: CGFloat) -> some View {
+    private func labelColumn(pitch: CGFloat, compact: Bool, edgeMargin: CGFloat) -> some View {
         if state.editing || state.metaOpen {
             VStack(alignment: .trailing, spacing: 0) {
                 ForEach(Array((state.editing ? editLabels : metaLabels).enumerated()), id: \.offset) { entry in
@@ -861,9 +983,9 @@ struct RightPanel: View {
                         .frame(height: pitch)
                 }
             }
-            .padding(.top, Self.edgeInset(compact: compact))
+            .padding(.top, Self.edgeInset(compact: compact, edgeMargin: edgeMargin))
             .fixedSize()
-            .frame(width: 0, alignment: .trailing)      // 幅 0 の枠の右端にそろえる = 列は、枠の左側へ伸びる
+            .frame(width: 0, alignment: .trailing)
             .offset(x: -Self.labelGap)
             .opacity(labelAlpha)
             .allowsHitTesting(false)
@@ -871,7 +993,6 @@ struct RightPanel: View {
         }
     }
 
-    /// 名前を出して、しばらくしたら消す
     private func restartLabelTimer(_ editing: Bool) {
         labelFade?.cancel()
         labelFade = nil
@@ -886,123 +1007,112 @@ struct RightPanel: View {
 
     private func mainButtons(pitch: CGFloat) -> some View {
         VStack(spacing: 0) {
-            PanelButton(glyph: "✎", icon: { AnyView(PanelIconView(kind: .edit, color: $0)) }) {
+            PanelButton(glyph: "✎", icon: { PanelIconView(kind: .edit, color: $0) }) {
                 state.popup = .none
-                state.setFX(false)          // FX 表示は見るだけ。編集に入るときは切る
+                state.setFX(false)
                 state.editing = true
             }
             .frame(height: pitch)
-            PanelButton(glyph: "♩", icon: { AnyView(PanelIconView(kind: .bpm, color: $0)) }) {
+            PanelButton(glyph: "♩", icon: { PanelIconView(kind: .bpm, color: $0) }) {
                 state.openSidePanel(.bpm)
             }
             .frame(height: pitch)
-            // scroll / jump (BPM の下)。アイコンは未作成で文字のまま
             PanelButton(glyph: "✦") { state.openSidePanel(.effect) }
                 .frame(height: pitch)
-            // TEST のアイコンは、本家の 3番目 (カチンコ)
-            PanelButton(glyph: "▶︎|", icon: { AnyView(PanelIconView(kind: .test, color: $0)) }) {
+            PanelButton(glyph: "▶︎|", icon: { PanelIconView(kind: .test, color: $0) }) {
                 state.startTestPlay()
             }
             .frame(height: pitch)
-            // META: 押すと右ボタン列が Back / Information / More / Quit に入れ替わる (EditorState+Meta.swift)
-            PanelButton(glyph: "≡", icon: { AnyView(PanelIconView(kind: .meta, color: $0)) }) {
+            PanelButton(glyph: "≡", icon: { PanelIconView(kind: .meta, color: $0) }) {
                 state.openMetaMenu()
             }
             .frame(height: pitch)
-            // SETTING: BPM / Effect と同じ、右から滑って入るウィンドウ (SideWindow.swift)
-            PanelButton(glyph: "⚙︎",
-                        icon: { AnyView(PanelIconView(kind: .setting, color: $0)) }) {
+            PanelButton(glyph: "⚙︎", icon: { PanelIconView(kind: .setting, color: $0) }) {
                 state.openSidePanel(.setting)
             }
             .frame(height: pitch)
         }
     }
 
-    /// META を押した後の列。本家の 6 つのうち、使う Information / More / Quit だけ (階層なし)。More と Quit の間に、自作の Review
     private func metaButtons(pitch: CGFloat) -> some View {
         VStack(spacing: 0) {
-            PanelButton(glyph: "←", icon: { AnyView(PanelIconView(kind: .back, color: $0)) }) {      // Back
+            PanelButton(glyph: "←", icon: { PanelIconView(kind: .back, color: $0) }) {
                 state.closeMetaMenu()
             }
             .frame(height: pitch)
-            PanelButton(glyph: "i", icon: { AnyView(InfoIcon(color: $0)) }) {      // Information (右ウィンドウ)
+            PanelButton(glyph: "i", icon: { InfoIcon(color: $0) }) {
                 state.openSidePanel(.information)
             }
             .frame(height: pitch)
-            PanelButton(glyph: "•••", icon: { AnyView(PanelIconView(kind: .more, color: $0)) }) {      // More: すぐ mcz を共有
+            PanelButton(glyph: "•••", icon: { PanelIconView(kind: .more, color: $0) }) {
                 state.shareMCZNow()
             }
             .frame(height: pitch)
-            PanelButton(glyph: "□", active: state.popup == .review,
-                        icon: { AnyView(ReviewIcon(color: $0)) }) {      // Review: 階層ポップアップ (ノーツの重なり / 中継点のタイミングの重なり)
+            PanelButton(glyph: "□", active: state.popup == .review, icon: { ReviewIcon(color: $0) }) {
                 state.popup = state.popup == .review ? .none : .review
             }
             .frame(height: pitch)
-            PanelButton(glyph: "⏻", icon: { AnyView(PowerIcon(color: $0)) }) {      // Quit: すぐ保存して閉じる
+            PanelButton(glyph: "⏻", icon: { PowerIcon(color: $0) }) {
                 state.quitEditor()
             }
             .frame(height: pitch)
         }
     }
 
-    /// Slide のアイコン。スライド作成中 (始点を置いたあと) は「完」の文字になるので、アイコンは出さない
-    private func slideIconBuilder() -> ((Color) -> AnyView)? {
-        if state.slideDraft != nil { return nil }
-        return { AnyView(PanelIconView(kind: .slide, color: $0)) }
-    }
-
     private func editButtons(pitch: CGFloat) -> some View {
-        let slideIcon = slideIconBuilder()
-        return VStack(spacing: 0) {
-            PanelButton(glyph: "←", icon: { AnyView(PanelIconView(kind: .back, color: $0)) }) {      // Back
+        VStack(spacing: 0) {
+            PanelButton(glyph: "←", icon: { PanelIconView(kind: .back, color: $0) }) {
                 state.leaveEdit()
             }
             .frame(height: pitch)
-            // 選択中のアイコンをもう一度タップすると、未選択に戻る (未選択 = レーンの上下スライド / ピンチだけ)
-            PanelButton(glyph: "▬", active: state.tool == .note,
-                        icon: { AnyView(PanelIconView(kind: .note, color: $0)) }) { state.toggleTool(.note) }      // Note
-                .frame(height: pitch)
-            PanelButton(glyph: "◆", active: state.tool == .wipe,
-                        icon: { AnyView(PanelIconView(kind: .wipe, color: $0)) }) { state.toggleTool(.wipe) }      // Wipe
-                .frame(height: pitch)
-            // スライド作成中 (始点を置いたあと) は「完」になり、押すとその始点の seg 配置を終える
-            PanelButton(glyph: state.slideDraft != nil ? "完" : "⌇", active: state.tool == .slide, icon: slideIcon) {      // Slide
-                if state.slideDraft != nil { state.finishSlide() } else { state.toggleTool(.slide) }
+            PanelButton(glyph: "▬", active: state.tool == .note, icon: { PanelIconView(kind: .note, color: $0) }) {
+                state.toggleTool(.note)
             }
             .frame(height: pitch)
-            // 選択中のノーツがあれば、それを削除する。何も選択していなければ Remove ツールの ON/OFF (タップで1個ずつ消す)
-            PanelButton(glyph: "✕", active: state.tool == .remove,
-                        icon: { AnyView(PanelIconView(kind: .remove, color: $0)) }) { state.removeButtonTapped() }      // Remove
+            PanelButton(glyph: "◆", active: state.tool == .wipe, icon: { PanelIconView(kind: .wipe, color: $0) }) {
+                state.toggleTool(.wipe)
+            }
+            .frame(height: pitch)
+            if state.slideDraft != nil {
+                PanelButton(glyph: "完", active: state.tool == .slide) {
+                    state.finishSlide()
+                }
                 .frame(height: pitch)
-            // 「順番に選択」: スライドをタップした順に番号を付ける。結合系プラグイン (折り返し敷など) が、この順番で結合する。
-            // ツールを離れても順番は残る (右上の数字が、選んだ数)。空きをタップするとリセット
-            PanelButton(glyph: "①②", active: state.tool == .order,      // Order
+            } else {
+                PanelButton(glyph: "⌇", active: state.tool == .slide, icon: { PanelIconView(kind: .slide, color: $0) }) {
+                    state.toggleTool(.slide)
+                }
+                .frame(height: pitch)
+            }
+            PanelButton(glyph: "✕", active: state.tool == .remove, icon: { PanelIconView(kind: .remove, color: $0) }) {
+                state.removeButtonTapped()
+            }
+            .frame(height: pitch)
+            PanelButton(glyph: "①②", active: state.tool == .order,
                         badge: state.orderIDs.isEmpty ? nil : "\(state.orderIDs.count)",
-                        icon: { AnyView(OrderIcon(color: $0)) }) {
+                        icon: { OrderIcon(color: $0) }) {
                 state.toggleTool(.order)
                 if state.tool == .order {
                     state.showToast("スライドをタップした順に番号を付けます (空きをタップでリセット)")
                 }
             }
             .frame(height: pitch)
-            // Lua プラグインのメニュー。開くとレーンが細くなり、再生ボタンとレーンの間にプラグインの一覧が出る
-            PanelButton(glyph: "λ", active: state.advOpen) {      // Adv.
+            PanelButton(glyph: "λ", active: state.advOpen) {
                 state.popup = .none
                 withAnimation(.easeInOut(duration: 0.22)) { state.advOpen.toggle() }
             }
             .frame(height: pitch)
-            PanelButton(glyph: "•••",      // More
+            PanelButton(glyph: "•••",
                         active: state.popup == .more || state.tool == .selectRange || state.tool == .lasso || state.tool == .slideModify,
-                        icon: { AnyView(PanelIconView(kind: .more, color: $0)) }) {
+                        icon: { PanelIconView(kind: .more, color: $0) }) {
                 state.popup = state.popup == .more ? .none : .more
             }
             .frame(height: pitch)
-            // SETTING の「Undo / Redo を 2 点 / 3 点同時押しで行う」がオンのときは、このボタンは出さない (2 本指 / 3 本指のタップで行う)
             if !state.twoFingerUndoRedo {
                 HStack(spacing: 0) {
-                    PanelButton(glyph: "↶", dimmed: state.undoCount == 0) { state.undo() }      // Undo
+                    PanelButton(glyph: "↶", dimmed: state.undoCount == 0) { state.undo() }
                         .disabled(state.undoCount == 0)
-                    PanelButton(glyph: "↷", dimmed: state.redoCount == 0) { state.redo() }      // Redo
+                    PanelButton(glyph: "↷", dimmed: state.redoCount == 0) { state.redo() }
                         .disabled(state.redoCount == 0)
                 }
                 .frame(height: pitch)
@@ -1013,50 +1123,26 @@ struct RightPanel: View {
 
 // MARK: - 画面の比率への対応 (設計画面)
 
-/// エディタの寸法 (左の帯 145pt・右ボタン列 58pt・フォント・ノーツの太さなど) は、すべて iPad Air 4 の横画面 (高さ 820pt) を基準に決めてある。
-/// そのまま別の比率の画面 (4:3 / 16:9 / 16:7 など) に出すと、高さが違う分だけ帯やボタンの比率が崩れる。
-/// そこで、画面の高さが 820pt になるように全体を拡大・縮小 (倍率 s = 画面の高さ ÷ 820) した「設計画面」の上に UI を置く。
-///   - 設計画面の高さは常に 820pt。幅は 820 × (画面の幅 ÷ 画面の高さ) pt (iPad Air 4 なら 1180pt、4:3 なら 約 1093pt、16:9 なら 約 1458pt、16:7 なら 約 1875pt)
-///   - 左の帯・シークバー・右のボタン列は、どの比率でも高さに対する大きさが同じ。余った (足りない) 横幅は、レーンが吸収する
-///   - タッチの座標も設計画面の座標で届くので、中のコードは画面の大きさを気にしなくてよい
 enum DesignScreen {
-    /// 基準にした画面の高さ (iPad Air 4 の横画面)
     static let height: CGFloat = 820
 
-    /// 実際の画面の高さ → 設計画面との倍率
     static func scale(forHeight h: CGFloat) -> CGFloat {
         max(h, 1) / height
     }
 
-    // MARK: コンパクト表示 (iPhone 横画面)
-
-    /// 倍率がこれ未満なら「コンパクト表示」として扱う。
-    /// iPhone 横画面は高さ 375〜440pt (倍率 0.46〜0.54)、iPad は一番小さい mini でも
-    /// 横画面の高さ 744pt (倍率 約 0.91) なので、0.62 が境界になる
     static let compactThreshold: CGFloat = 0.62
 
-    /// コンパクト表示か (画面の高さから判定)
     static func isCompact(forHeight h: CGFloat) -> Bool {
         scale(forHeight: h) < compactThreshold
     }
 
-    /// コンパクト表示のときの PanelFont の拡大率。
-    /// DesignCanvas が Environment (\.panelFontBoost) で子ビューへ渡し、各ビューが PanelFont の引数に使う。
-    /// (static 変数で渡すと SwiftUI が変化を検知せず、最初の描画だけ拡大されないことがあるため)
     static let compactFontBoost: CGFloat = 1.45
 
-    /// ボタンの当たり判定の 1 辺 (設計 pt)。
-    /// コンパクト表示では、見た目 (五角形) より広く取る: 実寸で最低 約31pt を確保する。
-    /// (iPhone 16 では見た目 39×45pt が実寸 約19×22pt しかなく、指 (約44pt) では押せなかった)
-    /// 上限 92 は、ズーム/FX を縦に並べたときに Dynamic Island の範囲 (実寸 上から約134pt〜) へ
-    /// 入らないための値。iPad (コンパクトでない) では見た目のまま
     static func hitLength(_ visual: CGFloat, scale: CGFloat, compact: Bool) -> CGFloat {
         guard compact else { return visual }
         return min(92, max(visual, 31 / max(scale, 0.2)))
     }
 }
-
-// MARK: - コンパクト表示 / 倍率を子ビューへ渡す
 
 private struct EditorCompactKey: EnvironmentKey { static let defaultValue = false }
 private struct DesignScaleKey: EnvironmentKey { static let defaultValue: CGFloat = 1 }
@@ -1064,22 +1150,18 @@ private struct PanelFontBoostKey: EnvironmentKey { static let defaultValue: CGFl
 private struct PanelIconScaleKey: EnvironmentKey { static let defaultValue: CGFloat = 1 }
 
 extension EnvironmentValues {
-    /// コンパクト表示 (iPhone 横画面など) か。DesignCanvas が入れる
     var editorCompact: Bool {
         get { self[EditorCompactKey.self] }
         set { self[EditorCompactKey.self] = newValue }
     }
-    /// 設計画面の倍率 (画面の高さ ÷ 820)。DesignCanvas が入れる
     var designScale: CGFloat {
         get { self[DesignScaleKey.self] }
         set { self[DesignScaleKey.self] = newValue }
     }
-    /// PanelFont の拡大率 (コンパクト表示では DesignScreen.compactFontBoost、それ以外は 1)。DesignCanvas が入れる
     var panelFontBoost: CGFloat {
         get { self[PanelFontBoostKey.self] }
         set { self[PanelFontBoostKey.self] = newValue }
     }
-    /// 右ボタン列のアイコンの拡大率 (UI調整モードで列を広げたとき。1 = 従来の大きさ)。RightPanel が入れる
     var panelIconScale: CGFloat {
         get { self[PanelIconScaleKey.self] }
         set { self[PanelIconScaleKey.self] = newValue }
@@ -1087,81 +1169,162 @@ extension EnvironmentValues {
 }
 
 struct DesignCanvas<Content: View>: View {
+    let metrics: EditorLayoutMetrics
     private let content: Content
 
-    init(@ViewBuilder content: () -> Content) {
+    init(metrics: EditorLayoutMetrics, @ViewBuilder content: () -> Content) {
+        self.metrics = metrics
         self.content = content()
     }
 
     var body: some View {
-        GeometryReader { geo in
-            let s = DesignScreen.scale(forHeight: geo.size.height)
-            let compact = s < DesignScreen.compactThreshold
-            // 左端のノッチ / ダイナミックアイランドの縦の範囲 (実寸 → 設計 pt)。無い機種は nil
-            let band = NotchGuard.leftBand(screenHeight: geo.size.height).map { ($0.lowerBound / s)...($0.upperBound / s) }
-            content
-                .frame(width: geo.size.width / s, height: DesignScreen.height)
-                .scaleEffect(s, anchor: .topLeading)
-                .environment(\.editorCompact, compact)
-                .environment(\.designScale, s)
-                .environment(\.notchBand, band)
-                .environment(\.panelFontBoost, compact ? DesignScreen.compactFontBoost : 1)
-                .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
+        let s = metrics.designScale
+        let w = metrics.screenSize.width
+        let h = metrics.screenSize.height
+        content
+            .frame(width: w / s, height: DesignScreen.height)
+            .scaleEffect(s, anchor: .topLeading)
+            .frame(width: w, height: h, alignment: .topLeading)
+    }
+}
+
+// MARK: - 2 層エディタホスト (設計キャンバス + 実寸ネイティブオーバーレイ層)
+
+/// 下層に Malody 820pt 設計キャンバス (`DesignCanvas`)、
+/// 上層に実寸ネイティブ座標のオーバーレイ群 (`SidePanelLayer` / `PluginDialogLayer` / `ToastOverlay` / `ReviewNoticeLayer` / `UIAdjustLayer`) を配置する。
+/// キーボード回避・UI 調整ハンドル・サイドウィンドウが `.scaleEffect` の外で動くため、
+/// `KeyboardLifter`・`u = 1/designScale`・`SideHitShape` を完全に不要化できる。
+struct EditorHostView: View {
+    let state: EditorState
+    @Environment(\.phonePreviewDevice) private var previewDevice
+    @State private var keyboard = KeyboardObserver()
+
+    var body: some View {
+        @Bindable var doc = state.document
+        @Bindable var overlay = state.overlay
+
+        GeometryReader { safeGeo in
+            let insets = safeGeo.safeAreaInsets
+            let fullSize = CGSize(
+                width: safeGeo.size.width + insets.leading + insets.trailing,
+                height: safeGeo.size.height + insets.top + insets.bottom
+            )
+            let metrics = EditorLayoutMetrics.make(
+                screenSize: fullSize,
+                safeAreaInsets: insets,
+                previewDevice: previewDevice
+            )
+            ZStack {
+                DesignCanvas(metrics: metrics) {
+                    EditorView(state: state)
+                }
+                .environment(\.panelFontBoost, metrics.panelFontBoost)
+                NativeEditorOverlayLayer(state: state, keyboard: keyboard)
+            }
+            .frame(width: fullSize.width, height: fullSize.height)
+            .position(
+                x: fullSize.width / 2 - insets.leading,
+                y: fullSize.height / 2 - insets.top
+            )
+            .environment(\.editorLayout, metrics)
+            .environment(\.editorCompact, metrics.isCompact)
+            .environment(\.designScale, metrics.designScale)
+            .environment(\.notchBand, metrics.notchBand)
+        }
+        .ignoresSafeArea(.keyboard, edges: .bottom)
+        .defersSystemGestures(on: .bottom)
+        // 単一 UIWindow フック: タッチエフェクト + 2 本 / 3 本指 Undo / Redo を 1 つのジェスチャに統合
+        .background(
+            WindowTouchOverlayInstaller(
+                touchEffectEnabled: state.settings.touchEffect && state.overlay.testLaunch == nil,
+                multiFingerEnabled: state.settings.twoFingerUndoRedo && state.overlay.testLaunch == nil,
+                onSequenceBegan: { state.multiFingerSequenceBegan() },
+                onSecondFinger: { state.multiFingerSecondFingerLanded() },
+                onMultiFingerTap: { state.multiFingerTapped(fingers: $0) }
+            )
+        )
+        .alert("Malody側でファイルが変更されています", isPresented: $doc.diskConflict) {
+            Button("Malody側の内容を読み込む") { state.resolveConflictLoadDisk() }
+            Button("このエディタの内容で上書き", role: .destructive) { state.resolveConflictOverwrite() }
+        } message: {
+            Text("このエディタを開いている間に、ほかのアプリ (Malody など) が譜面ファイルを書き換えました。上書きするとその編集が消えるので、保存を止めています。どちらを使っても、もう一方の内容はアプリ内に控えを残します。")
+        }
+        .fullScreenCover(item: $overlay.testLaunch) { launch in
+            TestPlayScreen(launch: launch) { state.overlay.testLaunch = nil }
         }
     }
 }
 
-// MARK: - 画面全体
+/// `.scaleEffect` の外 (実寸ネイティブ座標) で描画するオーバーレイ層。
+private struct NativeEditorOverlayLayer: View {
+    let state: EditorState
+    let keyboard: KeyboardObserver
+
+    var body: some View {
+        ZStack {
+            PluginDialogLayer(state: state, keyboard: keyboard)
+            SidePanelLayer(state: state, keyboard: keyboard)
+            ToastOverlay(overlay: state.overlay)
+            ReviewNoticeLayer(tick: state.overlay.reviewNoticeTick)
+            UIAdjustLayer(state: state)
+        }
+    }
+}
+
+private struct ToastOverlay: View {
+    let overlay: OverlayState
+
+    var body: some View {
+        VStack {
+            Spacer(minLength: 0)
+            if let t = overlay.toast {
+                Text(t)
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundColor(.white)
+                    .multilineTextAlignment(.center)
+                    .lineLimit(5)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 10)
+                    .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(Color(white: 0.15).opacity(0.95)))
+                    .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(Color.white.opacity(0.3), lineWidth: 1))
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 32)
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
+// MARK: - エディタ本体 (DesignCanvas 内)
 
 struct EditorView: View {
-    @ObservedObject var state: EditorState
-    @Environment(\.editorCompact) private var compact
-    @Environment(\.panelFontBoost) private var fontBoost
+    let state: EditorState
+    @Environment(\.editorLayout) private var layout
 
-    /// 画面全体の座標系の名前。LaneView が「自分の左端が画面の左端からどれだけ右か」を知るために使う
     static let rootSpace = "editorRoot"
 
-    /// 右下の分割の「入力…」で開く数値入力
     @State private var showInput = false
     @State private var inputText = ""
 
     var body: some View {
         HStack(spacing: 0) {
-            StripView(state: state).frame(width: state.stripWidth)      // 従来は 145pt。UI調整モードで広げられる
+            StripView(state: state).frame(width: state.stripWidth)
             SeekPanel(state: state).frame(width: SeekPanel.totalWidth)
-            // Adv. メニュー: 幅 0 → 196 に変わると、右隣のレーンは右端を固定したまま左端が右へ動いて縮む
             AdvPanel(state: state)
                 .frame(width: advWidth, alignment: .leading)
                 .clipped()
                 .allowsHitTesting(advWidth > 0)
-            // レーンは、左の帯・シークバー・Adv. メニュー・右のボタン列より下の層 (zIndex -1) に置く。
-            // 枠 (レーンの幅) からはみ出したノーツが、それらの下に透けて見えるようにするため (描画は LaneView 側で枠の外まで広げている)
             LaneView(state: state)
                 .zIndex(-1)
             RightPanel(state: state)
         }
         .coordinateSpace(name: Self.rootSpace)
-        // Canvas 描画 (Renderers) は Environment を読めないので、コンパクト表示かどうかは state 経由でも渡す
-        .onAppear { state.compactLayout = compact }
-        .onChange(of: compact) { state.compactLayout = $0 }
-        .background(EditorBackground(state: state))      // 背景画像 (無いときは黒)。ノーツ・レーン・帯は透明に描いて、これを透かす
-        // SETTING の「タッチエフェクト」。画面 (UIWindow) に取り付けるので、置く場所はどこでもよい。
-        // テストプレイが出ている間は外す (テストプレイが自分で同じものを出すので、二重になるのを避ける)
-        .background(TouchEffectInstaller(enabled: state.touchEffect && state.testLaunch == nil))
-        // SETTING の「Undo / Redo を 2 点 / 3 点同時押しで行う」。これも画面 (UIWindow) に取り付けるので、置く場所はどこでもよい (MultiFingerTap.swift)
-        .background(MultiFingerTapInstaller(
-            enabled: state.twoFingerUndoRedo && state.testLaunch == nil,
-            onSequenceBegan: { state.multiFingerSequenceBegan() },
-            onSecondFinger: { state.multiFingerSecondFingerLanded() },
-            onTap: { state.multiFingerTapped(fingers: $0) }))
-        .ignoresSafeArea(.keyboard, edges: .bottom)      // 数値入力のキーボードで、エディタ全体が縮まないように
-        .overlay(popupLayer)
-        .overlay(PluginDialogLayer(state: state))
+        .onAppear { state.compactLayout = layout.isCompact }
+        .onChange(of: layout.isCompact) { _, compact in state.compactLayout = compact }
+        .background(EditorBackground(document: state.document, settings: state.settings))
+        .overlay(PopupOverlay(state: state, onOpenDivideInput: openInput))
         .overlay(gridDialogLayer)
-        .overlay(SidePanelLayer(state: state))           // BPM list / Effect list / Information / SETTING: 右からスライドして出る (トーストより下の層)
-        .overlay(toastLayer, alignment: .bottom)
-        .overlay(ReviewNoticeLayer(tick: state.reviewNoticeTick), alignment: .top)    // review の「0 issue found」(画面の上に一瞬だけ)
-        .overlay(UIAdjustLayer(state: state))            // UI調整モード (SETTING): オンのあいだだけ、一番上に重ねて下のタッチを止める (UIAdjust.swift)
         .alert("分割 (1/n)", isPresented: $showInput) {
             TextField("2〜1024", text: $inputText)
                 .keyboardType(.numberPad)
@@ -1170,24 +1333,12 @@ struct EditorView: View {
         } message: {
             Text("n を 2〜1024 の整数で (例: 48 → 1/48)")
         }
-        .alert("Malody側でファイルが変更されています", isPresented: $state.diskConflict) {
-            Button("Malody側の内容を読み込む") { state.resolveConflictLoadDisk() }
-            Button("このエディタの内容で上書き", role: .destructive) { state.resolveConflictOverwrite() }
-        } message: {
-            Text("このエディタを開いている間に、ほかのアプリ (Malody など) が譜面ファイルを書き換えました。上書きするとその編集が消えるので、保存を止めています。どちらを使っても、もう一方の内容はアプリ内に控えを残します。")
-        }
-        .fullScreenCover(item: $state.testLaunch) { launch in
-            TestPlayScreen(launch: launch) { state.testLaunch = nil }
-        }
     }
 
-    /// Adv. メニューの今の幅 (EDIT 中に開いているときだけ。閉じているときは 0)。
-    /// 幅そのものは SETTING で変えられる (state.advPanelWidth、初期値 196)
     private var advWidth: CGFloat {
         (state.editing && state.advOpen) ? CGFloat(state.advPanelWidth) : 0
     }
 
-    /// Grid settings のダイアログ。シートと違って、下からせり上がる動きがなく、押した瞬間に出る
     @ViewBuilder
     private var gridDialogLayer: some View {
         if state.showGridDialog {
@@ -1196,14 +1347,47 @@ struct EditorView: View {
         }
     }
 
-    /// 再生速度 / 分割 / More / Review のメニュー。
-    /// 層そのものは常に EditorView に載せたままにして、開いていないあいだは「タッチを受けない」だけにする (SidePanelLayer と同じ作り)。
-    /// 以前は、メニューを閉じるたびに画面いっぱいの層ごと取り外していて、Lasso / Time range を選んだ直後の
-    /// 最初のレーンのタッチが効かないことがあった
-    private var popupLayer: some View {
+    private func openInput() {
+        state.popup = .none
+        inputText = ""
+        showInput = true
+    }
+
+    private func commitInput() {
+        state.applyDivideInput(inputText)
+    }
+}
+
+// MARK: - 再生速度 / 分割 / More / Review のポップアップ (EditorView から分離して不要再評価を遮断)
+
+private struct PopupOverlay: View {
+    let state: EditorState
+    let onOpenDivideInput: () -> Void
+    @Environment(\.editorLayout) private var layout
+
+    private struct PopupItem {
+        let title: String
+        let selected: Bool
+        let action: () -> Void
+    }
+
+    private static let popupWidth: CGFloat = 57.8
+    private static let popupRowHeight: CGFloat = 51.6
+    private static let popupPad: CGFloat = 10.4
+    private static let moreWidth: CGFloat = 275
+    private static let moreRowHeight: CGFloat = 45.6
+    private static let morePad: CGFloat = 2
+    private static let moreTextX: CGFloat = 54.5
+    private static let moreTopAboveButton: CGFloat = 263
+    private static let moreRowCount = 9
+    private static let reviewWidth: CGFloat = 310
+    private static let reviewRowHeight: CGFloat = 58
+    private static let reviewPad: CGFloat = 4
+    private static let reviewRowCount = 2
+
+    var body: some View {
         GeometryReader { proxy in
             let isTop = state.popup == .more || state.popup == .review
-            // SETTING の「メニューの文字の大きさ」。画面からはみ出さないよう、メニューごとに上限を掛けた倍率
             let k = popupScale(screenHeight: proxy.size.height)
             ZStack(alignment: isTop ? .topTrailing : .bottomTrailing) {
                 if state.popup != .none {
@@ -1211,12 +1395,8 @@ struct EditorView: View {
                         .contentShape(Rectangle())
                         .onTapGesture { state.popup = .none }
                     popupBody
-                        // 文字・アイコン・枠ぜんぶを同じ倍率で大きくする。右端 (ボタン列側) と、再生速度 / 分割は下端、More / Review は上端を
-                        // 固定したまま、左と上 (More / Review は下) へ広がる。当たり判定も見た目どおりに広がる
                         .scaleEffect(k, anchor: isTop ? .topTrailing : .bottomTrailing)
                         .padding(.trailing, state.rightPanelWidth + RightPanel.sideGap)
-                        // 本家は、再生速度も分割も、メニューの下端が画面の下端のすぐ上にそろう。
-                        // More / Review は上から: それぞれのボタンの高さを基準に置く
                         .padding(isTop ? Edge.Set.top : Edge.Set.bottom,
                                  state.popup == .more ? moreMenuTop(height: proxy.size.height, scale: k) :
                                  state.popup == .review ? reviewMenuTop(height: proxy.size.height, scale: k) :
@@ -1231,65 +1411,36 @@ struct EditorView: View {
     @ViewBuilder
     private var popupBody: some View {
         switch state.popup {
-        case .speed:
-            popupList(speedItems())
-        case .divide:
-            popupList(divideItems())
-        case .more:
-            moreList
-        case .review:
-            reviewList
-        case .none:
-            EmptyView()
+        case .speed:  popupList(speedItems())
+        case .divide: popupList(divideItems())
+        case .more:   moreList
+        case .review: reviewList
+        case .none:   EmptyView()
         }
-    }
-
-    private struct PopupItem {
-        let title: String
-        let selected: Bool
-        let action: () -> Void
     }
 
     private func speedItems() -> [PopupItem] {
-        var out: [PopupItem] = []
-        for v in EditorState.speeds {
-            let sel = abs(v - state.playSpeed) < 0.0001
-            out.append(PopupItem(title: String(format: "%gx", v), selected: sel, action: { state.setSpeed(v) }))
+        EditorState.speeds.map { v in
+            PopupItem(title: String(format: "%gx", v), selected: abs(v - state.playSpeed) < 0.0001) {
+                state.setSpeed(v)
+            }
         }
-        return out
     }
 
     private func divideItems() -> [PopupItem] {
-        var out: [PopupItem] = []
-        for d in EditorState.divides {
-            out.append(PopupItem(title: "1/\(d)", selected: d == state.snapDen, action: { state.setDivide(d) }))
+        var out = EditorState.divides.map { d in
+            PopupItem(title: "1/\(d)", selected: d == state.snapDen) { state.setDivide(d) }
         }
-        out.append(PopupItem(title: "入力…", selected: !EditorState.divides.contains(state.snapDen), action: { openInput() }))
+        out.append(PopupItem(title: "入力…", selected: !EditorState.divides.contains(state.snapDen), action: onOpenDivideInput))
         return out
     }
-
-    private func openInput() {
-        state.popup = .none
-        inputText = ""
-        showInput = true
-    }
-
-    private func commitInput() {
-        state.applyDivideInput(inputText)
-    }
-
-    /// 再生速度 / 分割のメニュー。大きさ・濃さは本家の動画から実測:
-    /// 幅 57.8pt、1行 51.6pt、上下の余白 10.4pt、黒の 50% (下の譜面が透ける)、白い細い縁 (白 70%)
-    private static let popupWidth: CGFloat = 57.8
-    private static let popupRowHeight: CGFloat = 51.6
-    private static let popupPad: CGFloat = 10.4
 
     private func popupList(_ items: [PopupItem]) -> some View {
         VStack(spacing: 0) {
             ForEach(Array(items.enumerated()), id: \.offset) { entry in
                 Button(action: entry.element.action) {
                     Text(entry.element.title)
-                        .font(PanelFont.menu(29, boost: fontBoost))
+                        .font(PanelFont.menu(29, boost: layout.panelFontBoost))
                         .foregroundColor(entry.element.selected ? Color.panelBlue : Color.white)
                         .lineLimit(1)
                         .minimumScaleFactor(0.5)
@@ -1305,26 +1456,6 @@ struct EditorView: View {
         .overlay(Rectangle().stroke(Color.white.opacity(0.7), lineWidth: 1.2))
     }
 
-    // ── More メニュー (本家の画面収録から実測) ──
-    // 幅 275pt、1行 45.6pt、上下の余白 2pt。黒 50% の半透明 (下の譜面・背景が透ける) + 白の細い縁。
-    // アイコンの原点はメニューの左端から 21.5pt、文字の左端は 54.5pt。文字の大きさは、本家の「S」の高さ (15.5pt) に合わせている。
-    private static let moreWidth: CGFloat = 275
-    private static let moreRowHeight: CGFloat = 45.6
-    private static let morePad: CGFloat = 2
-    private static let moreTextX: CGFloat = 54.5
-    /// 本家は、メニューの上端が More ボタンの中心より 263pt 上にある
-    private static let moreTopAboveButton: CGFloat = 263
-    private static let moreRowCount = 9
-
-    // ── Review メニュー (META → Review の階層ポップアップ。見た目は More メニューと同じ) ──
-    private static let reviewWidth: CGFloat = 310
-    private static let reviewRowHeight: CGFloat = 58
-    private static let reviewPad: CGFloat = 4
-    private static let reviewRowCount = 2
-
-    /// 今開いているメニューの倍率 (SETTING の「メニューの文字の大きさ」= state.menuScale)。
-    /// 拡大したメニューが画面の縦 (設計画面の高さ) からはみ出すときは、収まる最大の倍率まで下げる。
-    /// 項目の多い LFB (分割: 10 行) は、約 150% が上限になる。1 倍より小さくはしない
     private func popupScale(screenHeight: CGFloat) -> CGFloat {
         let want = CGFloat(state.menuScale)
         let listHeight = { (rows: Int) -> CGFloat in CGFloat(rows) * Self.popupRowHeight + Self.popupPad * 2 }
@@ -1335,7 +1466,7 @@ struct EditorView: View {
             base = listHeight(EditorState.speeds.count)
             room = screenHeight - RightPanel.popupBottomInset - 4
         case .divide:
-            base = listHeight(EditorState.divides.count + 1)          // + 「入力…」
+            base = listHeight(EditorState.divides.count + 1)
             room = screenHeight - RightPanel.popupBottomInset - 4
         case .more:
             base = Self.moreRowHeight * CGFloat(Self.moreRowCount) + Self.morePad * 2
@@ -1349,24 +1480,24 @@ struct EditorView: View {
         return max(1, min(want, room / base))
     }
 
-    /// More メニューの上端の高さ (画面の上端から)。画面の下にはみ出すときだけ、はみ出さない位置まで上げる
-    /// (scale: メニューを拡大している倍率。拡大したぶん、下へ長くなる)
     private func moreMenuTop(height: CGFloat, scale: CGFloat = 1) -> CGFloat {
-        // EDIT 中のアイコンの拡大率 (UI調整モードで列を広げたとき。EDIT 中は縦に収まる上限が低い)
         let hideUR = state.twoFingerUndoRedo
         let iconScale = RightPanel.effectiveIconScale(requested: state.rightPanelWidth / RightPanel.width,
-                                                      forHeight: height, editing: true, compact: compact, hideUndoRedo: hideUR)
-        let centerY = RightPanel.moreCenterY(forHeight: height, compact: compact, iconScale: iconScale, hideUndoRedo: hideUR)
+                                                      forHeight: height, editing: true, compact: layout.isCompact,
+                                                      hideUndoRedo: hideUR, edgeMargin: layout.edgeMargin)
+        let centerY = RightPanel.moreCenterY(forHeight: height, compact: layout.isCompact, iconScale: iconScale,
+                                             hideUndoRedo: hideUR, edgeMargin: layout.edgeMargin)
         let top = centerY - Self.moreTopAboveButton
         let menuHeight = (Self.moreRowHeight * CGFloat(Self.moreRowCount) + Self.morePad * 2) * scale
         return max(4, min(top, height - menuHeight - 4))
     }
 
-    /// Review メニューの上端の高さ (画面の上端から)。Review ボタンの縦の中心にそろえ、画面からはみ出さない範囲へ収める
     private func reviewMenuTop(height: CGFloat, scale: CGFloat = 1) -> CGFloat {
         let iconScale = RightPanel.effectiveIconScale(requested: state.rightPanelWidth / RightPanel.width,
-                                                      forHeight: height, editing: false, compact: compact)
-        let centerY = RightPanel.reviewCenterY(forHeight: height, compact: compact, iconScale: iconScale)
+                                                      forHeight: height, editing: false, compact: layout.isCompact,
+                                                      edgeMargin: layout.edgeMargin)
+        let centerY = RightPanel.reviewCenterY(forHeight: height, compact: layout.isCompact, iconScale: iconScale,
+                                               edgeMargin: layout.edgeMargin)
         let menuHeight = (Self.reviewRowHeight * CGFloat(Self.reviewRowCount) + Self.reviewPad * 2 + 1) * scale
         let top = centerY - menuHeight / 2
         return max(4, min(top, height - menuHeight - 4))
@@ -1374,18 +1505,14 @@ struct EditorView: View {
 
     private var reviewList: some View {
         VStack(spacing: 0) {
-            reviewItem("ノーツの重なり",
-                       subtitle: "(該当箇所へジャンプ)",
-                       icon: AnyView(ReviewNoteOverlapIcon(color: .white))) {
+            reviewItem("ノーツの重なり", subtitle: "(該当箇所へジャンプ)", icon: ReviewNoteOverlapIcon(color: .white)) {
                 state.popup = .none
                 state.reviewChart()
             }
             Rectangle()
                 .fill(Color.white.opacity(0.2))
                 .frame(height: 0.7)
-            reviewItem("中継点のタイミングの重なり",
-                       subtitle: "(一括修正)",
-                       icon: AnyView(ReviewSegOverlapIcon(color: .white))) {
+            reviewItem("中継点のタイミングの重なり", subtitle: "(一括修正)", icon: ReviewSegOverlapIcon(color: .white)) {
                 state.popup = .none
                 state.reviewFixDuplicateSegBeats()
             }
@@ -1396,19 +1523,19 @@ struct EditorView: View {
         .overlay(Rectangle().strokeBorder(Color.white.opacity(0.75), lineWidth: 0.7))
     }
 
-    private func reviewItem(_ title: String, subtitle: String, icon: AnyView, action: @escaping () -> Void) -> some View {
+    private func reviewItem<Icon: View>(_ title: String, subtitle: String, icon: Icon, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             HStack(spacing: 8) {
                 icon
                     .frame(width: 44, height: Self.reviewRowHeight)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
-                        .font(PanelFont.label(18, boost: fontBoost))
+                        .font(PanelFont.label(18, boost: layout.panelFontBoost))
                         .foregroundColor(.white)
                         .lineLimit(1)
                         .minimumScaleFactor(0.65)
                     Text(subtitle)
-                        .font(PanelFont.label(13, boost: fontBoost))
+                        .font(PanelFont.label(13, boost: layout.panelFontBoost))
                         .foregroundColor(Color.white.opacity(0.65))
                         .lineLimit(1)
                         .minimumScaleFactor(0.7)
@@ -1431,8 +1558,6 @@ struct EditorView: View {
                 state.popup = .none
                 state.beginSelectRange()
             }
-            // 指でなぞって囲んだ範囲のノーツを、まとめて選択に追加する (お絵描きソフトの投げ縄)。Time range と同じ「選択の道具」。
-            // もう一度選ぶと未選択に戻る (選択したノーツは残る)
             moreItem("Lasso", icon: .lasso, active: state.tool == .lasso) {
                 state.popup = .none
                 state.toggleTool(.lasso)
@@ -1455,7 +1580,6 @@ struct EditorView: View {
         .overlay(Rectangle().strokeBorder(Color.white.opacity(0.75), lineWidth: 0.7))
     }
 
-    /// 選択中のツール (Time range / Lasso / Slide modify) は、右ボタン列と同じ青。使えない項目 (選択なし / クリップなし) は薄く
     private func moreItem(_ t: String, icon: MoreMenuIconKind, active: Bool = false, dim: Bool = false,
                           action: @escaping () -> Void) -> some View {
         let fg = active ? Color.panelBlue : (dim ? Color.white.opacity(0.4) : Color.white)
@@ -1464,7 +1588,7 @@ struct EditorView: View {
                 MoreMenuIcon(kind: icon, color: fg)
                     .frame(width: 64, height: Self.moreRowHeight)
                 Text(t)
-                    .font(PanelFont.label(22, boost: fontBoost))
+                    .font(PanelFont.label(22, boost: layout.panelFontBoost))
                     .foregroundColor(fg)
                     .lineLimit(1)
                     .padding(.leading, Self.moreTextX)
@@ -1473,24 +1597,5 @@ struct EditorView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-    }
-
-    @ViewBuilder
-    private var toastLayer: some View {
-        if let t = state.toast {
-            Text(t)
-                .font(.system(size: compact ? 17 : 14))
-                .foregroundColor(.white)
-                .multilineTextAlignment(.center)
-                .lineLimit(5)
-                .fixedSize(horizontal: false, vertical: true)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .background(RoundedRectangle(cornerRadius: 20, style: .continuous).fill(Color(white: 0.15).opacity(0.95)))
-                .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(Color.white.opacity(0.3), lineWidth: 1))
-                .padding(.horizontal, 24)
-                .padding(.bottom, 60)
-                .allowsHitTesting(false)
-        }
     }
 }
