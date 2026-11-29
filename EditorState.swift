@@ -30,7 +30,7 @@ enum LaneDragMode {
 }
 
 enum EditPopup: Equatable {
-    case none, speed, divide, more
+    case none, speed, divide, more, review
 }
 
 /// 右側からスライドして出るウィンドウ (BPM list / Effect list / Information / SETTING)。シートではなく EditorView に重ねる (SideWindow.swift)

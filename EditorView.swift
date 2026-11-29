@@ -767,6 +767,12 @@ struct RightPanel: View {
         return edgeInset(compact: compact) + p * 7.5
     }
 
+    /// META 中の Review ボタン (上から 4 番目) の中心の高さ。Review メニューは、これを基準に置く
+    static func reviewCenterY(forHeight height: CGFloat, compact: Bool = false, iconScale: CGFloat = 1) -> CGFloat {
+        let p = pitch(forHeight: height, editing: false, compact: compact, iconScale: iconScale)
+        return edgeInset(compact: compact) + p * 3.5
+    }
+
     var body: some View {
         GeometryReader { proxy in
             // UI調整モードで広げた幅に比例して、アイコンを大きくする (縦に収まる範囲まで。EDIT 中は上限が低い)
@@ -927,8 +933,9 @@ struct RightPanel: View {
                 state.shareMCZNow()
             }
             .frame(height: pitch)
-            PanelButton(glyph: "□", icon: { AnyView(ReviewIcon(color: $0)) }) {      // Review: tap 同士の重なり / 近すぎを探して、いちばん早い拍へ飛ぶ (無ければ「0 issue found」)
-                state.reviewChart()
+            PanelButton(glyph: "□", active: state.popup == .review,
+                        icon: { AnyView(ReviewIcon(color: $0)) }) {      // Review: 階層ポップアップ (ノーツの重なり / 中継点のタイミングの重なり)
+                state.popup = state.popup == .review ? .none : .review
             }
             .frame(height: pitch)
             PanelButton(glyph: "⏻", icon: { AnyView(PowerIcon(color: $0)) }) {      // Quit: すぐ保存して閉じる
@@ -1189,29 +1196,31 @@ struct EditorView: View {
         }
     }
 
-    /// 再生速度 / 分割 / More のメニュー。
+    /// 再生速度 / 分割 / More / Review のメニュー。
     /// 層そのものは常に EditorView に載せたままにして、開いていないあいだは「タッチを受けない」だけにする (SidePanelLayer と同じ作り)。
     /// 以前は、メニューを閉じるたびに画面いっぱいの層ごと取り外していて、Lasso / Time range を選んだ直後の
     /// 最初のレーンのタッチが効かないことがあった
     private var popupLayer: some View {
         GeometryReader { proxy in
-            let isMore = state.popup == .more
+            let isTop = state.popup == .more || state.popup == .review
             // SETTING の「メニューの文字の大きさ」。画面からはみ出さないよう、メニューごとに上限を掛けた倍率
             let k = popupScale(screenHeight: proxy.size.height)
-            ZStack(alignment: isMore ? .topTrailing : .bottomTrailing) {
+            ZStack(alignment: isTop ? .topTrailing : .bottomTrailing) {
                 if state.popup != .none {
                     Color.black.opacity(0.001)
                         .contentShape(Rectangle())
                         .onTapGesture { state.popup = .none }
                     popupBody
-                        // 文字・アイコン・枠ぜんぶを同じ倍率で大きくする。右端 (ボタン列側) と、再生速度 / 分割は下端、More は上端を
-                        // 固定したまま、左と上 (More は下) へ広がる。当たり判定も見た目どおりに広がる
-                        .scaleEffect(k, anchor: isMore ? .topTrailing : .bottomTrailing)
+                        // 文字・アイコン・枠ぜんぶを同じ倍率で大きくする。右端 (ボタン列側) と、再生速度 / 分割は下端、More / Review は上端を
+                        // 固定したまま、左と上 (More / Review は下) へ広がる。当たり判定も見た目どおりに広がる
+                        .scaleEffect(k, anchor: isTop ? .topTrailing : .bottomTrailing)
                         .padding(.trailing, state.rightPanelWidth + RightPanel.sideGap)
                         // 本家は、再生速度も分割も、メニューの下端が画面の下端のすぐ上にそろう。
-                        // More だけは上から: 上端が、More ボタンの中心より 263pt 上 (自作は More ボタンが本家より下なので、その分メニューも下がる)
-                        .padding(isMore ? Edge.Set.top : Edge.Set.bottom,
-                                 isMore ? moreMenuTop(height: proxy.size.height, scale: k) : RightPanel.popupBottomInset)
+                        // More / Review は上から: それぞれのボタンの高さを基準に置く
+                        .padding(isTop ? Edge.Set.top : Edge.Set.bottom,
+                                 state.popup == .more ? moreMenuTop(height: proxy.size.height, scale: k) :
+                                 state.popup == .review ? reviewMenuTop(height: proxy.size.height, scale: k) :
+                                 RightPanel.popupBottomInset)
                 }
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
@@ -1228,6 +1237,8 @@ struct EditorView: View {
             popupList(divideItems())
         case .more:
             moreList
+        case .review:
+            reviewList
         case .none:
             EmptyView()
         }
@@ -1305,6 +1316,12 @@ struct EditorView: View {
     private static let moreTopAboveButton: CGFloat = 263
     private static let moreRowCount = 9
 
+    // ── Review メニュー (META → Review の階層ポップアップ。見た目は More メニューと同じ) ──
+    private static let reviewWidth: CGFloat = 310
+    private static let reviewRowHeight: CGFloat = 58
+    private static let reviewPad: CGFloat = 4
+    private static let reviewRowCount = 2
+
     /// 今開いているメニューの倍率 (SETTING の「メニューの文字の大きさ」= state.menuScale)。
     /// 拡大したメニューが画面の縦 (設計画面の高さ) からはみ出すときは、収まる最大の倍率まで下げる。
     /// 項目の多い LFB (分割: 10 行) は、約 150% が上限になる。1 倍より小さくはしない
@@ -1323,6 +1340,9 @@ struct EditorView: View {
         case .more:
             base = Self.moreRowHeight * CGFloat(Self.moreRowCount) + Self.morePad * 2
             room = screenHeight - 8
+        case .review:
+            base = Self.reviewRowHeight * CGFloat(Self.reviewRowCount) + Self.reviewPad * 2 + 1
+            room = screenHeight - 8
         case .none:
             return 1
         }
@@ -1340,6 +1360,67 @@ struct EditorView: View {
         let top = centerY - Self.moreTopAboveButton
         let menuHeight = (Self.moreRowHeight * CGFloat(Self.moreRowCount) + Self.morePad * 2) * scale
         return max(4, min(top, height - menuHeight - 4))
+    }
+
+    /// Review メニューの上端の高さ (画面の上端から)。Review ボタンの縦の中心にそろえ、画面からはみ出さない範囲へ収める
+    private func reviewMenuTop(height: CGFloat, scale: CGFloat = 1) -> CGFloat {
+        let iconScale = RightPanel.effectiveIconScale(requested: state.rightPanelWidth / RightPanel.width,
+                                                      forHeight: height, editing: false, compact: compact)
+        let centerY = RightPanel.reviewCenterY(forHeight: height, compact: compact, iconScale: iconScale)
+        let menuHeight = (Self.reviewRowHeight * CGFloat(Self.reviewRowCount) + Self.reviewPad * 2 + 1) * scale
+        let top = centerY - menuHeight / 2
+        return max(4, min(top, height - menuHeight - 4))
+    }
+
+    private var reviewList: some View {
+        VStack(spacing: 0) {
+            reviewItem("ノーツの重なり",
+                       subtitle: "(該当箇所へジャンプ)",
+                       icon: AnyView(ReviewNoteOverlapIcon(color: .white))) {
+                state.popup = .none
+                state.reviewChart()
+            }
+            Rectangle()
+                .fill(Color.white.opacity(0.2))
+                .frame(height: 0.7)
+            reviewItem("中継点のタイミングの重なり",
+                       subtitle: "(一括修正)",
+                       icon: AnyView(ReviewSegOverlapIcon(color: .white))) {
+                state.popup = .none
+                state.reviewFixDuplicateSegBeats()
+            }
+        }
+        .padding(.vertical, Self.reviewPad)
+        .frame(width: Self.reviewWidth, alignment: .leading)
+        .background(Color.black.opacity(0.5))
+        .overlay(Rectangle().strokeBorder(Color.white.opacity(0.75), lineWidth: 0.7))
+    }
+
+    private func reviewItem(_ title: String, subtitle: String, icon: AnyView, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                icon
+                    .frame(width: 44, height: Self.reviewRowHeight)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(PanelFont.label(18, boost: fontBoost))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.65)
+                    Text(subtitle)
+                        .font(PanelFont.label(13, boost: fontBoost))
+                        .foregroundColor(Color.white.opacity(0.65))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.leading, 6)
+            .padding(.trailing, 12)
+            .frame(width: Self.reviewWidth, height: Self.reviewRowHeight, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 
     private var moreList: some View {

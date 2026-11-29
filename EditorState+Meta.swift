@@ -7,7 +7,9 @@ import UIKit
 // More の先にもう一段メニューがある。ここでは使う 4 つだけにして、階層は作らない:
 //   ・Information … 右ウィンドウ (BPM list / Effect list と同じ滑って入る窓) で曲名・作者・オフセットなどを編集
 //   ・More (•••)  … 押した瞬間に mcz を作って、共有シートを出す (「譜面をパッケージ化してエクスポート」)
-//   ・Review      … 通常ノーツ (tap) 同士の重なり / 近すぎ (同じ拍で、端と端の間隔が座標 1 マス未満。座標は 0...255 の 256 分割) を探して、いちばん早い拍へ飛ぶ。無ければ「0 issue found」
+//   ・Review      … 押すと左にポップアップメニューが出る (EDIT の More と同じ形式):
+//                     1) ノーツの重なり (該当箇所へジャンプ): 通常ノーツ (tap) 同士の重なり / 近すぎを探して、いちばん早い拍へ飛ぶ
+//                     2) 中継点のタイミングの重なり (一括修正): 各スライド内の seg 重複 beat を 1/4294967296 刻みで後ろへずらす
 //   ・Quit        … 押した瞬間に保存して、エディタを閉じてファイル選択へ戻る
 // 右ボタン列の入れ替わり・名前 (Back / Information / ...) の出方は EDIT と同じ (EditorView.swift の RightPanel)。
 
@@ -20,11 +22,13 @@ extension EditorState {
 
     /// META の列から、いつもの列に戻る
     func closeMetaMenu() {
+        popup = .none
         metaOpen = false
     }
 
     /// More (•••): mcz を作って、すぐ共有シート (保存 / AirDrop / ファイルなど) を出す
     func shareMCZNow() {
+        popup = .none
         do {
             let url = try exportPackage()
             MCZSharer.present(url: url, panelWidth: rightPanelWidth)
@@ -33,7 +37,7 @@ extension EditorState {
         }
     }
 
-    /// Review: 通常ノーツ (tap) 同士の「重なり / 近すぎ」を探す。
+    /// Review → ノーツの重なり (該当箇所へジャンプ): 通常ノーツ (tap) 同士の「重なり / 近すぎ」を探す。
     ///   ・同じ拍にある tap と tap で、端と端の間隔が 1 マス未満のものが対象。「1 マス」は Grid lines ではなく、
     ///     レーンの座標 (0...255) の 1 単位 (256 分割の 1 マス)。
     ///     完全に重なっている・一部だけ重なっている・ぴったり接している (間隔 0)・1 マスに届かず空いている、のどれも見つける
@@ -47,6 +51,118 @@ extension EditorState {
         } else {
             reviewNoticeTick &+= 1
         }
+    }
+
+    /// スライド中継点 (seg) のタイミング重複をずらすときの基準分母 (2^32 = 4294967296)。
+    /// 3 連符など 2^32 を割り切らない分母の拍も、この分母に揃えて元の拍より確実に後ろの格子点へずらす
+    fileprivate static let segShiftDen = 4_294_967_296
+
+    /// 1/4294967296 拍の格子点 (m + n/4294967296、0 <= n < 4294967296)
+    private struct SegGridSlot: Hashable {
+        var m: Int
+        var n: Int
+
+        func next() -> SegGridSlot {
+            let nn = n + 1
+            if nn >= EditorState.segShiftDen {
+                return SegGridSlot(m: m + 1, n: 0)
+            }
+            return SegGridSlot(m: m, n: nn)
+        }
+
+        var beat: Beat {
+            n == 0 ? Beat(m, 0, 1) : Beat(m, n, EditorState.segShiftDen)
+        }
+    }
+
+    /// 経路圧縮付き Union-Find で `start` 以降の最初の空き格子点を O(α(N)) で見つけて占有する (再帰なし)。
+    /// 重複 seg が数万個連続していても O(N^2) やスタック溢れにならない
+    private static func allocateGridSlot(from start: SegGridSlot,
+                                         parent: inout [SegGridSlot: SegGridSlot],
+                                         trail: inout [SegGridSlot]) -> SegGridSlot {
+        trail.removeAll(keepingCapacity: true)
+        var cur = start
+        while let nxt = parent[cur] {
+            trail.append(cur)
+            cur = nxt
+        }
+        let after = cur.next()
+        parent[cur] = after
+        for s in trail {
+            parent[s] = after
+        }
+        return cur
+    }
+
+    /// 全スライドの seg 配列から同一 beat の重複を解消する (純粋なデータ変換。Undo / 保存は呼び出し側で行う)。
+    ///   ・スライド始点 ([0,0,1]) との重複はみなさず、seg 配列の要素どうしのみ調べる
+    ///   ・隣り合っていない重複 ([2,0,1] → [4,0,1] → [2,0,1] など) や 3 点以上の重複もすべて解消する
+    ///   ・順序が後の要素を、元の beat より厳密に後ろの最初の空き 1/4294967296 格子点へずらす
+    static func deduplicateSegBeats(in notes: inout [Note]) -> (slides: Int, segs: Int) {
+        var fixedSlides = 0
+        var fixedSegs = 0
+        var used = Set<Beat>()
+        var parent: [SegGridSlot: SegGridSlot] = [:]
+        var trail: [SegGridSlot] = []
+
+        for i in notes.indices {
+            let count = notes[i].segs.count
+            guard count >= 2 else { continue }
+            used.removeAll(keepingCapacity: true)
+            parent.removeAll(keepingCapacity: true)
+
+            var slideFixed = 0
+            var modifiedSegs: [Seg]? = nil
+
+            for j in 0..<count {
+                let b = notes[i].segs[j].beat
+                let (nm, nn, nd) = b.normalized
+                // 0 <= nn < nd なので prod = nn * 2^32 < nd * 2^64 が常に成り立ち、dividingFullWidth は桁あふれしない
+                let prod = UInt(nn).multipliedFullWidth(by: UInt(segShiftDen))
+                let (q, r) = UInt(nd).dividingFullWidth(prod)
+
+                if used.insert(b).inserted {
+                    if r == 0 {
+                        let slot = SegGridSlot(m: nm, n: Int(q))
+                        parent[slot] = slot.next()
+                    }
+                } else {
+                    if modifiedSegs == nil {
+                        modifiedSegs = notes[i].segs
+                    }
+                    // q = floor(nn * 2^32 / nd) なので、(nm, q).next() は元の拍より厳密に大きい最初の 1/2^32 格子点
+                    let start = SegGridSlot(m: nm, n: Int(q)).next()
+                    let free = allocateGridSlot(from: start, parent: &parent, trail: &trail)
+                    let shifted = free.beat
+                    used.insert(shifted)
+                    modifiedSegs![j].beat = shifted
+                    slideFixed += 1
+                }
+            }
+
+            if let updated = modifiedSegs {
+                notes[i].segs = updated
+                fixedSlides += 1
+                fixedSegs += slideFixed
+            }
+        }
+        return (fixedSlides, fixedSegs)
+    }
+
+    /// Review → 中継点のタイミングの重なり (一括修正):
+    /// 譜面全体の全スライドで、同一スライド内の seg 配列に同じ beat があれば後の要素を 1/4294967296 刻みで後ろへずらす。
+    /// 重複が 0 件なら「0 issue found」を出し、1 件以上直したら Undo を積んで件数をトースト表示する
+    func reviewFixDuplicateSegBeats() {
+        var updatedNotes = chart.notes
+        let result = Self.deduplicateSegBeats(in: &updatedNotes)
+        guard result.segs > 0 else {
+            reviewNoticeTick &+= 1
+            return
+        }
+        pushUndo()
+        chart.notes = updatedNotes
+        chartChanged()
+        showToast("\(result.slides) 本のスライドで \(result.segs) 個の重複を修正しました (Undo で戻せます)", seconds: 3.0)
     }
 
     /// レーンの枠 (x: 0...255) から端がはみ出しているノーツを探す (SETTING の「はみ出しノーツを数える」用)。
@@ -139,6 +255,7 @@ extension EditorState {
 
     /// Quit: 再生を止めて、保存して、エディタを閉じる (確認ダイアログなし)
     func quitEditor() {
+        popup = .none
         if isPlaying { pause() }
         saveNow()
         if diskConflict { return }     // Malody 側が書き換えていて保存を止めたとき: 確認ダイアログの返事を待つ (閉じると、このエディタの編集が消える)

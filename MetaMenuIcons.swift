@@ -52,7 +52,7 @@ struct PowerIcon: View {
     }
 }
 
-/// Review: 正方形の中に、小さい正方形 (tap 同士の重なり探し)。外側は他のアイコンと同じ太さ (線 4pt)、内側は Information の輪と同じ 3.4pt
+/// Review: 正方形の中に、小さい正方形 (META の Review ボタン)。外側は他のアイコンと同じ太さ (線 4pt)、内側は Information の輪と同じ 3.4pt
 struct ReviewIcon: View {
     let color: Color
 
@@ -65,5 +65,47 @@ struct ReviewIcon: View {
             ctx.stroke(inner, with: .color(color), style: StrokeStyle(lineWidth: 3.4, lineJoin: .round))
         }
         .frame(width: 42, height: 36)
+    }
+}
+
+/// Review メニューの「ノーツの重なり」アイコン: 2 つのタップバーが一部重なって並ぶ形
+struct ReviewNoteOverlapIcon: View {
+    let color: Color
+
+    var body: some View {
+        Canvas { ctx, size in
+            let cx = size.width / 2, cy = size.height / 2
+            let leftBar = Path(roundedRect: CGRect(x: cx - 13, y: cy - 6.5, width: 16, height: 7), cornerRadius: 2)
+            let rightBar = Path(roundedRect: CGRect(x: cx - 3, y: cy - 0.5, width: 16, height: 7), cornerRadius: 2)
+            ctx.stroke(leftBar, with: .color(color), style: StrokeStyle(lineWidth: 2.6, lineJoin: .round))
+            ctx.stroke(rightBar, with: .color(color), style: StrokeStyle(lineWidth: 2.6, lineJoin: .round))
+        }
+        .frame(width: 32, height: 32)
+    }
+}
+
+/// Review メニューの「中継点のタイミングの重なり」アイコン: 同じ高さ (同じ beat) に 2 つの中継点があるスライド
+struct ReviewSegOverlapIcon: View {
+    let color: Color
+
+    var body: some View {
+        Canvas { ctx, size in
+            let cx = size.width / 2, cy = size.height / 2
+            let p0 = CGPoint(x: cx - 9, y: cy + 11)
+            let p1 = CGPoint(x: cx - 9, y: cy)
+            let p2 = CGPoint(x: cx + 9, y: cy)
+            let p3 = CGPoint(x: cx + 9, y: cy - 11)
+            var line = Path()
+            line.move(to: p0)
+            line.addLine(to: p1)
+            line.addLine(to: p2)
+            line.addLine(to: p3)
+            ctx.stroke(line, with: .color(color), style: StrokeStyle(lineWidth: 2.6, lineCap: .round, lineJoin: .round))
+            for pt in [p1, p2] {
+                let dot = Path(ellipseIn: CGRect(x: pt.x - 3.6, y: pt.y - 3.6, width: 7.2, height: 7.2))
+                ctx.fill(dot, with: .color(color))
+            }
+        }
+        .frame(width: 32, height: 32)
     }
 }
