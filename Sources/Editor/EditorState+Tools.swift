@@ -735,14 +735,26 @@ extension EditorState {
         var ids = selectedIDs
         var found = 0
         var added = 0
-        for n in chart.notes {
+        let candIndices: [Int]
+        if g.fx == nil && g.ppb.isFinite && g.ppb > 0 {
+            let extraPx = Double(LaneRenderer.barTopReach(scale: g.noteScale)) + 8.0
+            let bLo = g.beatOf(maxY + CGFloat(extraPx))
+            let bHi = g.beatOf(minY - CGFloat(extraPx))
+            candIndices = notesOverlapping(lo: min(bLo, bHi), hi: max(bLo, bHi))
+        } else {
+            candIndices = Array(chart.notes.indices)
+        }
+        let allNotes = chart.notes
+        for idx in candIndices {
+            let n = allNotes[idx]
             // タップ / ウィップは、描かれている棒の真ん中 (「ノーツの縦幅」の倍率も反映) で判定する。スライドは始点の点の位置
             let yHead = n.isSlide
                 ? g.py(n.beat.value)
                 : LaneRenderer.barCenterY(lineY: g.py(n.beat.value), isWipe: n.isWipe, scale: g.noteScale)
             var hit = inside(CGPoint(x: g.px(Double(n.x)), y: yHead))
             if !hit {
-                for s in n.segs where inside(CGPoint(x: g.px(Double(n.x + s.x)), y: g.py(n.beat.value + s.beat.value))) {
+                let sb = n.beat.value
+                for s in n.segs where inside(CGPoint(x: g.px(Double(n.x + s.x)), y: g.py(sb + s.beat.value))) {
                     hit = true
                     break
                 }
@@ -842,15 +854,20 @@ extension EditorState {
         // 拍の線から触れた点までの最大の距離 = barLift + (棒の伸び) + 14 × 倍率。100% で 22pt、240% で約 50pt。余白込みで、倍率が 1 増えるごとに 20pt 広げる
         let b = g.beatOf(p.y)
         let m = (32.0 + Double(LaneRenderer.barLift) + 20.0 * Double(g.noteScale - 1)) / ppb
-        for i in notesOverlapping(lo: b - m, hi: b + m).reversed() where noteHit(chart.notes[i], at: p, g: g) {
-            return i
+        let allNotes = chart.notes
+        for i in notesOverlapping(lo: b - m, hi: b + m).reversed() {
+            if noteHit(allNotes[i], at: p, g: g, monotone: isNoteSegMonotone(at: i)) {
+                return i
+            }
         }
         return nil
     }
 
-    /// 1つのノーツ (スライドはリボン・点を含む) の当たり判定
-    func noteHit(_ n: Note, at p: CGPoint, g: LaneGeo) -> Bool {
-        let y0 = g.py(n.beat.value)
+    /// 1つのノーツ (スライドはリボン・点を含む) の当たり判定 (ゼロアロケーション)。
+    /// `monotone == true` かつ通常表示の大きいスライドは拍の二分探索で `p.y ± 16pt` 近傍の seg のみ O(log M) 走査する。
+    func noteHit(_ n: Note, at p: CGPoint, g: LaneGeo, monotone: Bool = false) -> Bool {
+        let sb = n.beat.value
+        let y0 = g.py(sb)
         let cx = g.px(Double(n.x))
         // 幅が細いノーツ (幅 8 未満) でも触れるように、当たり判定だけは最低でも幅 8 として扱う (見た目の幅は変えない)
         let minHitW: CGFloat = 8
@@ -862,23 +879,90 @@ extension EditorState {
         let yBar = n.isSlide ? y0 : LaneRenderer.barCenterY(lineY: y0, isWipe: n.isWipe, scale: g.noteScale)
         let halfY = n.isSlide ? LaneRenderer.barHitHalfH : LaneRenderer.barHitHalfH * g.noteScale
         if abs(p.y - yBar) <= halfY && abs(p.x - cx) <= hw + 6 { return true }
-        if n.isSlide {
-            var pts: [CGPoint] = [CGPoint(x: cx, y: y0)]
-            for s in n.segs {
-                pts.append(CGPoint(x: g.px(Double(n.x + s.x)), y: g.py(n.beat.value + s.beat.value)))
+        guard n.isSlide else { return false }
+
+        let dotR2: CGFloat = 16.0 * 16.0
+        let dx0 = cx - p.x
+        let dy0 = y0 - p.y
+        if dx0 * dx0 + dy0 * dy0 < dotR2 { return true }
+
+        let segs = n.segs
+        let segCount = segs.count
+        if segCount == 0 { return false }
+
+        // 単調増加スライド + 通常表示: 二分探索で p.y ± 16pt に掛かる最初の seg へ直接ジャンプ
+        if monotone && g.fx == nil && g.ppb.isFinite && g.ppb > 0 && segCount > 16 {
+            let bLo = g.beatOf(p.y + 16)
+            let bHi = g.beatOf(p.y - 16)
+            var lo = 0
+            var hi = segCount
+            while lo < hi {
+                let mid = (lo + hi) >> 1
+                if sb + segs[mid].beat.value < bLo { lo = mid + 1 } else { hi = mid }
             }
-            for k in 0..<(pts.count - 1) {
-                let a = pts[k]
-                let b = pts[k + 1]
-                let poly = [
-                    CGPoint(x: a.x - hw, y: a.y), CGPoint(x: a.x + hw, y: a.y),
-                    CGPoint(x: b.x + hw, y: b.y), CGPoint(x: b.x - hw, y: b.y)
-                ]
-                if Self.pointInPolygon(p, poly) { return true }
+            var prevB: Double
+            var prevX: CGFloat
+            var prevY: CGFloat
+            if lo == 0 {
+                prevB = sb
+                prevX = cx
+                prevY = y0
+            } else {
+                let ps = segs[lo - 1]
+                prevB = sb + ps.beat.value
+                prevX = g.px(Double(n.x + ps.x))
+                prevY = g.py(prevB)
             }
-            for q in pts where hypot(q.x - p.x, q.y - p.y) < 16 { return true }
+            var k = lo
+            while k < segCount {
+                let s = segs[k]
+                let curB = sb + s.beat.value
+                let curX = g.px(Double(n.x + s.x))
+                let curY = g.py(curB)
+                if Self.pointInHorizontalTrapezoid(p: p, ax: prevX, ay: prevY, bx: curX, by: curY, hw: hw) {
+                    return true
+                }
+                let ddx = curX - p.x
+                let ddy = curY - p.y
+                if ddx * ddx + ddy * ddy < dotR2 { return true }
+                if prevB > bHi { break }
+                prevB = curB
+                prevX = curX
+                prevY = curY
+                k += 1
+            }
+            return false
+        }
+
+        // 非単調または小規模スライド: ヒープ確保ゼロのインプレース走査
+        var prevX = cx
+        var prevY = y0
+        for s in segs {
+            let curX = g.px(Double(n.x + s.x))
+            let curY = g.py(sb + s.beat.value)
+            if Self.pointInHorizontalTrapezoid(p: p, ax: prevX, ay: prevY, bx: curX, by: curY, hw: hw) {
+                return true
+            }
+            let ddx = curX - p.x
+            let ddy = curY - p.y
+            if ddx * ddx + ddy * ddy < dotR2 { return true }
+            prevX = curX
+            prevY = curY
         }
         return false
+    }
+
+    /// 水平な上底・下底を持つリボンの台形 `(ax ± hw, ay) - (bx ± hw, by)` の内包判定 (ヒープ確保 0・4 スカラー演算)。
+    @inline(__always)
+    static func pointInHorizontalTrapezoid(p: CGPoint, ax: CGFloat, ay: CGFloat, bx: CGFloat, by: CGFloat, hw: CGFloat) -> Bool {
+        let dy = by - ay
+        if dy == 0 { return false }
+        let loY = ay < by ? ay : by
+        let hiY = ay < by ? by : ay
+        guard p.y >= loY && p.y <= hiY else { return false }
+        let t = (p.y - ay) / dy
+        let cx = ax + (bx - ax) * t
+        return abs(p.x - cx) <= hw
     }
 
     static func pointInPolygon(_ p: CGPoint, _ poly: [CGPoint]) -> Bool {
@@ -1182,13 +1266,23 @@ extension EditorState {
     /// 編集中でない別のスライドに触れたら、そちらを選ぶ。
     /// それ以外 (空き) は、選択中のスライドがあれば seg を足す。無ければ何もしない
     func slideModifyTap(at p: CGPoint, g: LaneGeo) {
-        if let i = modifySlideIndex, chart.notes[i].isSlide, noteHit(chart.notes[i], at: p, g: g) {
+        if let i = modifySlideIndex, chart.notes[i].isSlide,
+           noteHit(chart.notes[i], at: p, g: g, monotone: isNoteSegMonotone(at: i)) {
             deselectModifySlide()
             return
         }
-        for i in chart.notes.indices.reversed() {
-            let n = chart.notes[i]
-            if n.isSlide && n.id != modifySlideID && noteHit(n, at: p, g: g) {
+        let allNotes = chart.notes
+        let candIndices: [Int]
+        if g.fx == nil && g.ppb.isFinite && g.ppb > 0 {
+            let b = g.beatOf(p.y)
+            let m = (32.0 + Double(LaneRenderer.barLift) + 20.0 * Double(g.noteScale - 1)) / g.ppb
+            candIndices = notesOverlapping(lo: b - m, hi: b + m)
+        } else {
+            candIndices = Array(allNotes.indices)
+        }
+        for i in candIndices.reversed() {
+            let n = allNotes[i]
+            if n.isSlide && n.id != modifySlideID && noteHit(n, at: p, g: g, monotone: isNoteSegMonotone(at: i)) {
                 selectModifySlide(n.id)
                 return
             }
@@ -1219,19 +1313,46 @@ extension EditorState {
         showToast("seg #\(chart.notes[i].segs.count) を追加しました")
     }
 
-    /// 触れた位置にいちばん近い点 (seg) を、全スライドから探す (26pt 以内)。(譜面上のインデックス, seg のインデックス)。
+    /// 触れた位置にいちばん近い点 (seg) を、NoteIndex で近傍スライドに絞り込んで探す (26pt 以内)。(譜面上のインデックス, seg のインデックス)。
     /// ほぼ同じ距離なら、選択中のスライドの点を優先する (重なっていても、いま触っているスライドを動かせるように)
     private func hitSegAny(at p: CGPoint, g: LaneGeo) -> (Int, Int)? {
         let reach: CGFloat = 26
         var best: (Int, Int)? = nil
         var bestScore = CGFloat.greatestFiniteMagnitude
-        for i in chart.notes.indices.reversed() {
-            let n = chart.notes[i]
+        let allNotes = chart.notes
+        let useSpatial = (g.fx == nil && g.ppb.isFinite && g.ppb > 0)
+        let bLo = useSpatial ? g.beatOf(p.y + reach) : -Double.infinity
+        let bHi = useSpatial ? g.beatOf(p.y - reach) : Double.infinity
+        let candIndices: [Int]
+        if useSpatial {
+            let b = g.beatOf(p.y)
+            let m = (Double(reach) + 4.0) / g.ppb
+            candIndices = notesOverlapping(lo: b - m, hi: b + m)
+        } else {
+            candIndices = Array(allNotes.indices)
+        }
+        for i in candIndices.reversed() {
+            let n = allNotes[i]
             if !n.isSlide { continue }
+            let sb = n.beat.value
             let bonus: CGFloat = (n.id == modifySlideID) ? 3 : 0
-            for j in n.segs.indices {
-                let s = n.segs[j]
-                let qy = g.py(n.beat.value + s.beat.value)
+            let segs = n.segs
+            var startJ = 0
+            let mono = useSpatial && segs.count > 16 && isNoteSegMonotone(at: i)
+            if mono {
+                var lo = 0
+                var hi = segs.count
+                while lo < hi {
+                    let mid = (lo + hi) >> 1
+                    if sb + segs[mid].beat.value < bLo { lo = mid + 1 } else { hi = mid }
+                }
+                startJ = lo
+            }
+            for j in startJ..<segs.count {
+                let s = segs[j]
+                let curB = sb + s.beat.value
+                if mono && curB > bHi { break }
+                let qy = g.py(curB)
                 if abs(qy - p.y) > reach { continue }       // 譜面に点が何万個あっても軽いように、縦に遠いものは先に外す
                 let qx = g.px(Double(n.x + s.x))
                 let d = hypot(qx - p.x, qy - p.y)
@@ -1307,7 +1428,7 @@ extension EditorState {
 
     // MARK: - Remove ツール (タップで削除)
 
-    /// Remove ツールで、ノーツ (chart.notes[i]) をタップしたときの削除。
+    /// Remove ツールで、ノーツ (chart.notes[i]) をタップしたときの削除 (ゼロアロケーション)。
     /// タップ / ウィップ: そのノーツを消す。
     /// スライド: 触れた位置にいちばん近い点 (始点 / seg) を探して、
     ///   ・始点か 1 番目の seg (segs[0]) がいちばん近い → スライド全体を消す (始点だけ残っても意味がないため)
@@ -1324,20 +1445,25 @@ extension EditorState {
             return
         }
         let hw = CGFloat(n.w) / 255.0 * g.trackW / 2.0
-        var pts: [CGPoint] = [CGPoint(x: g.px(Double(n.x)), y: g.py(n.beat.value))]     // 0 = 始点、k = segs[k-1]
-        for s in n.segs {
-            pts.append(CGPoint(x: g.px(Double(n.x + s.x)), y: g.py(n.beat.value + s.beat.value)))
-        }
+        let sb = n.beat.value
         var bestK = 0
         var bestScore = CGFloat.greatestFiniteMagnitude
-        for k in pts.indices {
-            let dx = max(0, abs(pts[k].x - p.x) - hw)
-            let dy = pts[k].y - p.y
-            let score = hypot(dx, dy) + 0.001 * hypot(pts[k].x - p.x, dy)       // 同じ近さのときは、点の中心にいちばん近いもの
+
+        @inline(__always)
+        func checkPoint(k: Int, qx: CGFloat, qy: CGFloat) {
+            let dx = max(0, abs(qx - p.x) - hw)
+            let dy = qy - p.y
+            let score = hypot(dx, dy) + 0.001 * hypot(qx - p.x, dy) // 同じ近さのときは、点の中心にいちばん近いもの
             if score < bestScore {
                 bestScore = score
                 bestK = k
             }
+        }
+
+        checkPoint(k: 0, qx: g.px(Double(n.x)), qy: g.py(sb))
+        for j in n.segs.indices {
+            let s = n.segs[j]
+            checkPoint(k: j + 1, qx: g.px(Double(n.x + s.x)), qy: g.py(sb + s.beat.value))
         }
         if bestK <= 1 {
             pushUndo()

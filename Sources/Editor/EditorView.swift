@@ -1,25 +1,23 @@
 import SwiftUI
 import UIKit
 
-// MARK: - 再生中に毎フレーム描き直す Canvas
+// MARK: - 単一 120Hz CADisplayLink に同期して描き直す Canvas
 
-/// TimelineView の中の Canvas は、クロージャが timeline.date を使っていないと
-/// SwiftUI が「中身は変わっていない」と判断して再描画しない。
-/// → 毎フレーム変わる値 (frame) をクロージャに取り込ませて、必ず描き直させる。
-struct FrameCanvas<Trigger: Equatable>: View {
-    let isPlaying: Bool
+/// EditorState の単一 120Hz CADisplayLink が加算する `displayTick` と
+/// 停止中の操作トリガ (`trigger`) に同期して再描画する軽量 Canvas。
+/// 旧 `FrameCanvas` の `TimelineView(.animation)` を撤廃し、フレームループを 1 本へ統合した。
+struct SyncedCanvas<Trigger: Equatable>: View {
+    let tick: UInt64
     let trigger: Trigger
     let draw: (GraphicsContext, CGSize) -> Void
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: nil, paused: !isPlaying)) { timeline in
-            let frame = timeline.date.timeIntervalSinceReferenceDate
-            let sig = trigger
-            Canvas { ctx, size in
-                _ = frame
-                _ = sig
-                draw(ctx, size)      // 時計は EditorState の CADisplayLink が進める (ここでは読むだけ)
-            }
+        let t = tick
+        let sig = trigger
+        Canvas { ctx, size in
+            _ = t
+            _ = sig
+            draw(ctx, size)
         }
     }
 }
@@ -139,7 +137,6 @@ struct LaneView: View {
     }
 
     var body: some View {
-        let playing = state.viewport.isPlaying
         let trigger = canvasTrigger
         GeometryReader { proxy in
             let size = proxy.size
@@ -157,12 +154,23 @@ struct LaneView: View {
                 }
                 .overlay(alignment: .topLeading) {
                     // 枠をはみ出したノーツ (リボン・点・棒) も、本家と同じく左の帯・シークバー・右のボタン列の下まで描く。
-                    // 描画の座標は、いつものレーンの座標のまま (左へ spillL だけ平行移動して描くので、はみ出しは負の x になる)。
-                    // 当たり判定は、レーンの枠の中のまま変わらない (上の gesture はレーンの大きさの Color.clear にだけ付いている)。
-                    FrameCanvas(isPlaying: playing, trigger: trigger) { ctx, _ in
-                        var c = ctx
-                        c.translateBy(x: spillL, y: 0)
-                        LaneRenderer.draw(ctx: c, size: size, state: state)
+                    // Metal GPU (MTKView) が使える環境ではフル GPU 描画し、単一 120Hz CADisplayLink で直接駆動する。
+                    Group {
+                        if MetalContext.shared != nil {
+                            EditorLaneMetalView(
+                                state: state,
+                                laneSize: size,
+                                spillL: spillL,
+                                spillR: spillR,
+                                trigger: trigger
+                            )
+                        } else {
+                            SyncedCanvas(tick: state.viewport.displayTick, trigger: trigger) { ctx, _ in
+                                var c = ctx
+                                c.translateBy(x: spillL, y: 0)
+                                LaneRenderer.draw(ctx: c, size: size, state: state)
+                            }
+                        }
                     }
                     .frame(width: size.width + spillL + spillR, height: size.height)
                     .offset(x: -spillL)
@@ -405,7 +413,7 @@ struct StripView: View {
     @GestureState private var touching = false      // 指が触れている間だけ true (取り消されても自動で false に戻る)
 
     var body: some View {
-        let playing = state.viewport.isPlaying
+        let tick = state.viewport.displayTick
         let trigger = StripCanvasTrigger(
             viewBeat: state.viewport.viewBeat,
             zoomLevel: state.viewport.zoomLevel,
@@ -416,7 +424,7 @@ struct StripView: View {
         )
         GeometryReader { proxy in
             ZStack(alignment: .topLeading) {
-                FrameCanvas(isPlaying: playing, trigger: trigger) { ctx, size in
+                SyncedCanvas(tick: tick, trigger: trigger) { ctx, size in
                     StripRenderer.draw(ctx: ctx, size: size, state: state)
                 }
                 .contentShape(Rectangle())
@@ -626,7 +634,7 @@ struct SeekView: View {
     @GestureState private var touching = false      // 指が触れている間だけ true (取り消されても自動で false に戻る)
 
     var body: some View {
-        let playing = state.viewport.isPlaying
+        let tick = state.viewport.displayTick
         let trigger = SeekCanvasTrigger(
             viewBeat: state.viewport.viewBeat,
             zoomLevel: state.viewport.zoomLevel,
@@ -636,7 +644,7 @@ struct SeekView: View {
             songDuration: state.document.songDuration
         )
         GeometryReader { proxy in
-            FrameCanvas(isPlaying: playing, trigger: trigger) { ctx, size in
+            SyncedCanvas(tick: tick, trigger: trigger) { ctx, size in
                 SeekRenderer.draw(ctx: ctx, size: size, state: state)
             }
             .contentShape(Rectangle())
@@ -744,7 +752,7 @@ struct TimeLabelView: View {
     let state: EditorState
 
     var body: some View {
-        let playing = state.viewport.isPlaying
+        let tick = state.viewport.displayTick
         let trigger = TimeLabelCanvasTrigger(
             viewBeat: state.viewport.viewBeat,
             docRevision: state.document.revision,
@@ -753,7 +761,7 @@ struct TimeLabelView: View {
             clampToSongLength: state.settings.clampToSongLength,
             songDuration: state.document.songDuration
         )
-        FrameCanvas(isPlaying: playing, trigger: trigger) { ctx, size in
+        SyncedCanvas(tick: tick, trigger: trigger) { ctx, size in
             TimeLabelRenderer.draw(ctx: ctx, size: size, state: state)
         }
     }

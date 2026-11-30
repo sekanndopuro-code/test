@@ -20,6 +20,7 @@ final class NoteIndex {
     private var his: [Double] = []
     private var order: [Int32] = []        // k 番目が、元の配列の何番目のノーツか
     private var maxHi: [Double] = []       // 二分木 (添字 = 中央の位置) の部分木の hi の最大値
+    private var monotoneSegs: [Bool] = []  // 元の配列添字ごと: seg の拍が始点から単調非減少か
     private var spatialBuilt = false
     private var builtCount = -1
 
@@ -34,6 +35,7 @@ final class NoteIndex {
         los.removeAll(keepingCapacity: true)
         his.removeAll(keepingCapacity: true)
         order.removeAll(keepingCapacity: true)
+        monotoneSegs = [Bool](repeating: true, count: notes.count)
         struct Ent {
             var lo: Double
             var hi: Double
@@ -47,11 +49,17 @@ final class NoteIndex {
             var lo = s
             var hi = s
             if !n.segs.isEmpty {
+                var prevRel = 0.0
+                var mono = true
                 for g in n.segs {
-                    let v = s + g.beat.value
+                    let rel = g.beat.value
+                    if rel < prevRel { mono = false }
+                    prevRel = rel
+                    let v = s + rel
                     if v < lo { lo = v }
                     if v > hi { hi = v }
                 }
+                monotoneSegs[i] = mono
             }
             ents.append(Ent(lo: lo, hi: hi, idx: Int32(truncatingIfNeeded: i)))
         }
@@ -78,6 +86,13 @@ final class NoteIndex {
         let v = max(his[m], max(a, b))
         maxHi[m] = v
         return v
+    }
+
+    /// 元の配列の `index` 番目のノーツの `segs` が始点から拍単調非減少かを O(1) で返す
+    func isSegBeatMonotone(at index: Int, in notes: [Note]) -> Bool {
+        guard index >= 0, index < notes.count else { return false }
+        if !spatialBuilt || builtCount != notes.count { buildSpatial(notes) }
+        return monotoneSegs[index]
     }
 
     /// 範囲 [lo, hi] (拍) に掛かるノーツの、元の配列での添字を、小さい順に返す。

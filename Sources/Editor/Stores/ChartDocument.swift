@@ -315,6 +315,10 @@ final class ChartDocument {
         currentNoteIndex.indices(lo: lo, hi: hi, in: chart.notes)
     }
 
+    func isNoteSegMonotone(at index: Int) -> Bool {
+        currentNoteIndex.isSegBeatMonotone(at: index, in: chart.notes)
+    }
+
     // MARK: - 保存・外部変更検知
 
     func scheduleSave() {

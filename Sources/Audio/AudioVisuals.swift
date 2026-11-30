@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import CoreGraphics
+import Metal
 
 // MARK: - 波形 / スペクトログラムをレーンに重ねて見せる (SETTING の「波形を表示」「スペクトログラムを表示」)
 //
@@ -11,11 +12,47 @@ import CoreGraphics
 
 // MARK: - 計算結果の入れ物
 
-/// スペクトログラムのタイル 1 枚 (貼るだけの画像)
-struct SpectrogramTile {
+/// スペクトログラムのタイル 1 枚。
+/// Metal 描画時は `rgba` から直接 `MTLTexture` へ 1 回だけ遅延アップロードし、`CGImage` 変換を省く。
+final class SpectrogramTile {
     let t0: Double
     let t1: Double
-    let image: Image
+    let width: Int
+    let rows: Int
+    private var rgba: Data?
+    private var cachedTexture: MTLTexture?
+    private var cachedImage: Image?
+
+    init(pixels: SpectrogramTilePixels) {
+        self.t0 = pixels.t0
+        self.t1 = pixels.t1
+        self.width = pixels.width
+        self.rows = pixels.rows
+        self.rgba = pixels.rgba
+    }
+
+    /// Metal テクスチャを遅延生成して返す (アップロード後は CPU 側の rgba を解放して省メモリ化)
+    func metalTexture(using context: MetalContext) -> MTLTexture? {
+        if let tex = cachedTexture { return tex }
+        guard let data = rgba,
+              let tex = context.makePremulTexture(rgbaData: data, width: width, height: rows) else {
+            return nil
+        }
+        cachedTexture = tex
+        rgba = nil
+        return tex
+    }
+
+    /// SwiftUI Canvas フォールバック用の遅延 Image
+    var fallbackImage: Image? {
+        if let img = cachedImage { return img }
+        guard let data = rgba, let cg = makeSpectrogramImage(rgba: data, width: width, rows: rows) else {
+            return nil
+        }
+        let img = Image(decorative: cg, scale: 1.0)
+        cachedImage = img
+        return img
+    }
 }
 
 struct SpectrogramData {
@@ -145,31 +182,19 @@ final class AudioVisualCache {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let px = AudioVisualDSP.computeSpectrogram(left: song.left, right: song.right,
                                                        frames: song.frames, sampleRate: song.sampleRate, job: job)
-            // 画像 (CGImage) にするところまで背景でゼロコピー構築
-            var images: [CGImage] = []
-            if let px = px, !job.isCancelled {
-                images.reserveCapacity(px.tiles.count)
-                for t in px.tiles {
-                    if job.isCancelled { break }
-                    guard let cg = makeSpectrogramImage(t) else { break }
-                    images.append(cg)
-                }
-            }
-            let madeImages = images
             DispatchQueue.main.async {
                 guard let self = self, !job.isCancelled, self.spectrogramJob === job else { return }
                 self.noticeWork?.cancel()
                 self.noticeWork = nil
                 self.spectrogramRequested = false
                 self.spectrogramJob = nil
-                guard let px = px, madeImages.count == px.tiles.count, !madeImages.isEmpty else { return }
+                guard let px = px, !px.tiles.isEmpty else { return }
                 var tiles: [SpectrogramTile] = []
                 var spans: [(t0: Double, t1: Double)] = []
-                tiles.reserveCapacity(madeImages.count)
-                spans.reserveCapacity(madeImages.count)
-                for (i, t) in px.tiles.enumerated() {
-                    tiles.append(SpectrogramTile(t0: t.t0, t1: t.t1,
-                                                 image: Image(decorative: madeImages[i], scale: 1.0)))
+                tiles.reserveCapacity(px.tiles.count)
+                spans.reserveCapacity(px.tiles.count)
+                for t in px.tiles {
+                    tiles.append(SpectrogramTile(pixels: t))
                     spans.append((t0: t.t0, t1: t.t1))
                 }
                 self.spectrogram = SpectrogramData(duration: px.duration, tiles: tiles, tileSpans: spans)
@@ -180,12 +205,12 @@ final class AudioVisualCache {
     }
 }
 
-/// タイルの画素 (RGBA `Data`・乗算済みアルファ) からゼロコピーで CGImage を作る
-private func makeSpectrogramImage(_ t: SpectrogramTilePixels) -> CGImage? {
-    guard let provider = CGDataProvider(data: t.rgba as CFData) else { return nil }
+/// タイルの画素 (RGBA `Data`・乗算済みアルファ) からゼロコピーで CGImage を作る (Canvas フォールバック用)
+private func makeSpectrogramImage(rgba: Data, width: Int, rows: Int) -> CGImage? {
+    guard let provider = CGDataProvider(data: rgba as CFData) else { return nil }
     let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
-    return CGImage(width: t.width, height: t.rows,
-                   bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: t.width * 4,
+    return CGImage(width: width, height: rows,
+                   bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
                    space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: info,
                    provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
 }
@@ -209,7 +234,7 @@ extension LaneRenderer {
         if let wave = wave { drawWaveformLines(&lane, g, wave, segs, offSec) }
     }
 
-    /// スペクトログラム: 画面に掛かるタイルを貼る
+    /// スペクトログラム: 画面に掛かるタイルを貼る (Canvas フォールバック)
     private static func drawSpectrogramTiles(_ c: inout GraphicsContext, _ g: LaneGeo, _ spec: SpectrogramData,
                                              _ segs: [VisualSegment], _ offSec: Double) {
         let placements = AudioVisualDSP.spectrogramPlacements(segs: segs, offSec: offSec, duration: spec.duration,
@@ -220,6 +245,7 @@ extension LaneRenderer {
         let x = g.trackL
         let w = g.trackW
         for p in placements {
+            guard let img = spec.tiles[p.tileIndex].fallbackImage else { continue }
             var t = base
             t.clip(to: Path(CGRect(x: x, y: CGFloat(p.clipTop), width: w, height: CGFloat(p.clipBottom - p.clipTop))))
             let rect = CGRect(x: x, y: CGFloat(p.rectTop), width: w, height: CGFloat(p.rectBottom - p.rectTop))
@@ -227,7 +253,7 @@ extension LaneRenderer {
                 t.translateBy(x: 0, y: CGFloat(p.rectTop + p.rectBottom))
                 t.scaleBy(x: 1, y: -1)
             }
-            t.draw(spec.tiles[p.tileIndex].image, in: rect)
+            t.draw(img, in: rect)
         }
     }
 
@@ -250,7 +276,7 @@ extension LaneRenderer {
     }
 
     /// 画面に見えている範囲を、「時刻 → 高さ」が一直線の区間に分ける
-    private static func visualSegments(_ g: LaneGeo, _ state: EditorState) -> [VisualSegment] {
+    static func visualSegments(_ g: LaneGeo, _ state: EditorState) -> [VisualSegment] {
         let H = Double(g.H)
         guard let f = g.fx else {
             let bLo = g.beatOf(g.H)

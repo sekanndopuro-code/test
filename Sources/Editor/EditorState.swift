@@ -179,6 +179,8 @@ final class EditorState {
 
     @ObservationIgnored private var engineAudio: GameAudio?
     @ObservationIgnored private var frameLink: FrameLink?
+    @ObservationIgnored private var frameObservers: [Int: () -> Void] = [:]
+    @ObservationIgnored private var nextFrameObserverID = 1
     @ObservationIgnored private var keyTimes: [Double] = []
     @ObservationIgnored private var keyCounts: [Int] = []
     @ObservationIgnored private var keyDirty = true
@@ -546,6 +548,17 @@ final class EditorState {
         }
     }
 
+    func addFrameObserver(_ block: @escaping () -> Void) -> Int {
+        let id = nextFrameObserverID
+        nextFrameObserverID += 1
+        frameObservers[id] = block
+        return id
+    }
+
+    func removeFrameObserver(_ id: Int) {
+        frameObservers.removeValue(forKey: id)
+    }
+
     private func onFrame(_ link: CADisplayLink) {
         guard viewport.isPlaying else { return }
         let now = CACurrentMediaTime()
@@ -554,6 +567,10 @@ final class EditorState {
             engineAudio?.refreshAnchor()
         }
         scheduleKeySounds(now: now)
+        for observer in frameObservers.values {
+            observer()
+        }
+        viewport.displayTick &+= 1
         if currentSec() > totalSec + 0.5 {
             DispatchQueue.main.async { [weak self] in self?.pause() }
         }
@@ -778,6 +795,7 @@ final class EditorState {
 
     func indexOfNote(id: NoteID) -> Int? { document.indexOfNote(id: id) }
     func notesOverlapping(lo: Double, hi: Double) -> [Int] { document.notesOverlapping(lo: lo, hi: hi) }
+    func isNoteSegMonotone(at index: Int) -> Bool { document.isNoteSegMonotone(at: index) }
 
     func visibleNoteIndices(_ g: LaneGeo) -> [Int] {
         let ppb = g.ppb
@@ -1069,6 +1087,7 @@ final class FrameLink: NSObject {
         self.handler = handler
         super.init()
         let l = CADisplayLink(target: self, selector: #selector(fire(_:)))
+        l.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
         l.add(to: .main, forMode: .common)
         link = l
     }

@@ -52,6 +52,8 @@ targets:
 
     dependencies:
       - sdk: Accelerate.framework
+      - sdk: Metal.framework
+      - sdk: MetalKit.framework
 
     info:
       path: Generated/Info.plist

@@ -15,6 +15,7 @@
 //   HUD の縦位置 (score / combo / acc)、ポーズボタン、HP 枠の大きさは、どれも上の値で合っていたので、定数は変えていない。
 
 import Foundation
+import simd
 
 struct SlidePoint { var x: Double; var y: Double }
 
@@ -88,6 +89,35 @@ struct SlidePlane {
         let y = lx * a[1] + ly * a[5] + a[13]
         let w = lx * a[3] + ly * a[7] + a[15]
         return SlidePoint(x: x / w, y: y / w)
+    }
+
+    /// Metal 頂点シェーダ用の 4×4 列ベクトル射影行列:
+    /// `clip = metalProjectionMatrix * float4(lx, ly, 0, 1)` が直接 Metal NDC (`[-1, 1] x [-1, 1]`, Y 上向き) へ写像され、
+    /// `SlidePlane.screen(X, Y)` (ここで `lx = X`, `ly = 1080 - Y`) と完全に一致する。
+    var metalProjectionMatrix: simd_float4x4 {
+        let a = layerMatrix
+        let invW2 = 2.0 / max(width, 1.0)
+        let invH2 = 2.0 / max(height, 1.0)
+        let col0 = SIMD4<Float>(
+            Float(invW2 * a[0] - a[3]),
+            Float(a[3] - invH2 * a[1]),
+            0,
+            Float(a[3])
+        )
+        let col1 = SIMD4<Float>(
+            Float(invW2 * a[4] - a[7]),
+            Float(a[7] - invH2 * a[5]),
+            0,
+            Float(a[7])
+        )
+        let col2 = SIMD4<Float>(0, 0, 1, 0)
+        let col3 = SIMD4<Float>(
+            Float(invW2 * a[12] - a[15]),
+            Float(a[15] - invH2 * a[13]),
+            0,
+            Float(a[15])
+        )
+        return simd_float4x4(columns: (col0, col1, col2, col3))
     }
 }
 

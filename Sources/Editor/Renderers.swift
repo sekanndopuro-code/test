@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 extension Color {
     static let laneCyan = Color(red: 0.0, green: 0.9, blue: 0.9)
@@ -643,13 +644,6 @@ private func drawNumber(_ c: GraphicsContext, _ s: String, at p: CGPoint, anchor
     cc.draw(t, at: .zero, anchor: anchor)
 }
 
-/// 左の帯の目盛りの色 (本家の実測: 拍の線は純白で約1pt、拍の半分の目盛りは明るい水色)
-private func stripLineStyle(rem: Int, den: Int) -> (Color, CGFloat) {
-    if rem == 0 { return (Color.white.opacity(0.95), 1.1) }
-    if den / gcdInt(rem, den) == 2 { return (Color(red: 0.40, green: 0.81, blue: 0.93), 1.0) }
-    return lineStyle(rem: rem, den: den)
-}
-
 // MARK: - 左の縦長タイムライン
 
 enum StripRenderer {
@@ -688,20 +682,42 @@ enum StripRenderer {
         let t0 = Int(floor(b0 * Double(d)))
         let t1 = Int(ceil(b1 * Double(d)))
         if t1 >= t0 && t1 - t0 < 1500 {
+            // 色・太さごとの 6 バケットへバッチ結合し、1,500 回 → 最大 6 回の stroke に削減
+            var pBeat = Path()      // rem == 0
+            var pHalf = Path()      // rd == 2
+            var pQuarter = Path()   // rd == 4
+            var pTriplet = Path()   // rd == 3, 6, 12
+            var pEighth = Path()    // rd == 8
+            var pOther = Path()     // その他
             for t in t0...t1 {
                 if t < 0 && state.clampToSongLength { continue }    // マイナスの拍は、範囲の制限がオフのときだけ描く
                 let b = Double(t) / Double(d)
                 let yy = y(b)
                 let rem = ((t % d) + d) % d
-                let st = stripLineStyle(rem: rem, den: d)
                 // 拍の線は 6.5pt 〜 帯の本体の右端、細かい目盛りは 9pt から約 27pt の長さ (本家の実測)
                 let x0: CGFloat = (rem == 0 ? 6.5 : 9) * k
                 let x1: CGFloat = rem == 0 ? (faceW - 0.5) : 36 * k
-                var p = Path()
-                p.move(to: CGPoint(x: x0, y: yy))
-                p.addLine(to: CGPoint(x: x1, y: yy))
-                inner.stroke(p, with: .color(st.0), lineWidth: st.1)
+                let pt0 = CGPoint(x: x0, y: yy)
+                let pt1 = CGPoint(x: x1, y: yy)
+                if rem == 0 {
+                    pBeat.move(to: pt0); pBeat.addLine(to: pt1)
+                } else {
+                    let rd = d / gcdInt(rem, d)
+                    switch rd {
+                    case 2: pHalf.move(to: pt0); pHalf.addLine(to: pt1)
+                    case 4: pQuarter.move(to: pt0); pQuarter.addLine(to: pt1)
+                    case 3, 6, 12: pTriplet.move(to: pt0); pTriplet.addLine(to: pt1)
+                    case 8: pEighth.move(to: pt0); pEighth.addLine(to: pt1)
+                    default: pOther.move(to: pt0); pOther.addLine(to: pt1)
+                    }
+                }
             }
+            if !pOther.isEmpty { inner.stroke(pOther, with: .color(Color.white.opacity(0.18)), lineWidth: 0.7) }
+            if !pEighth.isEmpty { inner.stroke(pEighth, with: .color(Color.white.opacity(0.30)), lineWidth: 0.8) }
+            if !pTriplet.isEmpty { inner.stroke(pTriplet, with: .color(Color(red: 0.4, green: 0.85, blue: 0.5).opacity(0.50)), lineWidth: 1.0) }
+            if !pQuarter.isEmpty { inner.stroke(pQuarter, with: .color(Color(red: 0.85, green: 0.3, blue: 0.85).opacity(0.60)), lineWidth: 1.0) }
+            if !pHalf.isEmpty { inner.stroke(pHalf, with: .color(Color(red: 0.40, green: 0.81, blue: 0.93)), lineWidth: 1.0) }
+            if !pBeat.isEmpty { inner.stroke(pBeat, with: .color(Color.white.opacity(0.95)), lineWidth: 1.1) }
         }
         // 拍番号 (0拍始まり)。本家は細くて縦長 (数字の高さ 約24.5pt、3桁で幅 約36.5pt)
         // コンパクト表示 (iPhone) では少し大きくし、間引きの間隔も文字の大きさに合わせる
@@ -802,19 +818,24 @@ enum SeekRenderer {
             c.fill(Path(CGRect(x: x0, y: yTop, width: W - x0, height: max(2, yBot - yTop))), with: .color(Color.white.opacity(0.12)))
         }
 
-        // ノーツ密度のヒストグラム: 曲全体を 120 等分した 1 本 1 本。長さ = (その区間のノーツ数 ÷ 最大の区間) × barMaxW
+        // ノーツ密度のヒストグラム: 曲全体を 120 等分した 1 本 1 本を 1 つの Path へバッチ結合して 1 回で塗る
         let ratios = state.seekDensityRatios()
         let n = ratios.count
         if n > 0 {
             let pitch = regionH / CGFloat(n)
+            let barH = pitch * barHeightRatio
+            var barsPath = Path()
             for j in 0..<n {                  // j = 0 が曲の頭 (画面の下)
                 let r = CGFloat(ratios[j])
                 if r <= 0 { continue }
                 let len = barMaxW * r
                 let yy = CGFloat(n - 1 - j) * pitch + pitch * barTopRatio
-                let rect = CGRect(x: right - len, y: yy, width: len, height: pitch * barHeightRatio)
-                c.fill(Path(rect), with: .color(barColor))
+                let rect = CGRect(x: right - len, y: yy, width: len, height: barH)
+                barsPath.addRect(rect)
                 if rect.minX < x0 { underSide.append(rect) }
+            }
+            if !barsPath.isEmpty {
+                c.fill(barsPath, with: .color(barColor))
             }
         }
 
@@ -864,53 +885,110 @@ enum SeekRenderer {
 // MARK: - 時刻表示 (縦書き)
 
 /// 本家の時刻表示: 細い字を広い字間 (1文字 20.25pt) で並べ、やわらかく光らせる。
-/// 上の時刻 (総時間) は画面の上端から、下の時刻 (現在時刻) は下端から、どちらも 113.5pt の位置が中心
+/// 上の時刻 (総時間) は画面の上端から、下の時刻 (現在時刻) は下端から、どちらも 113.5pt の位置が中心。
+/// 光彩付きの各グリフ (`0-9`, `:`, `.`, `-`) を初回 1 回だけ @3x 画像キャッシュし、
+/// 毎フレーム 18 個の SwiftUI Text 生成＋2 回のぼかしフィルタ実行を完全廃止する。
 enum TimeLabelRenderer {
     static let pitch: CGFloat = 20.25   // 1文字の送り幅 (「:」「.」も1文字ぶんの枠を取る)
     static let centerX: CGFloat = 27.25 // 文字の中心 (このビューの左端から)。画面では 238pt
     static let edgeInset: CGFloat = 113.5
     static let fontSize: CGFloat = 25.5 // 数字の高さ 約18pt
+    static let compactFontSize: CGFloat = 33.0
     static let dotSize: CGFloat = 3
     static let upperDotY: CGFloat = -0.75 // 「:」の上の点 (文字の中心からの位置。下向きが +)
     static let lowerDotY: CGFloat = 7.75  // 「:」の下の点 と 「.」 (文字の下端に接する)
+
+    private struct GlyphStamp {
+        let image: Image
+        let size: CGSize
+    }
+
+    private static let regularGlyphs: [Character: GlyphStamp] = buildGlyphCache(fontSize: fontSize)
+    private static let compactGlyphs: [Character: GlyphStamp] = buildGlyphCache(fontSize: compactFontSize)
+
+    private static var lastTotalKey: (Double, Bool) = (.nan, true)
+    private static var cachedTotalStr: String = "00:00.000"
+
+    private static func buildGlyphCache(fontSize: CGFloat) -> [Character: GlyphStamp] {
+        let chars: [Character] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", ":", ".", "-"]
+        let font = UIFont.systemFont(ofSize: fontSize, weight: .light)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: UIColor.white
+        ]
+        let pad: CGFloat = 10
+        let cellW: CGFloat = ceil(fontSize * 0.9) + pad * 2
+        let cellH: CGFloat = ceil(fontSize * 1.35) + pad * 2
+        let cellSize = CGSize(width: cellW, height: cellH)
+        let fmt = UIGraphicsImageRendererFormat()
+        fmt.scale = 3.0
+        fmt.opaque = false
+
+        var map: [Character: GlyphStamp] = [:]
+        map.reserveCapacity(chars.count)
+        for ch in chars {
+            let ui = UIGraphicsImageRenderer(size: cellSize, format: fmt).image { rctx in
+                let cg = rctx.cgContext
+                cg.setShadow(offset: .zero, blur: 5.0, color: UIColor.white.withAlphaComponent(0.85).cgColor)
+                let cx = cellW * 0.5
+                let cy = cellH * 0.5
+                if ch == ":" {
+                    UIColor.white.setFill()
+                    cg.fill(CGRect(x: cx - dotSize * 0.5, y: cy + upperDotY - dotSize * 0.5, width: dotSize, height: dotSize))
+                    cg.fill(CGRect(x: cx - dotSize * 0.5, y: cy + lowerDotY - dotSize * 0.5, width: dotSize, height: dotSize))
+                } else if ch == "." {
+                    UIColor.white.setFill()
+                    cg.fill(CGRect(x: cx - dotSize * 0.5, y: cy + lowerDotY - dotSize * 0.5, width: dotSize, height: dotSize))
+                } else {
+                    let s = String(ch) as NSString
+                    let sz = s.size(withAttributes: attrs)
+                    s.draw(at: CGPoint(x: cx - sz.width * 0.5, y: cy + 0.25 - sz.height * 0.5), withAttributes: attrs)
+                }
+            }
+            map[ch] = GlyphStamp(image: Image(uiImage: ui), size: cellSize)
+        }
+        return map
+    }
 
     static func draw(ctx: GraphicsContext, size: CGSize, state: EditorState) {
         var c = ctx
         // 明るい半透明のパネル (レーンの番号欄まで続く)
         c.fill(Path(CGRect(origin: .zero, size: size)), with: .color(Color.timePanel))
         // コンパクト表示 (iPhone) では時刻の数字も大きくする (送り幅も同じ割合で広げる)
-        let fs: CGFloat = state.compactLayout ? 33 : fontSize
+        let compact = state.compactLayout
+        let fs: CGFloat = compact ? compactFontSize : fontSize
         let pt: CGFloat = pitch * fs / fontSize
-        vtext(c, state.timeString(state.totalSec), centerY: edgeInset, fontSize: fs, pitch: pt)
-        vtext(c, state.timeString(state.currentSec()), centerY: size.height - edgeInset, fontSize: fs, pitch: pt)
+        let cache = compact ? compactGlyphs : regularGlyphs
+
+        let totalSec = state.totalSec
+        let clamp = state.clampToSongLength
+        if lastTotalKey.0 != totalSec || lastTotalKey.1 != clamp {
+            lastTotalKey = (totalSec, clamp)
+            cachedTotalStr = state.timeString(totalSec)
+        }
+        vtext(c, cachedTotalStr, centerY: edgeInset, pitch: pt, cache: cache)
+        vtext(c, state.timeString(state.currentSec()), centerY: size.height - edgeInset, pitch: pt, cache: cache)
     }
 
-    private static func dot(_ c: GraphicsContext, _ x: CGFloat, _ y: CGFloat) {
-        let r = CGRect(x: x - dotSize / 2, y: y - dotSize / 2, width: dotSize, height: dotSize)
-        c.fill(Path(r), with: .color(.white))
-    }
-
-    private static func vtext(_ ctx: GraphicsContext, _ s: String, centerY: CGFloat, fontSize: CGFloat, pitch: CGFloat) {
+    private static func vtext(_ ctx: GraphicsContext, _ s: String, centerY: CGFloat, pitch: CGFloat, cache: [Character: GlyphStamp]) {
         var cc = ctx
         cc.translateBy(x: centerX, y: centerY)
         cc.rotate(by: .degrees(-90)) // 下から上へ読む。この座標では +x が上向き、+y が右向き (字の下向き)
-        cc.addFilter(.shadow(color: Color.white.opacity(0.85), radius: 2.5))
-        let font = Font.system(size: fontSize, weight: .light)
-        let chars = Array(s)
-        let mid = CGFloat(chars.count - 1) / 2
-        cc.drawLayer { layer in
-            for (i, ch) in chars.enumerated() {
+        let count = s.count
+        let mid = CGFloat(count - 1) * 0.5
+        var i = 0
+        for ch in s {
+            if let stamp = cache[ch] {
                 let x = (CGFloat(i) - mid) * pitch
-                if ch == ":" {
-                    dot(layer, x, upperDotY)
-                    dot(layer, x, lowerDotY)
-                } else if ch == "." {
-                    dot(layer, x, lowerDotY)
-                } else {
-                    let t = Text(String(ch)).font(font).foregroundColor(.white)
-                    layer.draw(t, at: CGPoint(x: x, y: 0.25), anchor: .center)
-                }
+                let rect = CGRect(
+                    x: x - stamp.size.width * 0.5,
+                    y: -stamp.size.height * 0.5,
+                    width: stamp.size.width,
+                    height: stamp.size.height
+                )
+                cc.draw(stamp.image, in: rect)
             }
+            i += 1
         }
     }
 }

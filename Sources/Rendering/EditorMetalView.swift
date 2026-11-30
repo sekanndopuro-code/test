@@ -1,0 +1,1530 @@
+import SwiftUI
+import UIKit
+import Metal
+import MetalKit
+import QuartzCore
+import simd
+
+// MARK: - トリプルバッファリング・バンパアロケータ動的 GPU バッファ
+
+/// 1 フレーム内で何度頂点データを書き出しても同一スロットの前段ドローを上書きしない
+/// 3 スロット式リニアアロケータ (`MTLBuffer` + `offset`)。
+final class MetalFrameArena {
+    private let device: MTLDevice
+    private var buffers: [MTLBuffer?] = [nil, nil, nil]
+    private var capacities: [Int] = [0, 0, 0]
+    private var offsets: [Int] = [0, 0, 0]
+    private var overflowBuffers: [[MTLBuffer]] = [[], [], []]
+
+    init(device: MTLDevice) {
+        self.device = device
+    }
+
+    /// フレーム開始時に該当スロットの書き込み位置を先頭へ戻す
+    func beginFrame(slot: Int) {
+        let idx = slot % 3
+        offsets[idx] = 0
+        overflowBuffers[idx].removeAll(keepingCapacity: true)
+    }
+
+    /// 配列を現在のスロットへ 16 バイト境界で追記し、(MTLBuffer, byteOffset) を返す
+    func write<T>(_ array: [T], slot: Int) -> (buffer: MTLBuffer, offset: Int)? {
+        guard !array.isEmpty else { return nil }
+        let byteLen = array.count * MemoryLayout<T>.stride
+        let alignedLen = (byteLen + 15) & ~15
+        let idx = slot % 3
+
+        if buffers[idx] == nil {
+            let cap = max(alignedLen, 65536)
+            buffers[idx] = device.makeBuffer(length: cap, options: .storageModeShared)
+            capacities[idx] = cap
+        }
+
+        if offsets[idx] + alignedLen <= capacities[idx], let buf = buffers[idx] {
+            let off = offsets[idx]
+            array.withUnsafeBytes { raw in
+                if let src = raw.baseAddress {
+                    memcpy(buf.contents().advanced(by: off), src, byteLen)
+                }
+            }
+            offsets[idx] = off + alignedLen
+            return (buf, off)
+        }
+
+        // 容量不足時: 既存バッファは現フレームの描画用に overflow 側へ退避しつつ新バッファを確保
+        if let old = buffers[idx] {
+            overflowBuffers[idx].append(old)
+        }
+        let nextCap = max(alignedLen * 2, max(capacities[idx] * 2, 65536))
+        guard let fresh = device.makeBuffer(length: nextCap, options: .storageModeShared) else { return nil }
+        buffers[idx] = fresh
+        capacities[idx] = nextCap
+        array.withUnsafeBytes { raw in
+            if let src = raw.baseAddress {
+                memcpy(fresh.contents(), src, byteLen)
+            }
+        }
+        offsets[idx] = alignedLen
+        return (fresh, 0)
+    }
+}
+
+// MARK: - プラグインスプライト用 MTLTexture キャッシュ
+
+final class PluginMetalTextureCache {
+    static let shared = PluginMetalTextureCache()
+    private var textures: [ObjectIdentifier: MTLTexture] = [:]
+    private var observer: NSObjectProtocol?
+
+    private init() {
+        observer = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.clear()
+        }
+    }
+
+    deinit {
+        if let o = observer { NotificationCenter.default.removeObserver(o) }
+    }
+
+    func clear() {
+        textures.removeAll()
+    }
+
+    func texture(for image: UIImage, context: MetalContext) -> MTLTexture? {
+        let key = ObjectIdentifier(image)
+        if let cached = textures[key] { return cached }
+        guard let cg = image.cgImage, let tex = context.makeTexture(from: cg) else { return nil }
+        if textures.count > 64 { textures.removeAll() }
+        textures[key] = tex
+        return tex
+    }
+}
+
+// MARK: - 軽量 CATextLayer プール (BPM / Effect / Order 番号 / FX HUD 用)
+
+private struct LabelSpec: Equatable {
+    enum Align: Equatable { case leading, center, trailing }
+    let text: String
+    let x: CGFloat
+    let y: CGFloat
+    let align: Align
+    let fontSize: CGFloat
+    let monospaced: Bool
+    let bold: Bool
+    let colorRGBA: UInt32
+}
+
+private final class EditorLabelOverlay {
+    private weak var hostLayer: CALayer?
+    private var layers: [CATextLayer] = []
+    private var lastSpecs: [LabelSpec] = []
+
+    init(host: CALayer) {
+        self.hostLayer = host
+    }
+
+    func update(specs: [LabelSpec], scale: CGFloat) {
+        if specs == lastSpecs { return }
+        lastSpecs = specs
+        guard let host = hostLayer else { return }
+
+        let disabledActions: [String: CAAction] = [
+            "position": NSNull(),
+            "bounds": NSNull(),
+            "frame": NSNull(),
+            "hidden": NSNull(),
+            "string": NSNull(),
+            "font": NSNull(),
+            "fontSize": NSNull(),
+            "foregroundColor": NSNull(),
+            "contents": NSNull()
+        ]
+
+        while layers.count < specs.count {
+            let l = CATextLayer()
+            l.contentsScale = scale
+            l.actions = disabledActions
+            l.isWrapped = false
+            host.addSublayer(l)
+            layers.append(l)
+        }
+
+        for i in 0..<layers.count {
+            let l = layers[i]
+            if i >= specs.count {
+                if !l.isHidden { l.isHidden = true }
+                continue
+            }
+            let s = specs[i]
+            if l.isHidden { l.isHidden = false }
+            l.contentsScale = scale
+
+            let font: UIFont
+            if s.monospaced {
+                font = UIFont.monospacedSystemFont(ofSize: s.fontSize, weight: s.bold ? .semibold : .regular)
+            } else {
+                font = UIFont.systemFont(ofSize: s.fontSize, weight: s.bold ? .bold : .regular)
+            }
+            let r = CGFloat((s.colorRGBA >> 24) & 0xFF) / 255.0
+            let g = CGFloat((s.colorRGBA >> 16) & 0xFF) / 255.0
+            let b = CGFloat((s.colorRGBA >> 8) & 0xFF) / 255.0
+            let a = CGFloat(s.colorRGBA & 0xFF) / 255.0
+            let uiColor = UIColor(red: r, green: g, blue: b, alpha: a)
+
+            let size = (s.text as NSString).size(withAttributes: [.font: font])
+            let w = ceil(size.width) + 2
+            let h = ceil(size.height) + 1
+            let xPos: CGFloat
+            switch s.align {
+            case .leading:  xPos = s.x
+            case .center:   xPos = s.x - w * 0.5
+            case .trailing: xPos = s.x - w
+            }
+
+            l.font = font
+            l.fontSize = s.fontSize
+            l.foregroundColor = uiColor.cgColor
+            l.string = s.text
+            l.alignmentMode = (s.align == .center) ? .center : (s.align == .trailing ? .right : .left)
+            l.frame = CGRect(x: xPos, y: s.y - h * 0.5, width: w, height: h)
+        }
+    }
+}
+
+// MARK: - SwiftUI Representable
+
+struct EditorLaneMetalView<Trigger: Equatable>: UIViewRepresentable {
+    let state: EditorState
+    let laneSize: CGSize
+    let spillL: CGFloat
+    let spillR: CGFloat
+    let trigger: Trigger
+
+    func makeCoordinator() -> EditorLaneMetalCoordinator {
+        EditorLaneMetalCoordinator(state: state)
+    }
+
+    func makeUIView(context: Context) -> MTKView {
+        let view = MTKView(frame: .zero, device: MetalContext.shared?.device)
+        view.colorPixelFormat = .bgra8Unorm
+        view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        view.isOpaque = false
+        view.backgroundColor = .clear
+        view.framebufferOnly = true
+        view.isPaused = true
+        view.enableSetNeedsDisplay = false
+        view.isUserInteractionEnabled = false
+        view.delegate = context.coordinator
+        context.coordinator.attach(view: view)
+        return view
+    }
+
+    func updateUIView(_ uiView: MTKView, context: Context) {
+        context.coordinator.update(
+            state: state,
+            laneSize: laneSize,
+            spillL: spillL,
+            spillR: spillR,
+            view: uiView
+        )
+    }
+
+    static func dismantleUIView(_ uiView: MTKView, coordinator: EditorLaneMetalCoordinator) {
+        coordinator.detach()
+    }
+}
+
+// MARK: - Coordinator (MTKViewDelegate + 単一 120Hz CADisplayLink 同期フック)
+
+final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
+        private weak var state: EditorState?
+        private weak var mtkView: MTKView?
+        private var labelOverlay: EditorLabelOverlay?
+        private var displayObserverID: Int?
+        private var memoryObserver: NSObjectProtocol?
+
+        private var laneSize: CGSize = .zero
+        private var spillL: CGFloat = 0
+        private var spillR: CGFloat = 0
+
+        private let geometryCache = ChartGeometryCache()
+        private let frameArena: MetalFrameArena?
+        private let inflightSem = DispatchSemaphore(value: 3)
+        private var frameSlot = 0
+
+        // 再利用 CPU 配列 (毎フレームのヒープ再割当をゼロ化)
+        private var bgSolidVerts: [SolidVertex] = []
+        private var fgSolidVerts: [SolidVertex] = []
+        private var fxRibbonVerts: [SolidVertex] = []
+        private var fxTapInsts: [NoteInstance] = []
+        private var fxWipeInsts: [NoteInstance] = []
+        private var normalDotVerts: [TexturedVertex] = []
+        private var selDotVerts: [TexturedVertex] = []
+        private var digitVerts: [TexturedVertex] = []
+        private var seenDotCells = Set<Int>()
+        private var labels: [LabelSpec] = []
+
+        init(state: EditorState) {
+            self.state = state
+            self.frameArena = MetalContext.shared.map { MetalFrameArena(device: $0.device) }
+            super.init()
+            bgSolidVerts.reserveCapacity(8192)
+            fgSolidVerts.reserveCapacity(2048)
+            normalDotVerts.reserveCapacity(2048)
+            selDotVerts.reserveCapacity(512)
+            digitVerts.reserveCapacity(1024)
+            seenDotCells.reserveCapacity(512)
+            labels.reserveCapacity(16)
+
+            memoryObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.didReceiveMemoryWarningNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                self?.geometryCache.invalidate()
+            }
+        }
+
+        deinit {
+            detach()
+            if let o = memoryObserver { NotificationCenter.default.removeObserver(o) }
+        }
+
+        func attach(view: MTKView) {
+            self.mtkView = view
+            self.labelOverlay = EditorLabelOverlay(host: view.layer)
+            registerDisplayHook()
+        }
+
+        func detach() {
+            if let id = displayObserverID {
+                state?.removeFrameObserver(id)
+                displayObserverID = nil
+            }
+            mtkView = nil
+        }
+
+        private func registerDisplayHook() {
+            guard displayObserverID == nil, let st = state else { return }
+            displayObserverID = st.addFrameObserver { [weak self] in
+                self?.renderNow()
+            }
+        }
+
+        func update(state: EditorState, laneSize: CGSize, spillL: CGFloat, spillR: CGFloat, view: MTKView) {
+            if self.state !== state {
+                if let id = displayObserverID {
+                    self.state?.removeFrameObserver(id)
+                    displayObserverID = nil
+                }
+                self.state = state
+                registerDisplayHook()
+            }
+            self.mtkView = view
+            self.laneSize = laneSize
+            self.spillL = spillL
+            self.spillR = spillR
+            renderNow()
+        }
+
+        func renderNow() {
+            guard let view = mtkView, view.window != nil,
+                  view.bounds.width > 1, view.bounds.height > 1,
+                  laneSize.width > 1, laneSize.height > 1 else { return }
+            view.draw()
+        }
+
+        func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+            renderNow()
+        }
+
+        func draw(in view: MTKView) {
+            guard let ctx = MetalContext.shared,
+                  let st = state,
+                  let arena = frameArena,
+                  laneSize.width > 1, laneSize.height > 1,
+                  view.bounds.width > 1, view.bounds.height > 1 else { return }
+
+            guard inflightSem.wait(timeout: .now() + 0.05) == .success else { return }
+            var committed = false
+            defer { if !committed { inflightSem.signal() } }
+
+            guard let passDesc = view.currentRenderPassDescriptor,
+                  let drawable = view.currentDrawable,
+                  let cmdBuf = ctx.commandQueue.makeCommandBuffer(),
+                  let enc = cmdBuf.makeRenderCommandEncoder(descriptor: passDesc) else { return }
+
+            let slot = frameSlot
+            frameSlot = (frameSlot + 1) % 3
+            arena.beginFrame(slot: slot)
+
+            let viewW = Float(view.bounds.width)
+            let viewH = Float(view.bounds.height)
+            let drawW = Int(view.drawableSize.width)
+            let drawH = Int(view.drawableSize.height)
+            let contentScale = max(1.0, view.contentScaleFactor)
+            let ox = Float(spillL)
+            let g = st.geo(laneSize)
+
+            var ortho = MatrixUniform(matrix: MetalContext.orthoMatrix(width: viewW, height: viewH))
+            let viewSplit = SplitBeat.split(g.viewBeat)
+            var editorUniform = EditorUniforms(
+                viewportSize: SIMD2<Float>(viewW, viewH),
+                trackL: Float(g.trackL),
+                trackW: Float(g.trackW),
+                playY: Float(g.playY),
+                ppb: Float(g.ppb),
+                viewBeatInt: viewSplit.int,
+                viewBeatFrac: viewSplit.frac,
+                noteScale: Float(g.noteScale),
+                barLift: Float(LaneRenderer.barLift),
+                spillL: ox,
+                pixelScale: Float(1.0 / contentScale)
+            )
+
+            let fullScissor = MTLScissorRect(x: 0, y: 0, width: max(1, drawW), height: max(1, drawH))
+            let trackScissor = Self.clampedScissor(
+                x: Double(spillL + g.trackL) * Double(contentScale),
+                y: 0,
+                w: Double(g.trackW) * Double(contentScale),
+                h: Double(drawH),
+                maxW: drawW,
+                maxH: drawH
+            )
+
+            bgSolidVerts.removeAll(keepingCapacity: true)
+            fgSolidVerts.removeAll(keepingCapacity: true)
+            labels.removeAll(keepingCapacity: true)
+
+            // 1) 左拍番号欄の半透明パネル (Color.timePanel)
+            Self.appendRect(&bgSolidVerts, x: ox, y: 0, w: Float(g.trackL), h: Float(g.H), color: .timePanel)
+
+            // まず左パネルを描画 (スペクトログラムの下)
+            if let slice = arena.write(bgSolidVerts, slot: slot) {
+                enc.setRenderPipelineState(ctx.solidPipeline)
+                enc.setVertexBuffer(slice.buffer, offset: slice.offset, index: 0)
+                enc.setVertexBytes(&ortho, length: MemoryLayout<MatrixUniform>.stride, index: 1)
+                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: bgSolidVerts.count)
+            }
+            bgSolidVerts.removeAll(keepingCapacity: true)
+
+            // 2) スペクトログラム & 波形 (トラック内にクリップ)
+            let spec = st.showSpectrogram ? st.audioVisuals.spectrogram : nil
+            let wave = st.showWaveform ? st.audioVisuals.waveform : nil
+            if spec != nil || wave != nil {
+                let segs = LaneRenderer.visualSegments(g, st)
+                if !segs.isEmpty {
+                    let offSec = Double(st.chart.offsetMs) / 1000.0
+                    if let spec = spec, let ts = trackScissor {
+                        enc.setScissorRect(ts)
+                        drawSpectrogram(enc: enc, ctx: ctx, g: g, ox: ox, spec: spec, segs: segs, offSec: offSec, ortho: &ortho)
+                        enc.setScissorRect(fullScissor)
+                    }
+                    if let wave = wave {
+                        appendWaveform(into: &bgSolidVerts, g: g, ox: ox, wf: wave, segs: segs, offSec: offSec)
+                    }
+                }
+            }
+
+            // 3) 縦グリッド線 + 4) 横拍分割線 + 5) BPM + 6) Effect + 7) Time range
+            let fxRangesList: [FXRange] = g.fx.map { LaneRenderer.fxRanges(g, $0, totalSec: st.totalSec) } ?? []
+            appendVLines(into: &bgSolidVerts, g: g, ox: ox, lines: st.gridLines)
+            if g.fx != nil {
+                for r in fxRangesList where r.pxPerBeat >= 1 {
+                    appendHLines(into: &bgSolidVerts, g: g, ox: ox, den: st.snapDen, from: r.lo, to: r.hi, pxPerBeat: r.pxPerBeat, within: true)
+                }
+            } else {
+                appendHLines(into: &bgSolidVerts, g: g, ox: ox, den: st.snapDen, from: g.beatOf(g.H), to: g.beatOf(0), pxPerBeat: g.ppb, within: false)
+            }
+            appendBPM(into: &bgSolidVerts, labels: &labels, g: g, ox: ox, state: st)
+            appendEffects(into: &bgSolidVerts, labels: &labels, g: g, ox: ox, state: st)
+            if g.fx == nil {
+                appendRange(into: &bgSolidVerts, g: g, ox: ox, state: st)
+            }
+
+            // 背景ソリッド要素 (波形・グリッド・BPM/Effect点線・Range) を一括ドローコール
+            if !bgSolidVerts.isEmpty, let slice = arena.write(bgSolidVerts, slot: slot) {
+                enc.setRenderPipelineState(ctx.solidPipeline)
+                enc.setVertexBuffer(slice.buffer, offset: slice.offset, index: 0)
+                enc.setVertexBytes(&ortho, length: MemoryLayout<MatrixUniform>.stride, index: 1)
+                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: bgSolidVerts.count)
+            }
+
+            // 8) ノーツ本体 (clipNotesToTrack 時は MTLScissorRect で切り抜き)
+            let clippedNotes = st.clipNotesToTrack
+            if clippedNotes {
+                if let ts = trackScissor {
+                    enc.setScissorRect(ts)
+                }
+            }
+            if !clippedNotes || trackScissor != nil {
+                if let fx = g.fx {
+                    drawFXNotes(
+                        enc: enc, ctx: ctx, g: g, fx: fx, state: st, ranges: fxRangesList,
+                        ox: ox, slot: slot, ortho: &ortho, editorUniform: &editorUniform,
+                        arena: arena
+                    )
+                } else {
+                    drawNormalNotes(
+                        enc: enc, ctx: ctx, g: g, state: st, ox: ox, slot: slot,
+                        ortho: &ortho, editorUniform: &editorUniform, arena: arena
+                    )
+                }
+            }
+            if clippedNotes {
+                enc.setScissorRect(fullScissor)
+            }
+
+            // 9) ツールオーバーレイ (通常モードのみ)
+            if g.fx == nil {
+                appendOrder(into: &fgSolidVerts, labels: &labels, g: g, ox: ox, state: st)
+                drawPluginSprites(enc: enc, ctx: ctx, g: g, ox: ox, state: st, ortho: &ortho)
+                appendSlideModify(into: &fgSolidVerts, g: g, ox: ox, state: st)
+                drawSlideDraft(
+                    enc: enc, ctx: ctx, fgVerts: &fgSolidVerts, g: g, ox: ox, state: st,
+                    editorUniform: &editorUniform
+                )
+                appendLasso(into: &fgSolidVerts, ox: ox, state: st)
+            }
+
+            // 10) シアン再生ライン
+            Self.appendRect(
+                &fgSolidVerts,
+                x: ox + Float(g.trackL),
+                y: Float(g.playY) - 1.25,
+                w: Float(g.trackW),
+                h: 2.5,
+                color: .laneCyan
+            )
+
+            // 12-a) FX HUD 背景プレート
+            if let fx = g.fx {
+                appendFXHud(into: &fgSolidVerts, labels: &labels, g: g, ox: ox, fx: fx)
+            }
+
+            // 前景ソリッド要素 (Order・SlideModify・Draft輪・Lasso・再生ライン・FX HUD板) を一括描画
+            if !fgSolidVerts.isEmpty, let slice = arena.write(fgSolidVerts, slot: slot) {
+                enc.setRenderPipelineState(ctx.solidPipeline)
+                enc.setVertexBuffer(slice.buffer, offset: slice.offset, index: 0)
+                enc.setVertexBytes(&ortho, length: MemoryLayout<MatrixUniform>.stride, index: 1)
+                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: fgSolidVerts.count)
+            }
+
+            // 11) 左端の拍番号 (DigitAtlas で 1 ドローコール)
+            drawBeatNumbers(
+                enc: enc, ctx: ctx, g: g, ox: ox, state: st,
+                fxRanges: fxRangesList, slot: slot, ortho: &ortho, arena: arena
+            )
+
+            enc.endEncoding()
+            cmdBuf.present(drawable)
+            cmdBuf.addCompletedHandler { [weak self] _ in
+                self?.inflightSem.signal()
+            }
+            cmdBuf.commit()
+            committed = true
+
+            // テキストオーバーレイ同期 (変更があるときのみ CATextLayer 更新)
+            labelOverlay?.update(specs: labels, scale: contentScale)
+        }
+
+        // MARK: - 通常モードのノーツ GPU 描画
+
+        private func drawNormalNotes(
+            enc: MTLRenderCommandEncoder,
+            ctx: MetalContext,
+            g: LaneGeo,
+            state: EditorState,
+            ox: Float,
+            slot: Int,
+            ortho: inout MatrixUniform,
+            editorUniform: inout EditorUniforms,
+            arena: MetalFrameArena
+        ) {
+            geometryCache.sync(
+                notes: state.chart.notes,
+                notesRevision: state.chart.notesRevision,
+                selectedIDs: state.selectedIDs
+            )
+
+            let loBeat = g.beatOf(g.H) - 0.1
+            let hiBeat = g.beatOf(0) + 0.1
+
+            // 1) スライドリボン (Beat 空間 GPU バッファ + チャンクカリング)
+            if let rBuf = geometryCache.ribbonBuffer, !geometryCache.ribbonChunks.isEmpty {
+                enc.setRenderPipelineState(ctx.beatRibbonPipeline)
+                enc.setVertexBuffer(rBuf, offset: 0, index: 0)
+                enc.setVertexBytes(&editorUniform, length: MemoryLayout<EditorUniforms>.stride, index: 1)
+
+                // 連続する可視チャンクを結合してドローコール数を最小化
+                var runStart = -1
+                var runCount = 0
+                for chunk in geometryCache.ribbonChunks {
+                    if chunk.maxBeat >= loBeat && chunk.minBeat <= hiBeat {
+                        if runStart < 0 {
+                            runStart = chunk.vertexOffset
+                            runCount = chunk.vertexCount
+                        } else if runStart + runCount == chunk.vertexOffset {
+                            runCount += chunk.vertexCount
+                        } else {
+                            enc.drawPrimitives(type: .triangle, vertexStart: runStart, vertexCount: runCount)
+                            runStart = chunk.vertexOffset
+                            runCount = chunk.vertexCount
+                        }
+                    } else if runStart >= 0 {
+                        enc.drawPrimitives(type: .triangle, vertexStart: runStart, vertexCount: runCount)
+                        runStart = -1
+                        runCount = 0
+                    }
+                }
+                if runStart >= 0 && runCount > 0 {
+                    enc.drawPrimitives(type: .triangle, vertexStart: runStart, vertexCount: runCount)
+                }
+            }
+
+            // 2) タップ (Instanced SDF, 1 ドローコール)
+            if let tBuf = geometryCache.tapBuffer, geometryCache.tapCount > 0 {
+                enc.setRenderPipelineState(ctx.tapInstancePipeline)
+                enc.setVertexBuffer(tBuf, offset: 0, index: 0)
+                enc.setVertexBytes(&editorUniform, length: MemoryLayout<EditorUniforms>.stride, index: 1)
+                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: geometryCache.tapCount)
+            }
+
+            // 3) ウィップ (Instanced SDF, 1 ドローコール)
+            if let wBuf = geometryCache.wipeBuffer, geometryCache.wipeCount > 0 {
+                enc.setRenderPipelineState(ctx.wipeInstancePipeline)
+                enc.setVertexBuffer(wBuf, offset: 0, index: 0)
+                enc.setVertexBytes(&editorUniform, length: MemoryLayout<EditorUniforms>.stride, index: 1)
+                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: geometryCache.wipeCount)
+            }
+
+            // 4) スライドの点 (可視チャンクのみ 3pt 格子間引きして 1〜2 ドローコール)
+            if let dotTex = ctx.dotTextures {
+                let marginBeat = g.ppb > 0 ? 24.0 / g.ppb : 0.25
+                let dotLo = g.beatOf(g.H) - marginBeat
+                let dotHi = g.beatOf(0) + marginBeat
+                let r = dotTex.radiusPt
+
+                normalDotVerts.removeAll(keepingCapacity: true)
+                selDotVerts.removeAll(keepingCapacity: true)
+
+                collectDots(
+                    dots: geometryCache.normalDots,
+                    chunks: geometryCache.normalDotChunks,
+                    loBeat: dotLo,
+                    hiBeat: dotHi,
+                    g: g,
+                    ox: ox,
+                    r: r,
+                    into: &normalDotVerts
+                )
+                collectDots(
+                    dots: geometryCache.selectedDots,
+                    chunks: geometryCache.selectedDotChunks,
+                    loBeat: dotLo,
+                    hiBeat: dotHi,
+                    g: g,
+                    ox: ox,
+                    r: r,
+                    into: &selDotVerts
+                )
+
+                if !normalDotVerts.isEmpty || !selDotVerts.isEmpty {
+                    enc.setRenderPipelineState(ctx.texturedPremulPipeline)
+                    enc.setVertexBytes(&ortho, length: MemoryLayout<MatrixUniform>.stride, index: 1)
+                    enc.setFragmentSamplerState(ctx.linearSampler, index: 0)
+                    if !normalDotVerts.isEmpty, let slice = arena.write(normalDotVerts, slot: slot) {
+                        enc.setVertexBuffer(slice.buffer, offset: slice.offset, index: 0)
+                        enc.setFragmentTexture(dotTex.normal, index: 0)
+                        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: normalDotVerts.count)
+                    }
+                    if !selDotVerts.isEmpty, let slice = arena.write(selDotVerts, slot: slot) {
+                        enc.setVertexBuffer(slice.buffer, offset: slice.offset, index: 0)
+                        enc.setFragmentTexture(dotTex.selected, index: 0)
+                        enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: selDotVerts.count)
+                    }
+                }
+            }
+        }
+
+        private func collectDots(
+            dots: [ChartGeometryCache.DotPoint],
+            chunks: [ChartGeometryCache.DotChunk],
+            loBeat: Double,
+            hiBeat: Double,
+            g: LaneGeo,
+            ox: Float,
+            r: Float,
+            into out: inout [TexturedVertex]
+        ) {
+            guard !chunks.isEmpty else { return }
+            seenDotCells.removeAll(keepingCapacity: true)
+            let hLim = Float(g.H) + 24.0
+            let trackL = Float(g.trackL)
+            let trackW = Float(g.trackW)
+            let inv255 = trackW / 255.0
+            for ch in chunks {
+                if ch.maxBeat < loBeat || ch.minBeat > hiBeat { continue }
+                let end = ch.startIndex + ch.count
+                for idx in ch.startIndex..<end {
+                    let d = dots[idx]
+                    if d.beat < loBeat || d.beat > hiBeat { continue }
+                    let py = Float(g.py(d.beat))
+                    if py < -24.0 || py > hLim { continue }
+                    let px = ox + trackL + d.xNorm * inv255
+                    let gx = Int(floor(px / 3.0))
+                    let gy = Int(floor(py / 3.0))
+                    if !seenDotCells.insert(gx &* 4096 &+ gy).inserted { continue }
+                    Self.appendTexturedQuad(
+                        &out,
+                        x0: px - r, y0: py - r,
+                        x1: px + r, y1: py + r,
+                        u0: 0, v0: 0, u1: 1, v1: 1,
+                        tint: .white
+                    )
+                }
+            }
+        }
+
+        // MARK: - FX モードのノーツ GPU 描画
+
+        private func drawFXNotes(
+            enc: MTLRenderCommandEncoder,
+            ctx: MetalContext,
+            g: LaneGeo,
+            fx: FXWarp,
+            state: EditorState,
+            ranges: [FXRange],
+            ox: Float,
+            slot: Int,
+            ortho: inout MatrixUniform,
+            editorUniform: inout EditorUniforms,
+            arena: MetalFrameArena
+        ) {
+            if ranges.isEmpty { return }
+            let pps = g.fxPxPerSec(fx)
+            let now = fx.nowSec
+            let keep = LaneRenderer.fxKeepBeats > 0 ? fx.time.sec(atBeat: fx.time.beat(atSec: now) - LaneRenderer.fxKeepBeats) : now
+            let notes = state.chart.notes
+
+            var cand: [Int] = []
+            if ranges.count == 1 {
+                cand = state.notesOverlapping(lo: ranges[0].lo, hi: ranges[0].hi)
+            } else {
+                var seen = Set<Int>()
+                for r in ranges {
+                    for i in state.notesOverlapping(lo: r.lo, hi: r.hi) where seen.insert(i).inserted { cand.append(i) }
+                }
+                cand.sort()
+            }
+            if cand.isEmpty { return }
+
+            @inline(__always)
+            func yOf(_ p: Double) -> CGFloat { g.playY - CGFloat((p - fx.pNow) * pps) }
+
+            fxRibbonVerts.removeAll(keepingCapacity: true)
+            fxTapInsts.removeAll(keepingCapacity: true)
+            fxWipeInsts.removeAll(keepingCapacity: true)
+
+            let fxMaxQuads = 8000
+            let fxMaxBars = 600
+            let topDist = Double(g.playY) / pps + 0.05
+            let negFrom = fx.map.negFrom
+            var xs: [CGFloat] = []
+            var ys: [CGFloat] = []
+            var ts: [Double] = []
+            var quads = 0
+
+            for i in cand where notes[i].isSlide {
+                if quads >= fxMaxQuads { break }
+                let n = notes[i]
+                let sb = n.beat.value
+                xs.removeAll(keepingCapacity: true)
+                ys.removeAll(keepingCapacity: true)
+                ts.removeAll(keepingCapacity: true)
+                let headT = fx.time.sec(atBeat: sb)
+                let headP = fx.map.p(headT)
+                xs.append(g.px(Double(n.x)))
+                ys.append(yOf(headP))
+                ts.append(headT)
+                var maxT = headT
+                for s in n.segs {
+                    let t = fx.time.sec(atBeat: sb + s.beat.value)
+                    xs.append(g.px(Double(n.x + s.x)))
+                    ys.append(yOf(fx.map.p(t)))
+                    ts.append(t)
+                    if t > maxT { maxT = t }
+                }
+                if maxT <= keep - 1e-4 { continue }
+                if headT > now + 1e-4 && headP - fx.pNow > topDist { continue }
+                let gated = maxT > negFrom
+                let hw = Float(CGFloat(n.w) / 255.0 * g.trackW / 2.0)
+                let col = RGBA8.ribbonNormal
+                for k in 1..<xs.count {
+                    if quads >= fxMaxQuads { break }
+                    if gated && max(ts[k - 1], ts[k]) <= keep { continue }
+                    guard let q = Self.clipQuad(ya: ys[k - 1], xa: xs[k - 1], yb: ys[k], xb: xs[k], yMin: -24, yMax: g.H + 24) else { continue }
+                    let xa = ox + Float(q.xa)
+                    let ya = Float(q.ya)
+                    let xb = ox + Float(q.xb)
+                    let yb = Float(q.yb)
+                    Self.appendQuad(
+                        &fxRibbonVerts,
+                        x0: xa - hw, y0: ya,
+                        x1: xa + hw, y1: ya,
+                        x2: xb + hw, y2: yb,
+                        x3: xb - hw, y3: yb,
+                        color: col
+                    )
+                    quads += 1
+                }
+            }
+
+            if !fxRibbonVerts.isEmpty, let slice = arena.write(fxRibbonVerts, slot: slot) {
+                enc.setRenderPipelineState(ctx.solidPipeline)
+                enc.setVertexBuffer(slice.buffer, offset: slice.offset, index: 0)
+                enc.setVertexBytes(&ortho, length: MemoryLayout<MatrixUniform>.stride, index: 1)
+                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: fxRibbonVerts.count)
+            }
+
+            var bars = 0
+            let sc = g.noteScale
+            for i in cand where !notes[i].isSlide {
+                if bars >= fxMaxBars { break }
+                let n = notes[i]
+                let t = fx.time.sec(atBeat: n.beat.value)
+                if t < keep - 1e-4 { continue }
+                let yMid = LaneRenderer.barCenterY(lineY: yOf(fx.map.p(t)), isWipe: n.isWipe, scale: sc)
+                if yMid < -24 || yMid > g.H + 24 { continue }
+                let inst = NoteInstance(xNorm: Float(n.x), wNorm: Float(n.w), beatInt: 0, beatFrac: Float(yMid), flags: 2)
+                if n.isWipe { fxWipeInsts.append(inst) } else { fxTapInsts.append(inst) }
+                bars += 1
+            }
+
+            if !fxTapInsts.isEmpty, let slice = arena.write(fxTapInsts, slot: slot) {
+                enc.setRenderPipelineState(ctx.tapInstancePipeline)
+                enc.setVertexBuffer(slice.buffer, offset: slice.offset, index: 0)
+                enc.setVertexBytes(&editorUniform, length: MemoryLayout<EditorUniforms>.stride, index: 1)
+                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: fxTapInsts.count)
+            }
+            if !fxWipeInsts.isEmpty, let slice = arena.write(fxWipeInsts, slot: slot) {
+                enc.setRenderPipelineState(ctx.wipeInstancePipeline)
+                enc.setVertexBuffer(slice.buffer, offset: slice.offset, index: 0)
+                enc.setVertexBytes(&editorUniform, length: MemoryLayout<EditorUniforms>.stride, index: 1)
+                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: fxWipeInsts.count)
+            }
+        }
+
+        // MARK: - スペクトログラム & 波形
+
+        private func drawSpectrogram(
+            enc: MTLRenderCommandEncoder,
+            ctx: MetalContext,
+            g: LaneGeo,
+            ox: Float,
+            spec: SpectrogramData,
+            segs: [VisualSegment],
+            offSec: Double,
+            ortho: inout MatrixUniform
+        ) {
+            let placements = AudioVisualDSP.spectrogramPlacements(
+                segs: segs,
+                offSec: offSec,
+                duration: spec.duration,
+                tileSpans: spec.tileSpans
+            )
+            if placements.isEmpty { return }
+            let x0 = ox + Float(g.trackL)
+            let x1 = x0 + Float(g.trackW)
+            let tint = RGBA8(r: 255, g: 255, b: 255, a: 230) // opacity 0.9
+
+            enc.setRenderPipelineState(ctx.texturedPremulPipeline)
+            enc.setVertexBytes(&ortho, length: MemoryLayout<MatrixUniform>.stride, index: 1)
+            enc.setFragmentSamplerState(ctx.linearSampler, index: 0)
+
+            var verts: [TexturedVertex] = []
+            verts.reserveCapacity(6)
+            for p in placements {
+                guard let tex = spec.tiles[p.tileIndex].metalTexture(using: ctx) else { continue }
+                let rectH = p.rectBottom - p.rectTop
+                guard rectH > 1e-6 else { continue }
+                let top = max(p.rectTop, p.clipTop)
+                let bot = min(p.rectBottom, p.clipBottom)
+                guard bot > top else { continue }
+                let tTop = (top - p.rectTop) / rectH
+                let tBot = (bot - p.rectTop) / rectH
+                let v0 = Float(p.flipped ? (1.0 - tTop) : tTop)
+                let v1 = Float(p.flipped ? (1.0 - tBot) : tBot)
+                verts.removeAll(keepingCapacity: true)
+                Self.appendTexturedQuad(&verts, x0: x0, y0: Float(top), x1: x1, y1: Float(bot), u0: 0, v0: v0, u1: 1, v1: v1, tint: tint)
+                enc.setVertexBytes(verts, length: verts.count * MemoryLayout<TexturedVertex>.stride, index: 0)
+                enc.setFragmentTexture(tex, index: 0)
+                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
+            }
+        }
+
+        private func appendWaveform(
+            into verts: inout [SolidVertex],
+            g: LaneGeo,
+            ox: Float,
+            wf: WaveformData,
+            segs: [VisualSegment],
+            offSec: Double
+        ) {
+            let lines = AudioVisualDSP.waveformLines(segs: segs, offSec: offSec, wf: wf, height: Double(g.H))
+            if lines.isEmpty { return }
+            let cx = ox + Float(g.px(127.5))
+            let maxHalfW = Float(g.trackW) * 0.48
+            let minX = ox + Float(g.trackL)
+            let maxX = minX + Float(g.trackW)
+            let col = RGBA8.waveform
+            for l in lines {
+                let hw = Float(l.frac) * maxHalfW
+                let x0 = max(minX, cx - hw)
+                let x1 = min(maxX, cx + hw)
+                if x1 <= x0 { continue }
+                let y = Float(l.y)
+                Self.appendRect(&verts, x: x0, y: y - 0.5, w: x1 - x0, h: 1.0, color: col)
+            }
+        }
+
+        // MARK: - グリッド・BPM・Effect・TimeRange
+
+        private func appendVLines(into verts: inout [SolidVertex], g: LaneGeo, ox: Float, lines: Int) {
+            let n = max(1, lines)
+            let h = Float(g.H)
+            for k in 0...n {
+                let x = ox + Float(g.px(255.0 * Double(k) / Double(n)))
+                let edge = (k == 0 || k == n)
+                let lw: Float = edge ? 1.2 : 0.8
+                let col = RGBA8(r: 255, g: 255, b: 255, a: edge ? 204 : 158)
+                Self.appendRect(&verts, x: x - lw * 0.5, y: 0, w: lw, h: h, color: col)
+            }
+            let cx = ox + Float(g.px(127.5))
+            Self.appendRect(&verts, x: cx - 0.5, y: 0, w: 1.0, h: h, color: RGBA8(r: 255, g: 0, b: 0, a: 71))
+        }
+
+        private static func smallestPrime(_ d: Int) -> Int {
+            if d < 4 { return max(d, 1) }
+            var p = 2
+            while p * p <= d {
+                if d % p == 0 { return p }
+                p += 1
+            }
+            return d
+        }
+
+        private static func hLineStyle(rem: Int, den: Int) -> (RGBA8, Float) {
+            if rem == 0 { return (RGBA8(r: 255, g: 255, b: 255, a: 204), 1.4) }
+            let g = gcdInt(rem, den)
+            let rd = den / g
+            switch rd {
+            case 2: return (RGBA8(r: 0, g: 230, b: 230, a: 179), 1.1)
+            case 4: return (RGBA8(r: 217, g: 77, b: 217, a: 153), 1.0)
+            case 3, 6, 12: return (RGBA8(r: 102, g: 217, b: 128, a: 128), 1.0)
+            case 8: return (RGBA8(r: 255, g: 255, b: 255, a: 77), 0.8)
+            default: return (RGBA8(r: 255, g: 255, b: 255, a: 46), 0.7)
+            }
+        }
+
+        private func appendHLines(
+            into verts: inout [SolidVertex],
+            g: LaneGeo,
+            ox: Float,
+            den: Int,
+            from b0: Double,
+            to b1: Double,
+            pxPerBeat: Double,
+            within: Bool
+        ) {
+            var d = max(1, den)
+            while d > 1 && pxPerBeat / Double(d) < 6 { d = d / Self.smallestPrime(d) }
+            let t0 = Int(floor(b0 * Double(d)))
+            let t1 = Int(ceil(b1 * Double(d)))
+            if t1 < t0 || t1 - t0 > 800 { return }
+            let x0 = ox + Float(g.trackL)
+            let w = Float(g.trackW)
+            for t in t0...t1 {
+                if t < 0 && !g.showNegativeBeats { continue }
+                let b = Double(t) / Double(d)
+                if within && (b < b0 || b > b1) { continue }
+                let y = Float(g.py(b))
+                let rem = ((t % d) + d) % d
+                let (col, lw) = Self.hLineStyle(rem: rem, den: d)
+                Self.appendRect(&verts, x: x0, y: y - lw * 0.5, w: w, h: lw, color: col)
+            }
+        }
+
+        private func appendBPM(into verts: inout [SolidVertex], labels: inout [LabelSpec], g: LaneGeo, ox: Float, state: EditorState) {
+            let x0 = ox + Float(g.trackL)
+            let x1 = x0 + Float(g.trackW)
+            let col = RGBA8(r: 255, g: 255, b: 0, a: 89)
+            let fs: CGFloat = state.compactLayout ? 16 : 11
+            let dy: CGFloat = state.compactLayout ? 13 : 9
+            for tp in state.chart.times where tp.beat.value > 0 {
+                let y = g.py(tp.beat.value)
+                if y < -20 || y > g.H + 20 { continue }
+                Self.appendDashedHLine(&verts, x0: x0, x1: x1, y: Float(y), lineWidth: 1.0, dashOn: 6, dashOff: 4, phase: 0, color: col)
+                labels.append(LabelSpec(
+                    text: String(format: "BPM %.2f", tp.bpm),
+                    x: CGFloat(ox) + g.trackL + g.trackW - 4,
+                    y: y - dy,
+                    align: .trailing,
+                    fontSize: fs,
+                    monospaced: true,
+                    bold: false,
+                    colorRGBA: 0xFFFF00CC
+                ))
+            }
+        }
+
+        private func appendEffects(into verts: inout [SolidVertex], labels: inout [LabelSpec], g: LaneGeo, ox: Float, state: EditorState) {
+            if state.chart.effects.isEmpty { return }
+            var rows: [(beat: Double, items: [EffectPoint])] = []
+            for e in state.chart.effects {
+                let b = e.beat.value
+                let y = g.py(b)
+                if y < -20 || y > g.H + 20 { continue }
+                if let k = rows.firstIndex(where: { abs($0.beat - b) < 1e-9 }) {
+                    rows[k].items.append(e)
+                } else {
+                    rows.append((beat: b, items: [e]))
+                }
+            }
+            let x0 = ox + Float(g.trackL)
+            let x1 = x0 + Float(g.trackW)
+            let col = RGBA8(r: 89, g: 166, b: 255, a: 153)
+            let fs: CGFloat = state.compactLayout ? 16 : 11
+            let dy: CGFloat = state.compactLayout ? 13 : 9
+            for row in rows {
+                let y = g.py(row.beat)
+                Self.appendDashedHLine(&verts, x0: x0, x1: x1, y: Float(y), lineWidth: 1.0, dashOn: 6, dashOff: 4, phase: 5, color: col)
+                let items = row.items.sorted { $0.kind == .scroll && $1.kind != .scroll }
+                let text = items.map { "\($0.kind.label) \($0.valueText)" }.joined(separator: " ")
+                labels.append(LabelSpec(
+                    text: text,
+                    x: CGFloat(ox) + g.trackL + 4,
+                    y: y - dy,
+                    align: .leading,
+                    fontSize: fs,
+                    monospaced: true,
+                    bold: false,
+                    colorRGBA: 0x59A6FFF2
+                ))
+            }
+        }
+
+        private func appendRange(into verts: inout [SolidVertex], g: LaneGeo, ox: Float, state: EditorState) {
+            guard let lo = state.rangeStart else { return }
+            let hiB = state.rangeEnd ?? lo
+            let yLo = Float(g.py(lo.value))
+            let yHi = Float(g.py(hiB.value))
+            let x0 = ox + Float(g.trackL)
+            let w = Float(g.trackW)
+            Self.appendRect(&verts, x: x0, y: min(yLo, yHi), w: w, h: max(2, abs(yLo - yHi)), color: RGBA8(r: 255, g: 149, b: 0, a: 36))
+            let lineCol = RGBA8(r: 255, g: 149, b: 0, a: 230)
+            Self.appendRect(&verts, x: x0, y: yLo - 1, w: w, h: 2, color: lineCol)
+            Self.appendRect(&verts, x: x0, y: yHi - 1, w: w, h: 2, color: lineCol)
+        }
+
+        // MARK: - Order / プラグインスプライト / SlideModify / SlideDraft / Lasso / FX HUD
+
+        private func appendOrder(into verts: inout [SolidVertex], labels: inout [LabelSpec], g: LaneGeo, ox: Float, state: EditorState) {
+            guard state.editing, !state.orderIDs.isEmpty else { return }
+            var rank: [NoteID: Int] = [:]
+            for (k, id) in state.orderIDs.enumerated() { rank[id] = k }
+            let lo = g.beatOf(g.H) - 0.05
+            let hi = g.beatOf(0) + 0.05
+            let allNotes = state.chart.notes
+            for ni in state.visibleNoteIndices(g) {
+                let n = allNotes[ni]
+                guard n.isSlide, let k = rank[n.id] else { continue }
+                let fillBase = k == 0 ? RGBA8(r: 255, g: 61, b: 61, a: 255) : RGBA8(r: 89, g: 199, b: 255, a: 255)
+                let fillRibbon = RGBA8(r: fillBase.r, g: fillBase.g, b: fillBase.b, a: 107)
+                let fillBar = RGBA8(r: fillBase.r, g: fillBase.g, b: fillBase.b, a: 230)
+                let hw = Float(CGFloat(n.w) / 255.0 * g.trackW / 2.0)
+                let sb = n.beat.value
+                var prevB = sb
+                var prevX = Double(n.x)
+                for s in n.segs {
+                    let curB = sb + s.beat.value
+                    let curX = Double(n.x + s.x)
+                    if max(prevB, curB) >= lo && min(prevB, curB) <= hi {
+                        var ta = 0.0, tb = 1.0
+                        let db = curB - prevB
+                        if db != 0 {
+                            let t1 = (lo - prevB) / db
+                            let t2 = (hi - prevB) / db
+                            ta = max(0.0, min(t1, t2))
+                            tb = min(1.0, max(t1, t2))
+                        }
+                        if tb >= ta {
+                            let xa = ox + Float(g.px(prevX + (curX - prevX) * ta))
+                            let ya = Float(g.py(prevB + db * ta))
+                            let xb = ox + Float(g.px(prevX + (curX - prevX) * tb))
+                            let yb = Float(g.py(prevB + db * tb))
+                            Self.appendQuad(&verts, x0: xa - hw, y0: ya, x1: xa + hw, y1: ya, x2: xb + hw, y2: yb, x3: xb - hw, y3: yb, color: fillRibbon)
+                        }
+                    }
+                    prevB = curB
+                    prevX = curX
+                }
+                let y0 = g.py(sb)
+                if y0 > -20 && y0 < g.H + 20 {
+                    let cx = ox + Float(g.px(Double(n.x)))
+                    let fy0 = Float(y0)
+                    Self.appendRect(&verts, x: cx - hw, y: fy0 - 4, w: hw * 2, h: 8, color: fillBar)
+                    Self.appendFilledCircle(&verts, cx: cx, cy: fy0, radius: 12, segments: 24, color: RGBA8(r: 0, g: 0, b: 0, a: 191))
+                    Self.appendCircleRing(&verts, cx: cx, cy: fy0, radius: 12, lineWidth: 2, segments: 24, color: fillBase)
+                    labels.append(LabelSpec(
+                        text: "\(k + 1)",
+                        x: CGFloat(cx),
+                        y: y0,
+                        align: .center,
+                        fontSize: state.compactLayout ? 18 : 13,
+                        monospaced: false,
+                        bold: true,
+                        colorRGBA: 0xFFFFFFFF
+                    ))
+                }
+            }
+        }
+
+        private func drawPluginSprites(
+            enc: MTLRenderCommandEncoder,
+            ctx: MetalContext,
+            g: LaneGeo,
+            ox: Float,
+            state: EditorState,
+            ortho: inout MatrixUniform
+        ) {
+            guard state.editing, !state.pluginSprites.isEmpty else { return }
+            enc.setRenderPipelineState(ctx.texturedPremulPipeline)
+            enc.setVertexBytes(&ortho, length: MemoryLayout<MatrixUniform>.stride, index: 1)
+            enc.setFragmentSamplerState(ctx.linearSampler, index: 0)
+            var verts: [TexturedVertex] = []
+            verts.reserveCapacity(6)
+            for sp in state.pluginSprites where sp.visible {
+                guard let ui = PluginImageCache.shared.image(dir: sp.dir, name: sp.image),
+                      let tex = PluginMetalTextureCache.shared.texture(for: ui, context: ctx) else { continue }
+                let w = Float(g.trackW * CGFloat(sp.width / 100.0))
+                let cx = ox + Float(g.trackL + g.trackW * CGFloat(sp.x / 100.0))
+                let rectX0 = cx - w * 0.5
+                let rectX1 = cx + w * 0.5
+                let rectY0: Float
+                let rectY1: Float
+                if let eb = sp.endBeat {
+                    let ya = g.py(sp.beat)
+                    let yb = g.py(eb)
+                    var top = min(ya, yb)
+                    var bottom = max(ya, yb)
+                    if bottom < 0 || top > g.H { continue }
+                    if bottom - top > g.H * 6 {
+                        top = max(top, -g.H * 2)
+                        bottom = min(bottom, g.H * 3)
+                    }
+                    rectY0 = Float(top)
+                    rectY1 = Float(max(bottom, top + 1))
+                } else {
+                    let aspect: CGFloat = ui.size.width > 0 ? ui.size.height / ui.size.width : 1.0
+                    let h = w * Float(aspect)
+                    let cy = Float(g.py(sp.beat))
+                    if cy < -h || cy > Float(g.H) + h { continue }
+                    rectY0 = cy - h * 0.5
+                    rectY1 = cy + h * 0.5
+                }
+                verts.removeAll(keepingCapacity: true)
+                Self.appendTexturedQuad(&verts, x0: rectX0, y0: rectY0, x1: rectX1, y1: rectY1, u0: 0, v0: 0, u1: 1, v1: 1, tint: .white)
+                enc.setVertexBytes(verts, length: verts.count * MemoryLayout<TexturedVertex>.stride, index: 0)
+                enc.setFragmentTexture(tex, index: 0)
+                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
+            }
+        }
+
+        private func appendSlideModify(into verts: inout [SolidVertex], g: LaneGeo, ox: Float, state: EditorState) {
+            guard state.tool == .slideModify, let id = state.modifySlideID,
+                  let ni = state.indexOfNote(id: id) else { return }
+            let n = state.chart.notes[ni]
+            for j in n.segs.indices {
+                let grabbed = (j == state.modifySegIndex)
+                if !grabbed && !LaneRenderer.drawSegRings { continue }
+                let s = n.segs[j]
+                let py = g.py(n.beat.value + s.beat.value)
+                if py < -20 || py > g.H + 20 { continue }
+                let px = ox + Float(g.px(Double(n.x + s.x)))
+                Self.appendCircleRing(
+                    &verts,
+                    cx: px,
+                    cy: Float(py),
+                    radius: 15,
+                    lineWidth: grabbed ? 3.0 : 2.0,
+                    segments: 28,
+                    color: grabbed ? .white : .laneCyan
+                )
+            }
+        }
+
+        private func drawSlideDraft(
+            enc: MTLRenderCommandEncoder,
+            ctx: MetalContext,
+            fgVerts: inout [SolidVertex],
+            g: LaneGeo,
+            ox: Float,
+            state: EditorState,
+            editorUniform: inout EditorUniforms
+        ) {
+            guard let d = state.slideDraft, let last = state.slideDraftLastPoint() else { return }
+            if state.indexOfNote(id: d.noteID) == nil {
+                let sp = SplitBeat.split(d.beat.value)
+                var inst = NoteInstance(xNorm: Float(d.x), wNorm: Float(d.w), beatInt: sp.int, beatFrac: sp.frac, flags: 4)
+                enc.setRenderPipelineState(ctx.tapInstancePipeline)
+                enc.setVertexBytes(&inst, length: MemoryLayout<NoteInstance>.stride, index: 0)
+                enc.setVertexBytes(&editorUniform, length: MemoryLayout<EditorUniforms>.stride, index: 1)
+                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: 1)
+            }
+            let px = ox + Float(g.px(Double(last.x)))
+            let py = Float(g.py(last.beat.value))
+            Self.appendCircleRing(&fgVerts, cx: px, cy: py, radius: 14, lineWidth: 2.0, segments: 28, color: .laneCyan)
+        }
+
+        private func appendLasso(into verts: inout [SolidVertex], ox: Float, state: EditorState) {
+            let pts = state.lassoPoints
+            guard state.tool == .lasso, pts.count >= 2 else { return }
+            // うす白の塗り (3 点以上: 三角形分割)
+            if pts.count >= 3 {
+                let fillCol = RGBA8(r: 255, g: 255, b: 255, a: 26)
+                Self.appendPolygonFill(&verts, pts: pts, ox: ox, color: fillCol)
+            }
+            // 終点 → 始点の閉じる点線
+            let first = pts[0]
+            let last = pts[pts.count - 1]
+            Self.appendDashedSegment(
+                &verts,
+                x0: ox + Float(last.x), y0: Float(last.y),
+                x1: ox + Float(first.x), y1: Float(first.y),
+                lineWidth: 1.2, dashOn: 3, dashOff: 4,
+                color: RGBA8(r: 255, g: 255, b: 255, a: 140)
+            )
+            // 暗い下線 4pt
+            let dark = RGBA8(r: 0, g: 0, b: 0, a: 140)
+            for i in 1..<pts.count {
+                Self.appendSegment(
+                    &verts,
+                    x0: ox + Float(pts[i - 1].x), y0: Float(pts[i - 1].y),
+                    x1: ox + Float(pts[i].x), y1: Float(pts[i].y),
+                    lineWidth: 4.0, color: dark
+                )
+            }
+            // 白い点線 2pt ([7, 5])
+            var distCarry: Float = 0
+            for i in 1..<pts.count {
+                distCarry = Self.appendDashedSegmentCarry(
+                    &verts,
+                    x0: ox + Float(pts[i - 1].x), y0: Float(pts[i - 1].y),
+                    x1: ox + Float(pts[i].x), y1: Float(pts[i].y),
+                    lineWidth: 2.0, dashOn: 7, dashOff: 5, carry: distCarry,
+                    color: .white
+                )
+            }
+        }
+
+        private func appendFXHud(into verts: inout [SolidVertex], labels: inout [LabelSpec], g: LaneGeo, ox: Float, fx: FXWarp) {
+            let v = fx.map.scroll(at: fx.nowSec)
+            let num: String
+            if !v.isFinite {
+                num = "-"
+            } else if v == v.rounded() && abs(v) < 1e9 {
+                num = String(Int(v))
+            } else {
+                var s = String(format: "%.3f", v)
+                while s.hasSuffix("0") { s.removeLast() }
+                if s.hasSuffix(".") { s.removeLast() }
+                num = s
+            }
+            let label = "SC " + num
+            let px = ox + Float(g.trackL) + 6
+            let pw = Float(label.count) * 7.6 + 14
+            Self.appendRect(&verts, x: px, y: 6, w: pw, h: 20, color: RGBA8(r: 0, g: 0, b: 0, a: 128))
+            labels.append(LabelSpec(
+                text: label,
+                x: CGFloat(px + 7),
+                y: 16,
+                align: .leading,
+                fontSize: 12,
+                monospaced: true,
+                bold: true,
+                colorRGBA: 0xFFFFFFEB
+            ))
+        }
+
+        // MARK: - 拍番号 (DigitAtlas 1 ドローコール)
+
+        private func drawBeatNumbers(
+            enc: MTLRenderCommandEncoder,
+            ctx: MetalContext,
+            g: LaneGeo,
+            ox: Float,
+            state: EditorState,
+            fxRanges: [FXRange],
+            slot: Int,
+            ortho: inout MatrixUniform,
+            arena: MetalFrameArena
+        ) {
+            guard let atlas = ctx.digitAtlas else { return }
+            digitVerts.removeAll(keepingCapacity: true)
+            let fontSize: CGFloat = state.compactLayout ? 28 : 20.5
+            let scale = Float(fontSize / atlas.baseFontSize)
+            let tint = RGBA8(r: 255, g: 255, b: 255, a: 191) // alpha 0.75
+
+            func emitRange(lo: Double, hi: Double, pxPerBeat: Double, mid: ClosedRange<Double>?) {
+                let b0 = g.showNegativeBeats ? Int(floor(lo)) - 1 : max(0, Int(floor(lo)) - 1)
+                let b1 = Int(ceil(hi))
+                if b1 < b0 || b1 - b0 > 200 { return }
+                var step = 1
+                while pxPerBeat * Double(step) < Double(fontSize) * 0.88 { step *= 2 }
+                for b in b0...b1 where b % step == 0 {
+                    let m = Double(b) + Double(step) / 2.0
+                    if let r = mid, !r.contains(m) { continue }
+                    let y = Float(g.py(m))
+                    if y < -12 || y > Float(g.H) + 12 { continue }
+                    var cursorX = ox + 6.5
+                    for ch in String(b) {
+                        guard let met = atlas.metric(for: ch) else { continue }
+                        let gw = met.widthPt * scale
+                        let gh = met.heightPt * scale
+                        Self.appendTexturedQuad(
+                            &digitVerts,
+                            x0: cursorX - 1.0 * scale,
+                            y0: y - gh * 0.5,
+                            x1: cursorX - 1.0 * scale + gw,
+                            y1: y + gh * 0.5,
+                            u0: met.u0, v0: met.v0, u1: met.u1, v1: met.v1,
+                            tint: tint
+                        )
+                        cursorX += met.advancePt * scale
+                    }
+                }
+            }
+
+            if g.fx != nil {
+                for r in fxRanges where r.pxPerBeat >= 1 {
+                    emitRange(lo: r.lo, hi: r.hi, pxPerBeat: r.pxPerBeat, mid: r.lo...max(r.lo, r.hi))
+                }
+            } else {
+                emitRange(lo: g.beatOf(g.H), hi: g.beatOf(0), pxPerBeat: g.ppb, mid: nil)
+            }
+
+            if !digitVerts.isEmpty, let slice = arena.write(digitVerts, slot: slot) {
+                enc.setRenderPipelineState(ctx.texturedPremulPipeline)
+                enc.setVertexBuffer(slice.buffer, offset: slice.offset, index: 0)
+                enc.setVertexBytes(&ortho, length: MemoryLayout<MatrixUniform>.stride, index: 1)
+                enc.setFragmentTexture(atlas.texture, index: 0)
+                enc.setFragmentSamplerState(ctx.linearSampler, index: 0)
+                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: digitVerts.count)
+            }
+        }
+
+        // MARK: - プリミティブ構築ヘルパ
+
+        private static func clampedScissor(x: Double, y: Double, w: Double, h: Double, maxW: Int, maxH: Int) -> MTLScissorRect? {
+            guard maxW > 0, maxH > 0 else { return nil }
+            let x0 = max(0, min(maxW, Int(floor(x))))
+            let y0 = max(0, min(maxH, Int(floor(y))))
+            let x1 = max(x0, min(maxW, Int(ceil(x + w))))
+            let y1 = max(y0, min(maxH, Int(ceil(y + h))))
+            let sw = x1 - x0
+            let sh = y1 - y0
+            guard sw > 0, sh > 0 else { return nil }
+            return MTLScissorRect(x: x0, y: y0, width: sw, height: sh)
+        }
+
+        @inline(__always)
+        private static func appendRect(_ out: inout [SolidVertex], x: Float, y: Float, w: Float, h: Float, color c: RGBA8) {
+            let x1 = x + w
+            let y1 = y + h
+            let v0 = SolidVertex(x: x, y: y, r: c.r, g: c.g, b: c.b, a: c.a)
+            let v1 = SolidVertex(x: x1, y: y, r: c.r, g: c.g, b: c.b, a: c.a)
+            let v2 = SolidVertex(x: x1, y: y1, r: c.r, g: c.g, b: c.b, a: c.a)
+            let v3 = SolidVertex(x: x, y: y1, r: c.r, g: c.g, b: c.b, a: c.a)
+            out.append(v0); out.append(v1); out.append(v2)
+            out.append(v0); out.append(v2); out.append(v3)
+        }
+
+        @inline(__always)
+        private static func appendQuad(
+            _ out: inout [SolidVertex],
+            x0: Float, y0: Float,
+            x1: Float, y1: Float,
+            x2: Float, y2: Float,
+            x3: Float, y3: Float,
+            color c: RGBA8
+        ) {
+            let v0 = SolidVertex(x: x0, y: y0, r: c.r, g: c.g, b: c.b, a: c.a)
+            let v1 = SolidVertex(x: x1, y: y1, r: c.r, g: c.g, b: c.b, a: c.a)
+            let v2 = SolidVertex(x: x2, y: y2, r: c.r, g: c.g, b: c.b, a: c.a)
+            let v3 = SolidVertex(x: x3, y: y3, r: c.r, g: c.g, b: c.b, a: c.a)
+            out.append(v0); out.append(v1); out.append(v2)
+            out.append(v0); out.append(v2); out.append(v3)
+        }
+
+        @inline(__always)
+        private static func appendTexturedQuad(
+            _ out: inout [TexturedVertex],
+            x0: Float, y0: Float,
+            x1: Float, y1: Float,
+            u0: Float, v0: Float,
+            u1: Float, v1: Float,
+            tint c: RGBA8
+        ) {
+            let a = TexturedVertex(x: x0, y: y0, u: u0, v: v0, r: c.r, g: c.g, b: c.b, a: c.a)
+            let b = TexturedVertex(x: x1, y: y0, u: u1, v: v0, r: c.r, g: c.g, b: c.b, a: c.a)
+            let d = TexturedVertex(x: x1, y: y1, u: u1, v: v1, r: c.r, g: c.g, b: c.b, a: c.a)
+            let e = TexturedVertex(x: x0, y: y1, u: u0, v: v1, r: c.r, g: c.g, b: c.b, a: c.a)
+            out.append(a); out.append(b); out.append(d)
+            out.append(a); out.append(d); out.append(e)
+        }
+
+        private static func appendDashedHLine(
+            _ out: inout [SolidVertex],
+            x0: Float, x1: Float, y: Float,
+            lineWidth: Float, dashOn: Float, dashOff: Float, phase: Float,
+            color: RGBA8
+        ) {
+            let period = dashOn + dashOff
+            var x = x0 - phase
+            let y0 = y - lineWidth * 0.5
+            while x < x1 {
+                let s = max(x0, x)
+                let e = min(x1, x + dashOn)
+                if e > s {
+                    appendRect(&out, x: s, y: y0, w: e - s, h: lineWidth, color: color)
+                }
+                x += period
+            }
+        }
+
+        private static func appendSegment(
+            _ out: inout [SolidVertex],
+            x0: Float, y0: Float, x1: Float, y1: Float,
+            lineWidth: Float, color: RGBA8
+        ) {
+            let dx = x1 - x0
+            let dy = y1 - y0
+            let len = hypot(dx, dy)
+            guard len > 1e-4 else { return }
+            let nx = -dy / len * (lineWidth * 0.5)
+            let ny = dx / len * (lineWidth * 0.5)
+            appendQuad(&out, x0: x0 - nx, y0: y0 - ny, x1: x0 + nx, y1: y0 + ny, x2: x1 + nx, y2: y1 + ny, x3: x1 - nx, y3: y1 - ny, color: color)
+        }
+
+        private static func appendDashedSegment(
+            _ out: inout [SolidVertex],
+            x0: Float, y0: Float, x1: Float, y1: Float,
+            lineWidth: Float, dashOn: Float, dashOff: Float,
+            color: RGBA8
+        ) {
+            _ = appendDashedSegmentCarry(&out, x0: x0, y0: y0, x1: x1, y1: y1, lineWidth: lineWidth, dashOn: dashOn, dashOff: dashOff, carry: 0, color: color)
+        }
+
+        private static func appendDashedSegmentCarry(
+            _ out: inout [SolidVertex],
+            x0: Float, y0: Float, x1: Float, y1: Float,
+            lineWidth: Float, dashOn: Float, dashOff: Float,
+            carry: Float, color: RGBA8
+        ) -> Float {
+            let dx = x1 - x0
+            let dy = y1 - y0
+            let len = hypot(dx, dy)
+            guard len > 1e-4 else { return carry }
+            let period = dashOn + dashOff
+            let ux = dx / len
+            let uy = dy / len
+            var d: Float = 0
+            var phase = carry.truncatingRemainder(dividingBy: period)
+            if phase < 0 { phase += period }
+            while d < len {
+                if phase < dashOn {
+                    let step = min(dashOn - phase, len - d)
+                    appendSegment(&out, x0: x0 + ux * d, y0: y0 + uy * d, x1: x0 + ux * (d + step), y1: y0 + uy * (d + step), lineWidth: lineWidth, color: color)
+                    d += step
+                    phase += step
+                } else {
+                    let step = min(period - phase, len - d)
+                    d += step
+                    phase += step
+                }
+                if phase >= period - 1e-4 { phase = 0 }
+            }
+            return phase
+        }
+
+        private static func appendFilledCircle(_ out: inout [SolidVertex], cx: Float, cy: Float, radius: Float, segments: Int, color c: RGBA8) {
+            let step = (Float.pi * 2) / Float(segments)
+            let center = SolidVertex(x: cx, y: cy, r: c.r, g: c.g, b: c.b, a: c.a)
+            for i in 0..<segments {
+                let a0 = Float(i) * step
+                let a1 = Float(i + 1) * step
+                let v1 = SolidVertex(x: cx + cos(a0) * radius, y: cy + sin(a0) * radius, r: c.r, g: c.g, b: c.b, a: c.a)
+                let v2 = SolidVertex(x: cx + cos(a1) * radius, y: cy + sin(a1) * radius, r: c.r, g: c.g, b: c.b, a: c.a)
+                out.append(center); out.append(v1); out.append(v2)
+            }
+        }
+
+        private static func appendCircleRing(_ out: inout [SolidVertex], cx: Float, cy: Float, radius: Float, lineWidth: Float, segments: Int, color c: RGBA8) {
+            let rIn = max(0, radius - lineWidth * 0.5)
+            let rOut = radius + lineWidth * 0.5
+            let step = (Float.pi * 2) / Float(segments)
+            for i in 0..<segments {
+                let a0 = Float(i) * step
+                let a1 = Float(i + 1) * step
+                let c0 = cos(a0), s0 = sin(a0)
+                let c1 = cos(a1), s1 = sin(a1)
+                appendQuad(
+                    &out,
+                    x0: cx + c0 * rIn,  y0: cy + s0 * rIn,
+                    x1: cx + c0 * rOut, y1: cy + s0 * rOut,
+                    x2: cx + c1 * rOut, y2: cy + s1 * rOut,
+                    x3: cx + c1 * rIn,  y3: cy + s1 * rIn,
+                    color: c
+                )
+            }
+        }
+
+        /// 投げ縄多角形の塗りつぶし (重心ファン + 簡易クリッピング不要の軽量描画)
+        private static func appendPolygonFill(_ out: inout [SolidVertex], pts: [CGPoint], ox: Float, color c: RGBA8) {
+            guard pts.count >= 3 else { return }
+            var cx: Float = 0, cy: Float = 0
+            for p in pts { cx += ox + Float(p.x); cy += Float(p.y) }
+            cx /= Float(pts.count)
+            cy /= Float(pts.count)
+            let center = SolidVertex(x: cx, y: cy, r: c.r, g: c.g, b: c.b, a: c.a)
+            for i in 0..<pts.count {
+                let a = pts[i]
+                let b = pts[(i + 1) % pts.count]
+                out.append(center)
+                out.append(SolidVertex(x: ox + Float(a.x), y: Float(a.y), r: c.r, g: c.g, b: c.b, a: c.a))
+                out.append(SolidVertex(x: ox + Float(b.x), y: Float(b.y), r: c.r, g: c.g, b: c.b, a: c.a))
+            }
+        }
+
+        private static func clipQuad(ya: CGFloat, xa: CGFloat, yb: CGFloat, xb: CGFloat, yMin: CGFloat, yMax: CGFloat) -> (ya: CGFloat, xa: CGFloat, yb: CGFloat, xb: CGFloat)? {
+            guard ya.isFinite, yb.isFinite, xa.isFinite, xb.isFinite else { return nil }
+            if (ya < yMin && yb < yMin) || (ya > yMax && yb > yMax) { return nil }
+            let dy = yb - ya
+            var ta: CGFloat = 0
+            var tb: CGFloat = 1
+            if dy != 0 {
+                let t1 = (yMin - ya) / dy
+                let t2 = (yMax - ya) / dy
+                ta = max(0, min(t1, t2))
+                tb = min(1, max(t1, t2))
+                if tb < ta { return nil }
+            }
+            let dx = xb - xa
+            return (ya: ya + dy * ta, xa: xa + dx * ta, yb: ya + dy * tb, xb: xa + dx * tb)
+        }
+}

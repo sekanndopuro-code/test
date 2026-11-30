@@ -25,6 +25,8 @@ final class ViewportState {
     var playSpeed: Double = 1.0
     var playInfo: String = ""
     var audioVisualRevision: Int = 0
+    /// 単一 120Hz CADisplayLink が再生中に毎フレーム加算する同期カウンタ (Strip / Seek / TimeLabel のみが購読)
+    var displayTick: UInt64 = 0
 
     // MARK: 変更通知不要のキャッシュ・再生クロック内部状態
     @ObservationIgnored var fxCache = EffectMap.none

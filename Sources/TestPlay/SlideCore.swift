@@ -94,6 +94,9 @@ final class SlideNote {
     let endMs: Int
     let segRel: [Int]           // seg ごとの相対 ms (開始 ms からの整数差)
     let segX: [Int]             // seg ごとの x 相対変位 (int16)
+    /// `prefixMaxSegRel[i] = max(segRel[0...i])`。常に単調非減少となり、
+    /// 任意の逆行・乱順 segRel に対しても `rel <= segRel[i]` となる最小の `i` を O(log M) で厳密一致検索できる。
+    private let prefixMaxSegRel: [Int]
 
     // 見た目 (P 空間。SlideChart が埋める)
     var pStart = 0.0
@@ -136,6 +139,19 @@ final class SlideNote {
         self.endMs = endMs
         self.segRel = segRel
         self.segX = segX
+        if segRel.isEmpty {
+            self.prefixMaxSegRel = []
+        } else {
+            var pmax = [Int](repeating: 0, count: segRel.count)
+            var cur = segRel[0]
+            pmax[0] = cur
+            for k in 1..<segRel.count {
+                let v = segRel[k]
+                if v > cur { cur = v }
+                pmax[k] = cur
+            }
+            self.prefixMaxSegRel = pmax
+        }
     }
 
     func pushSample(_ s: Float) -> Int {
@@ -173,7 +189,9 @@ final class SlideNote {
         (x + (segX[i] & 0xFF)) & 0xFF
     }
 
-    /// 軌跡 X(t) (§4.2 / 付録 B.5)。tAbs は絶対 ms (整数)
+    /// 軌跡 X(t) (§4.2 / 付録 B.5)。tAbs は絶対 ms (整数)。
+    /// `prefixMaxSegRel` 上の二分探索 (lower_bound) で O(log M) に高速化しつつ、
+    /// 非単調・逆行 segRel を含む全スライドで先頭からの線形探索とビット完全一致する。
     func trajectoryX(_ tAbs: Int) -> Int {
         if tAbs < startMs { return x }
         if tAbs > endMs {
@@ -181,11 +199,18 @@ final class SlideNote {
             return (x + (last & 0xFF)) & 0xFF
         }
         let rel = tAbs - startMs
-        var i = 0
-        while i < segRel.count {
-            if rel <= segRel[i] { break }
-            i += 1
+        let m = prefixMaxSegRel.count
+        var lo = 0
+        var hi = m
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            if prefixMaxSegRel[mid] < rel {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
         }
+        let i = lo
         if i >= segRel.count { return x }
         let rel0 = i == 0 ? 0 : segRel[i - 1]
         let x0 = i == 0 ? x : x + segX[i - 1]
