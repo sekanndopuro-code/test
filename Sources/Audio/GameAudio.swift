@@ -107,6 +107,7 @@ final class GameAudio: @unchecked Sendable {
     private var warmedFrame: Int64 = -1
     private var warmedRate: Double = 1.0
     private var warmedStretchSize: Int = 1024
+    private var warmedEpoch: Int = -1
 
     // スレッド間共有の軽量原子状態 (OSAllocatedUnfairLock)
     private struct SharedState: Sendable {
@@ -119,6 +120,9 @@ final class GameAudio: @unchecked Sendable {
         var lastBeginMs: Double = 0
         var lastBeginWarm: Bool = false
         var anchorProbeInFlight: Bool = false
+        /// `begin()` の仮置き時計を `audioQueue` 上の実際の開始時刻で確定し終えたか。
+        /// false の間にキー音を先行予約すると、コールド低速再生の下ごしらえ遅延分だけキー音が早く鳴ってしまう。
+        var clockCommitted: Bool = false
         var clock: GameAudioClock = GameAudioClock()
     }
 
@@ -139,6 +143,8 @@ final class GameAudio: @unchecked Sendable {
     var lastBeginMs: Double { stateLock.withLock { $0.lastBeginMs } }
     var lastBeginWarm: Bool { stateLock.withLock { $0.lastBeginWarm } }
     var outputLatency: Double { stateLock.withLock { $0.clock.outputLatency } }
+    /// 時計が実際の開始時刻で確定済みか (false の間はキー音の先行予約を控える)
+    var isClockCommitted: Bool { stateLock.withLock { $0.clockCommitted } }
 
     /// song: 展開済みの曲 (`SongPCM`)。エディタ再生もテストプレイも同じ `SongPCM` と `AudioEngineHost.shared` を共有する。
     init(song: SongPCM, host: AudioEngineHost = .shared) throws {
@@ -176,7 +182,7 @@ final class GameAudio: @unchecked Sendable {
         let lat = Self.currentOutputLatency()
 
         // まずは即座にクロック・世代を確定 (メインスレッドがすぐ chartTime を読めるように)
-        let (gen, desiredRate, desiredStretch, initialStartHost, wantFrame, allowWarmReuse): (Int, Double, Int, Double, Int64, Bool) = stateLock.withLock { st in
+        let (gen, desiredRate, desiredStretch, initialStartHost, allowWarmReuse): (Int, Double, Int, Double, Bool) = stateLock.withLock { st in
             let wasRunning = st.running
             st.generation &+= 1
             let g = st.generation
@@ -199,21 +205,32 @@ final class GameAudio: @unchecked Sendable {
             st.clock.audioStartHost = audioStart
             st.clock.hasAnchor = false
             st.anchorProbeInFlight = false
-            return (g, r, sz, startHost, want, !wasRunning)
+            st.clockCommitted = false
+            return (g, r, sz, startHost, !wasRunning)
         }
 
         host.audioQueue.async { [weak self] in
             guard let self = self else { return }
             guard self.currentGeneration() == gen else { return }
-            guard self.host.claimMusicOnQueue(token: self.token, format: self.format) else { return }
+            guard self.host.claimMusicOnQueue(token: self.token, format: self.format) else {
+                let reason = self.host.lastError
+                if let cb = self.onBeginMetrics {
+                    DispatchQueue.main.async { cb(-1, false, reason.isEmpty ? "不明" : reason) }
+                }
+                return
+            }
 
             let player = self.host.musicPlayer
             self.syncStretcherOnQueue(rate: desiredRate, size: desiredStretch)
 
-            let audibleOff = off - lat * desiredRate
+            // グラフ再構築・経路切替後に最新の出力遅延を取り直し、開始フレームを厳密に合わせる
+            let freshLat = Self.currentOutputLatency()
+            let audibleOff = off - freshLat * desiredRate
             let m0 = tc - audibleOff
+            let wantFrame: Int64 = m0 >= 0 ? Int64((m0 * self.sr).rounded()) : 0
             let tol = Int64(0.02 * desiredRate * self.sr)
             let canReuseWarm = allowWarmReuse &&
+                self.warmedEpoch == self.host.musicEpoch &&
                 self.warmedFrame >= 0 &&
                 self.warmedRate == desiredRate &&
                 self.warmedStretchSize == desiredStretch &&
@@ -224,8 +241,10 @@ final class GameAudio: @unchecked Sendable {
             if canReuseWarm {
                 actualBaseFrame = self.warmedFrame
                 self.warmedFrame = -1
+                self.warmedEpoch = -1
             } else {
                 self.warmedFrame = -1
+                self.warmedEpoch = -1
                 player.stop()
                 self.queued = 0
                 self.eof = false
@@ -237,18 +256,25 @@ final class GameAudio: @unchecked Sendable {
 
             guard self.currentGeneration() == gen else { return }
 
-            // 50ms 先行予約に間に合っていればそのまま、コールド 0.1x 等で超過したら実時刻 + 15ms へ補正
+            // 50ms 先行予約に間に合っていればそのまま、コールド 0.1x 等で超過したら実時刻 + 15ms へ補正。
+            // さらに effectiveAudioStart が過去時刻になって player.play(at:) が遅延開始するのを防ぐ。
             let now = Self.uptime()
             let effectiveStartHost = (now < initialStartHost - 0.005) ? initialStartHost : (now + 0.015)
-            let effectiveAudioStart = effectiveStartHost + (Double(actualBaseFrame) / self.sr - m0) / desiredRate
+            var effectiveAudioStart = effectiveStartHost + (Double(actualBaseFrame) / self.sr - m0) / desiredRate
+            let minAudioStart = now + 0.015
+            if effectiveAudioStart < minAudioStart {
+                effectiveAudioStart = minAudioStart
+            }
             let elapsedMs = (now - t0) * 1000.0
             let engineLabel = self.stateLock.withLock { st -> String in
                 guard st.generation == gen else { return st.stretchEngine }
+                st.clock.outputLatency = freshLat
                 st.clock.baseFrame = actualBaseFrame
                 st.clock.audioStartHost = effectiveAudioStart
                 st.clock.hasAnchor = false
                 st.lastBeginMs = elapsedMs
                 st.lastBeginWarm = canReuseWarm
+                st.clockCommitted = true
                 return st.stretchEngine
             }
 
@@ -276,16 +302,18 @@ final class GameAudio: @unchecked Sendable {
         }
         guard !isRunning else { return }
 
-        let lat = Self.currentOutputLatency()
-        let m0 = tc - (off - lat * desiredRate)
-        let want: Int64 = m0 >= 0 ? Int64((m0 * sr).rounded()) : 0
-
         host.audioQueue.async { [weak self] in
             guard let self = self, self.currentGeneration() == gen else { return }
             guard self.host.claimMusicOnQueue(token: self.token, format: self.format) else { return }
             self.syncStretcherOnQueue(rate: desiredRate, size: desiredStretch)
 
-            if self.warmedFrame == want &&
+            let lat = Self.currentOutputLatency()
+            let m0 = tc - (off - lat * desiredRate)
+            let want: Int64 = m0 >= 0 ? Int64((m0 * self.sr).rounded()) : 0
+            let curEpoch = self.host.musicEpoch
+
+            if self.warmedEpoch == curEpoch &&
+                self.warmedFrame == want &&
                 self.warmedRate == desiredRate &&
                 self.warmedStretchSize == desiredStretch &&
                 self.queued > 0 {
@@ -300,6 +328,7 @@ final class GameAudio: @unchecked Sendable {
             self.warmedFrame = want
             self.warmedRate = desiredRate
             self.warmedStretchSize = desiredStretch
+            self.warmedEpoch = curEpoch
             self.refillOnQueue(gen)
         }
     }
@@ -325,6 +354,7 @@ final class GameAudio: @unchecked Sendable {
             self.queued = 0
             self.eof = false
             self.warmedFrame = -1
+            self.warmedEpoch = -1
             self.rebuildStretcherOnQueue(rate: nr, size: sz)
         }
     }
@@ -350,6 +380,7 @@ final class GameAudio: @unchecked Sendable {
             self.queued = 0
             self.eof = false
             self.warmedFrame = -1
+            self.warmedEpoch = -1
             self.rebuildStretcherOnQueue(rate: r, size: sz)
         }
     }
@@ -358,17 +389,22 @@ final class GameAudio: @unchecked Sendable {
     func halt() {
         let gen = stateLock.withLock { st -> Int in
             st.running = false
+            st.clockCommitted = false
             st.clock.hasAnchor = false
             st.anchorProbeInFlight = false
             st.generation &+= 1
             return st.generation
         }
+        // self が直後に解放されても (EditorState.deinit 等)、共有エンジンへの停止指示は必ず実行する
+        let host = self.host
+        let token = self.token
         host.audioQueue.async { [weak self] in
+            if host.isMusicOwnerOnQueue(token) {
+                host.musicPlayer.stop()
+            }
             guard let self = self else { return }
             self.warmedFrame = -1
-            if self.host.isMusicOwnerOnQueue(self.token) {
-                self.host.musicPlayer.stop()
-            }
+            self.warmedEpoch = -1
             if self.currentGeneration() == gen {
                 self.queued = 0
                 self.eof = false
@@ -379,10 +415,12 @@ final class GameAudio: @unchecked Sendable {
     /// セッションを終了して共有エンジンの音楽スロットを解放する (共有エンジン自体は止めない)。
     func shutdown() {
         halt()
+        // halt() と同じく、所有権の解放は self の生死に依存させない
+        let host = self.host
+        let token = self.token
         host.audioQueue.async { [weak self] in
-            guard let self = self else { return }
-            self.host.releaseMusicOnQueue(token: self.token)
-            self.stretched = nil
+            host.releaseMusicOnQueue(token: token)
+            self?.stretched = nil
         }
     }
 

@@ -37,14 +37,18 @@ final class AudioEngineHost: @unchecked Sendable {
     private var keySoundFormat: AVAudioFormat?
     private var musicFormat: AVAudioFormat?
     private var activeMusicToken: UUID?
+    /// `musicPlayerNode.stop()` やグラフ再構築が走るたびに増加するエポック (audioQueue 専用)。
+    /// `GameAudio` が先読み済みバッファの有効性を厳密検証するために使用する。
+    private(set) var musicEpoch: Int = 0
 
     private var musicVolumeValue: Float = 1.0
     private var keySoundVolumeValue: Float = 0.8
 
     // MARK: - スレッド間共有の診断・コールバック
     private let errorLock = OSAllocatedUnfairLock<String>(initialState: "")
-    private let interruptionLock = NSLock()
+    private let callbackLock = NSLock()
     private var _onInterruptionBegan: (() -> Void)? = nil
+    private var _onRouteOrConfigChanged: (() -> Void)? = nil
     private var observers: [NSObjectProtocol] = []
 
     /// 最後にエンジン起動へ失敗した理由 (空なら正常)
@@ -54,8 +58,14 @@ final class AudioEngineHost: @unchecked Sendable {
 
     /// オーディオ割り込み開始時にメインスレッドで呼ばれるフック (エディタ再生の一時停止などに使用)
     var onInterruptionBegan: (() -> Void)? {
-        get { interruptionLock.lock(); defer { interruptionLock.unlock() }; return _onInterruptionBegan }
-        set { interruptionLock.lock(); _onInterruptionBegan = newValue; interruptionLock.unlock() }
+        get { callbackLock.lock(); defer { callbackLock.unlock() }; return _onInterruptionBegan }
+        set { callbackLock.lock(); _onInterruptionBegan = newValue; callbackLock.unlock() }
+    }
+
+    /// イヤホン抜き差し等の実ハードウェア経路変更・AVAudioEngine 設定変更時にメインスレッドで呼ばれるフック
+    var onRouteOrConfigChanged: (() -> Void)? {
+        get { callbackLock.lock(); defer { callbackLock.unlock() }; return _onRouteOrConfigChanged }
+        set { callbackLock.lock(); _onRouteOrConfigChanged = newValue; callbackLock.unlock() }
     }
 
     private init() {
@@ -109,6 +119,7 @@ final class AudioEngineHost: @unchecked Sendable {
         guard ensureConfiguredOnQueue() else { return false }
         if activeMusicToken != token {
             musicPlayerNode.stop()
+            musicEpoch &+= 1
             activeMusicToken = token
         }
         configureMusicFormatOnQueue(format)
@@ -119,6 +130,7 @@ final class AudioEngineHost: @unchecked Sendable {
     func releaseMusicOnQueue(token: UUID) {
         guard activeMusicToken == token else { return }
         musicPlayerNode.stop()
+        musicEpoch &+= 1
         activeMusicToken = nil
     }
 
@@ -219,7 +231,12 @@ final class AudioEngineHost: @unchecked Sendable {
            cur.isInterleaved == newFormat.isInterleaved {
             return
         }
+        let wasRunning = engine.isRunning
+        if wasRunning {
+            engine.stop()
+        }
         musicPlayerNode.stop()
+        musicEpoch &+= 1
         engine.disconnectNodeOutput(musicPlayerNode)
         engine.connect(musicPlayerNode, to: musicMixer, format: newFormat)
         musicFormat = newFormat
@@ -228,6 +245,7 @@ final class AudioEngineHost: @unchecked Sendable {
     private func rebuildGraphOnQueue(fullReset: Bool = false) {
         engine.stop()
         musicPlayerNode.stop()
+        musicEpoch &+= 1
         for i in keySoundNodes.indices {
             keySoundNodes[i].stop()
             keySoundPendingUntil[i] = 0
@@ -235,9 +253,15 @@ final class AudioEngineHost: @unchecked Sendable {
         if fullReset {
             engine.reset()
         }
-        let out = engine.outputNode.outputFormat(forBus: 0)
-        let outFmt = (out.sampleRate > 0 && out.channelCount > 0) ? out : nil
-        engine.connect(engine.mainMixerNode, to: engine.outputNode, format: outFmt)
+        engine.disconnectNodeOutput(musicPlayerNode)
+        for node in keySoundNodes {
+            engine.disconnectNodeOutput(node)
+        }
+        engine.disconnectNodeOutput(musicMixer)
+        engine.disconnectNodeOutput(keySoundMixer)
+        engine.disconnectNodeOutput(engine.mainMixerNode)
+
+        engine.connect(engine.mainMixerNode, to: engine.outputNode, format: nil)
         engine.connect(musicMixer, to: engine.mainMixerNode, format: nil)
         engine.connect(keySoundMixer, to: engine.mainMixerNode, format: nil)
         if let mf = musicFormat {
@@ -265,7 +289,7 @@ final class AudioEngineHost: @unchecked Sendable {
             do {
                 try engine.start()
             } catch {
-                // 1 回だけグラフを組み直して再挑戦
+                // 1 回だけグラフを完全リセットして再挑戦
                 rebuildGraphOnQueue(fullReset: true)
                 engine.prepare()
                 do {
@@ -286,29 +310,61 @@ final class AudioEngineHost: @unchecked Sendable {
 
     // MARK: - ルート変更・割り込み・メディアリセット監視 (1 箇所に一元化)
 
+    /// 自分の `AudioSessionSetup.activate()` で起きる非ハードウェア通知 (`.categoryChange` 等) を除外し、
+    /// イヤホン抜き差し等の実際の出力先変更かどうかを判定する。
+    static func shouldRebuildForRouteChange(reasonRaw: UInt?) -> Bool {
+        guard let raw = reasonRaw, let reason = AVAudioSession.RouteChangeReason(rawValue: raw) else {
+            return true
+        }
+        switch reason {
+        case .categoryChange, .routeConfigurationChange, .override:
+            return false
+        default:
+            return true
+        }
+    }
+
+    private func notifyRouteOrConfigChanged() {
+        if let cb = onRouteOrConfigChanged {
+            DispatchQueue.main.async { cb() }
+        }
+    }
+
     private func installObservers() {
         let nc = NotificationCenter.default
 
         observers.append(nc.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
-            self?.audioQueue.async { [weak self] in
-                self?.needsRebuild = true
+            guard let self = self else { return }
+            self.audioQueue.async { [weak self] in
+                guard let self = self else { return }
+                self.needsRebuild = true
+                self.musicEpoch &+= 1
             }
+            self.notifyRouteOrConfigChanged()
         })
 
-        observers.append(nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil) { [weak self] _ in
-            self?.audioQueue.async { [weak self] in
-                self?.needsRebuild = true
+        observers.append(nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil) { [weak self] note in
+            guard let self = self else { return }
+            let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            guard Self.shouldRebuildForRouteChange(reasonRaw: raw) else { return }
+            self.audioQueue.async { [weak self] in
+                guard let self = self else { return }
+                self.needsRebuild = true
+                self.musicEpoch &+= 1
             }
+            self.notifyRouteOrConfigChanged()
         })
 
         observers.append(nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: nil) { [weak self] _ in
-            self?.audioQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.audioQueue.async { [weak self] in
                 guard let self = self else { return }
                 self.needsRebuild = true
                 if self.configured {
                     self.rebuildGraphOnQueue(fullReset: true)
                 }
             }
+            self.notifyRouteOrConfigChanged()
         })
 
         observers.append(nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: nil) { [weak self] note in
@@ -320,7 +376,9 @@ final class AudioEngineHost: @unchecked Sendable {
                 }
             } else if rawType == AVAudioSession.InterruptionType.ended.rawValue {
                 self.audioQueue.async { [weak self] in
-                    self?.needsRebuild = true
+                    guard let self = self else { return }
+                    self.needsRebuild = true
+                    self.musicEpoch &+= 1
                 }
             }
         })

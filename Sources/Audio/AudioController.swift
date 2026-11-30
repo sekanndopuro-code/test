@@ -13,7 +13,9 @@ enum AudioSessionSetup {
     static let ioBufferSec = 0.005
     static func activate() {
         let s = AVAudioSession.sharedInstance()
-        try? s.setCategory(.playback)
+        if s.category != .playback {
+            try? s.setCategory(.playback)
+        }
         try? s.setPreferredIOBufferDuration(ioBufferSec)
         try? s.setActive(true)
     }

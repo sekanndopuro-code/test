@@ -186,6 +186,7 @@ final class EditorState {
     @ObservationIgnored private var keyDirty = true
     @ObservationIgnored private var keyDone = -1.0
     @ObservationIgnored private var warmWork: DispatchWorkItem?
+    @ObservationIgnored private var routeResyncWork: DispatchWorkItem?
     @ObservationIgnored private var lifecycleObservers: [NSObjectProtocol] = []
 
     private static let keyLookahead = 0.25
@@ -442,11 +443,21 @@ final class EditorState {
     deinit {
         for o in lifecycleObservers { NotificationCenter.default.removeObserver(o) }
         lifecycleObservers.removeAll()
-        warmWork?.cancel()
-        frameLink?.stop()
-        engineAudio?.shutdown()
+        shutdownAudio()
         pluginBridge?.cancel.cancel()
         settings.flushPendingSaves()
+    }
+
+    /// エディタを閉じるとき (META → Quit) および deinit 時に呼ぶ。
+    /// 共有 AudioEngineHost の音楽スロット所有権と予約済みタイマーを即座に手放す。
+    func shutdownAudio() {
+        routeResyncWork?.cancel()
+        routeResyncWork = nil
+        warmWork?.cancel()
+        warmWork = nil
+        frameLink?.stop()
+        frameLink = nil
+        engineAudio?.shutdown()
     }
 
     // MARK: - 背景デコード (CGImageSource 先行確認)
@@ -527,24 +538,62 @@ final class EditorState {
     // MARK: - 再生制御
 
     private func prepareEngineAudio() {
+        AudioEngineHost.shared.onInterruptionBegan = { [weak self] in
+            guard let self = self, self.viewport.isPlaying else { return }
+            self.pause()
+        }
+        AudioEngineHost.shared.onRouteOrConfigChanged = { [weak self] in
+            self?.handleAudioRouteOrConfigChange()
+        }
         guard engineAudio == nil, let s = song else { return }
         do {
             let g = try GameAudio(song: s)
             g.setVolume(Float(settings.musicVolume))
             g.onBeginMetrics = { [weak self] ms, warmed, engineLabel in
                 guard let self = self else { return }
+                if ms < 0 {
+                    self.viewport.playInfo = "オーディオエンジンを起動できません: \(engineLabel)"
+                    return
+                }
                 let rate = self.viewport.rateNow
                 let stretchTag = rate < 1.0 && !engineLabel.isEmpty ? "・伸ばした音(\(engineLabel))" : ""
                 self.viewport.playInfo = String(format: "再生開始の下ごしらえ %.0f ms (%@%@)", ms, warmed ? "先読み済み" : "先読みなし", stretchTag)
             }
             engineAudio = g
-            AudioEngineHost.shared.onInterruptionBegan = { [weak self] in
-                guard let self = self, self.viewport.isPlaying else { return }
-                self.pause()
-            }
         } catch {
             engineAudio = nil
             showToast("オーディオエンジンを起動できなかったので、音なしで動かします")
+        }
+    }
+
+    /// イヤホン抜き差しやオーディオ設定変更時に、古い出力遅延の予約キー音を破棄して
+    /// 新しいデバイスの出力遅延・グラフ構成で曲とキー音を再同期する。
+    private func handleAudioRouteOrConfigChange() {
+        guard overlay.testLaunch == nil else { return }
+        routeResyncWork?.cancel()
+        routeResyncWork = nil
+        warmWork?.cancel()
+        warmWork = nil
+
+        if viewport.isPlaying {
+            pause(cancelRouteResync: false)
+            let work = DispatchWorkItem { [weak self] in
+                guard let self = self else { return }
+                self.routeResyncWork = nil
+                guard self.overlay.testLaunch == nil, !self.viewport.isPlaying else { return }
+                self.play()
+            }
+            routeResyncWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: work)
+        } else {
+            let work = DispatchWorkItem { [weak self] in
+                guard let self = self else { return }
+                self.routeResyncWork = nil
+                guard self.overlay.testLaunch == nil, !self.viewport.isPlaying else { return }
+                self.scheduleWarm()
+            }
+            routeResyncWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: work)
         }
     }
 
@@ -592,6 +641,8 @@ final class EditorState {
 
     func play() {
         guard !viewport.isPlaying else { return }
+        routeResyncWork?.cancel()
+        routeResyncWork = nil
         overlay.popup = .none
         let sec = max(0, timeMap.sec(atBeat: viewport.viewBeat))
         let rate = viewport.playSpeed
@@ -618,6 +669,14 @@ final class EditorState {
     }
 
     func pause() {
+        pause(cancelRouteResync: true)
+    }
+
+    private func pause(cancelRouteResync: Bool) {
+        if cancelRouteResync {
+            routeResyncWork?.cancel()
+            routeResyncWork = nil
+        }
         guard viewport.isPlaying else { return }
         let b = timeMap.beat(atSec: currentSec())
         stopFrameLink()
@@ -679,6 +738,8 @@ final class EditorState {
     // MARK: - テストプレイ
 
     func startTestPlay() {
+        routeResyncWork?.cancel()
+        routeResyncWork = nil
         if viewport.isPlaying { pause() }
         overlay.popup = .none
         do {
@@ -709,6 +770,12 @@ final class EditorState {
         } catch {
             showToast("テストプレイを開始できませんでした")
         }
+    }
+
+    /// テストプレイ画面を閉じた直後に呼ぶ。
+    /// テストプレイが共有エンジンの音楽スロットを使うため、エディタ側の先読み (warm) を取り直す。
+    func testPlayDidEnd() {
+        scheduleWarm()
     }
 
     func zoomIn() { viewport.zoomIn() }
@@ -1037,6 +1104,10 @@ final class EditorState {
         guard viewport.isPlaying else { return }
         let rate = viewport.rateNow
         let eng: GameAudio? = viewport.useEngine ? engineAudio : nil
+        // 再生開始直後は時計が仮置き (audioQueue 側の実際の開始時刻で確定する前)。
+        // 先読みなし低速再生 (Rubber Band の下ごしらえが 50ms 超) では仮時計で予約したキー音が
+        // 曲より早く鳴ってしまうため、確定するまで予約を始めない (keyDone は進めない)。
+        if let a = eng, !a.isClockCommitted { return }
         let horizon: Double
         if let a = eng {
             // 同一 AudioEngineHost 上で音楽とキー音が同じ出力遅延を通るため、

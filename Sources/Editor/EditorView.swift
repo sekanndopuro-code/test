@@ -1257,7 +1257,7 @@ struct EditorHostView: View {
         } message: {
             Text("このエディタを開いている間に、ほかのアプリ (Malody など) が譜面ファイルを書き換えました。上書きするとその編集が消えるので、保存を止めています。どちらを使っても、もう一方の内容はアプリ内に控えを残します。")
         }
-        .fullScreenCover(item: $overlay.testLaunch) { launch in
+        .fullScreenCover(item: $overlay.testLaunch, onDismiss: { state.testPlayDidEnd() }) { launch in
             TestPlayScreen(launch: launch) { state.overlay.testLaunch = nil }
         }
     }

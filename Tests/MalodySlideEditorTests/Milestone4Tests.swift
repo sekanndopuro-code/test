@@ -1,4 +1,5 @@
 import XCTest
+import AVFoundation
 import Metal
 import simd
 @testable import MalodySlideEditor
@@ -336,5 +337,74 @@ final class Milestone4Tests: XCTestCase {
         XCTAssertNotNil(ctx.texturedScreenPipeline)
         XCTAssertNotNil(ctx.digitAtlas, "DigitAtlas (@3x 拍番号アトラス) が生成できること")
         XCTAssertNotNil(ctx.dotTextures, "SlideDotTextures (通常/選択点テクスチャ) が生成できること")
+    }
+
+    // MARK: - 7. 音声経路変更フィルタ & GameAudio clockCommitted / dealloc 安全停止回帰テスト
+
+    func testAudioRouteChangeFilterIgnoresSelfNotificationsAndDetectsHeadphones() {
+        // 自分の AudioSessionSetup.activate() で発火する通知は無視すること (再生停止・無音ループ防止)
+        XCTAssertFalse(AudioEngineHost.shouldRebuildForRouteChange(reasonRaw: AVAudioSession.RouteChangeReason.categoryChange.rawValue))
+        XCTAssertFalse(AudioEngineHost.shouldRebuildForRouteChange(reasonRaw: AVAudioSession.RouteChangeReason.routeConfigurationChange.rawValue))
+        XCTAssertFalse(AudioEngineHost.shouldRebuildForRouteChange(reasonRaw: AVAudioSession.RouteChangeReason.override.rawValue))
+
+        // イヤホン抜き差し等の実ハードウェア変更は必ず再構築・再同期対象であること
+        XCTAssertTrue(AudioEngineHost.shouldRebuildForRouteChange(reasonRaw: AVAudioSession.RouteChangeReason.newDeviceAvailable.rawValue))
+        XCTAssertTrue(AudioEngineHost.shouldRebuildForRouteChange(reasonRaw: AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue))
+        XCTAssertTrue(AudioEngineHost.shouldRebuildForRouteChange(reasonRaw: nil))
+    }
+
+    func testGameAudioClockCommittedEpochAndDeallocSafeShutdown() throws {
+        let url = try XCTUnwrap(KeySound.resourceURL(for: .hit))
+        let song = try SongPCM.decode(url: url)
+        let host = AudioEngineHost.shared
+
+        // 1) GameAudio が音楽スロットを取得済みの状態で shutdown() 直後に解放されても (EditorState.deinit / Quit)、
+        //    audioQueue 上で必ず所有権解放と musicEpoch 加算が行われること
+        var epochAfterClaim = 0
+        var epochAfterShutdown = 0
+        var engineStarted = false
+        do {
+            let g1 = try GameAudio(song: song, host: host)
+            g1.warm(chartTime: 0, offsetTotal: 0)
+            let expWarm = expectation(description: "warm claimed music slot")
+            host.audioQueue.async {
+                epochAfterClaim = host.musicEpoch
+                engineStarted = host.isEngineRunningOnQueue()
+                expWarm.fulfill()
+            }
+            wait(for: [expWarm], timeout: 3.0)
+            g1.shutdown()
+        } // g1 はここで即座に解放される
+        let expShutdown = expectation(description: "dealloc-safe shutdown")
+        host.audioQueue.async {
+            epochAfterShutdown = host.musicEpoch
+            expShutdown.fulfill()
+        }
+        wait(for: [expShutdown], timeout: 3.0)
+        if engineStarted {
+            XCTAssertGreaterThan(epochAfterShutdown, epochAfterClaim, "GameAudio 即解放後も releaseMusicOnQueue で musicEpoch が進むこと")
+        }
+
+        // 2) begin() 直後は isClockCommitted == false、audioQueue 完了後に true、halt() で false に戻ること
+        let g2 = try GameAudio(song: song, host: host)
+        g2.setRate(0.5)
+        let expCommit = expectation(description: "begin metrics callback")
+        var beginMs: Double = -1
+        g2.onBeginMetrics = { ms, _, _ in
+            beginMs = ms
+            expCommit.fulfill()
+        }
+        g2.begin(chartTime: 0, offsetTotal: 0)
+        wait(for: [expCommit], timeout: 5.0)
+        if beginMs >= 0 {
+            XCTAssertTrue(g2.isClockCommitted, "begin 完了後に clockCommitted == true になること")
+        }
+
+        g2.halt()
+        XCTAssertFalse(g2.isClockCommitted, "halt 直後に clockCommitted == false に戻ること")
+        g2.shutdown()
+        let expDone = expectation(description: "g2 shutdown")
+        host.audioQueue.async { expDone.fulfill() }
+        wait(for: [expDone], timeout: 3.0)
     }
 }

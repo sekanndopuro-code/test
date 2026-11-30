@@ -258,6 +258,13 @@ final class GameView: UIView, MTKViewDelegate {
                                         object: nil, queue: .main) { [weak self] _ in self?.pause() })
         observers.append(nc.addObserver(forName: AVAudioSession.interruptionNotification,
                                         object: nil, queue: .main) { [weak self] _ in self?.pause() })
+        observers.append(nc.addObserver(forName: AVAudioSession.routeChangeNotification,
+                                        object: nil, queue: .main) { [weak self] note in
+            let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            if AudioEngineHost.shouldRebuildForRouteChange(reasonRaw: raw) {
+                self?.pause()
+            }
+        })
         begin(at: firstTime)
     }
 

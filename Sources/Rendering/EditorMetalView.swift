@@ -195,6 +195,25 @@ private final class EditorLabelOverlay {
     }
 }
 
+// MARK: - レイアウト / ウィンドウ参加を通知する MTKView
+
+/// SwiftUI は makeUIView → updateUIView を「まだウィンドウに載っていない・サイズ 0」の状態で呼ぶ。
+/// `isPaused = true` / `enableSetNeedsDisplay = false` の MTKView は自動再描画しないため、
+/// レイアウト確定・ウィンドウ参加を検知してコーディネータへ再描画を依頼する。
+final class EditorLaneMTKView: MTKView {
+    var onLayoutOrWindowChange: (() -> Void)?
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil { onLayoutOrWindowChange?() }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        onLayoutOrWindowChange?()
+    }
+}
+
 // MARK: - SwiftUI Representable
 
 struct EditorLaneMetalView<Trigger: Equatable>: UIViewRepresentable {
@@ -209,7 +228,10 @@ struct EditorLaneMetalView<Trigger: Equatable>: UIViewRepresentable {
     }
 
     func makeUIView(context: Context) -> MTKView {
-        let view = MTKView(frame: .zero, device: MetalContext.shared?.device)
+        let view = EditorLaneMTKView(frame: .zero, device: MetalContext.shared?.device)
+        view.onLayoutOrWindowChange = { [weak coordinator = context.coordinator] in
+            coordinator?.requestRedraw()
+        }
         view.colorPixelFormat = .bgra8Unorm
         view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
         view.isOpaque = false
@@ -328,18 +350,52 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
             self.laneSize = laneSize
             self.spillL = spillL
             self.spillR = spillR
+            self.retryCount = 0
             renderNow()
         }
 
+        /// 条件が揃わず描けなかったときの再試行 (起動直後のレイアウト確定待ち)。1 フレームでも描けたら 0 に戻す
+        private var retryCount = 0
+        private var retryScheduled = false
+        private var redrawQueued = false
+
         func renderNow() {
-            guard let view = mtkView, view.window != nil,
+            guard let view = mtkView else { return }
+            guard view.window != nil,
                   view.bounds.width > 1, view.bounds.height > 1,
-                  laneSize.width > 1, laneSize.height > 1 else { return }
+                  laneSize.width > 1, laneSize.height > 1 else {
+                scheduleRetry()
+                return
+            }
             view.draw()
         }
 
+        /// layoutSubviews / didMoveToWindow / drawableSize 変更の最中に直接 draw() しないよう、次のランループへ回して 1 回にまとめる
+        func requestRedraw() {
+            guard !redrawQueued else { return }
+            redrawQueued = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                self.redrawQueued = false
+                self.retryCount = 0
+                self.renderNow()
+            }
+        }
+
+        private func scheduleRetry() {
+            guard mtkView != nil, !retryScheduled, retryCount < 90 else { return }
+            retryScheduled = true
+            retryCount += 1
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) { [weak self] in
+                guard let self = self else { return }
+                self.retryScheduled = false
+                self.renderNow()
+            }
+        }
+
         func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
-            renderNow()
+            // このタイミングでは drawableSize がまだ古い (0) ことがあり、直接 draw() すると currentDrawable が nil で黙って終わる
+            requestRedraw()
         }
 
         func draw(in view: MTKView) {
@@ -354,8 +410,11 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
             defer { if !committed { inflightSem.signal() } }
 
             guard let passDesc = view.currentRenderPassDescriptor,
-                  let drawable = view.currentDrawable,
-                  let cmdBuf = ctx.commandQueue.makeCommandBuffer(),
+                  let drawable = view.currentDrawable else {
+                scheduleRetry()
+                return
+            }
+            guard let cmdBuf = ctx.commandQueue.makeCommandBuffer(),
                   let enc = cmdBuf.makeRenderCommandEncoder(descriptor: passDesc) else { return }
 
             let slot = frameSlot
@@ -527,6 +586,7 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
             }
             cmdBuf.commit()
             committed = true
+            retryCount = 0
 
             // テキストオーバーレイ同期 (変更があるときのみ CATextLayer 更新)
             labelOverlay?.update(specs: labels, scale: contentScale)
