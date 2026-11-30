@@ -149,9 +149,9 @@ final class KeySound: @unchecked Sendable {
     }
 
     /// 予約済み (まだ鳴っていない) の音を捨てる (非ブロッキング)
-    func cancelScheduled() {
+    func cancelScheduled(futureOnly: Bool = false) {
         host.audioQueue.async { [weak self] in
-            self?.host.cancelScheduledKeySoundsOnQueue()
+            self?.host.cancelScheduledKeySoundsOnQueue(futureOnly: futureOnly)
         }
     }
 

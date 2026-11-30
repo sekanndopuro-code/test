@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import QuartzCore
 import os
 
 // MARK: - 音声時計 (純粋値型・単体テスト可能)
@@ -89,7 +90,7 @@ struct GameAudioClock: Sendable {
     /// `audioStartHost` を実開始時刻へ補正した上でアンカーを確定する。
     @discardableResult
     mutating func rebaseAndApplyAnchor(shiftSec: Double, hostLR: Double, sampleTime: Int64, nodeSampleRate: Double) -> Bool {
-        guard shiftSec.isFinite, abs(shiftSec) < 2.0 else { return false }
+        guard shiftSec.isFinite, abs(shiftSec) < 5.0 else { return false }
         audioStartHost += shiftSec
         hasAnchor = false
         return applyAnchor(hostLR: hostLR, sampleTime: sampleTime, nodeSampleRate: nodeSampleRate)
@@ -99,8 +100,11 @@ struct GameAudioClock: Sendable {
 // MARK: - 音声再生セッション (AudioEngineHost.shared 上の非ブロッキング制御)
 
 /// 展開済み `SongPCM` を `AudioEngineHost.shared` の単一 `AVAudioEngine` 上で再生するコントローラ。
-/// - すべての `AVAudioPlayerNode` / `PCMSource` / `RubberBandPCMSource` 操作は `host.audioQueue` 上で直列実行。
-/// - メインスレッドからは `sync`・`wait()`・`player.stop()` を一切呼ばない (完全非ブロッキング)。
+/// - CPU 負荷の高い `PCMSource` / `RubberBandPCMSource` のシーク・時間伸縮は専用の `decodeQueue` に完全分離。
+/// - 共有 `host.audioQueue` はマイクロ秒級の `AVAudioPlayerNode` 制御のみ実行するため、
+///   スロー再生の 24 チャンク先読み中であってもキー音予約 (`KeySound.play`) やアンカー更新が一切詰まらない。
+/// - `warm()` は共有 `musicPlayer` を触らずメモリ上に先読みバッファを保持するため、
+///   テストプレイとの所有権競合や世代ズレによるバッファ漏れ・無音ズレが構造的に起きない。
 /// - チャンク再生は `AudioBufferPool` を使い回し、ストリーミング中のヒープ確保をゼロ化。
 final class GameAudio: @unchecked Sendable {
     private let host: AudioEngineHost
@@ -109,9 +113,13 @@ final class GameAudio: @unchecked Sendable {
     private let format: AVAudioFormat
     private let sr: Double
 
-    // audioQueue 専用状態
+    /// `PCMSource` / `RubberBandPCMSource` / `AudioBufferPool` 専用の直列デコードキュー。
+    /// 共有 `host.audioQueue` から完全に切り離すことで、スロー再生の伸縮処理がキー音予約を塞ぐのを根絶する。
+    private let decodeQueue = DispatchQueue(label: "malody.audio.decode", qos: .userInitiated)
+
+    // decodeQueue 専用状態
     private let pool: AudioBufferPool
-    private var queued = 0
+    private var inFlight = 0
     private var eof = false
     private let chunk = 8192
     private let normalQueued = 10
@@ -123,10 +131,14 @@ final class GameAudio: @unchecked Sendable {
     private var stretched: PCMSource?
     private var activeSource: PCMSource { stretched ?? source }
 
+    /// 停止中に `decodeQueue` で事前生成した先読みバッファ (共有 `musicPlayer` にはまだ積まない)
+    private var warmedBuffers: [AVAudioPCMBuffer] = []
     private var warmedFrame: Int64 = -1
     private var warmedRate: Double = 1.0
     private var warmedStretchSize: Int = 1024
-    private var warmedEpoch: Int = -1
+    private var warmedEOF = false
+
+    // host.audioQueue 専用状態
     /// 起動直後の実開始ズレ (50ms 超) を 2 回連続のレンダリングコールバックで裏取りするための一時状態
     private var pendingShiftGen: Int = -1
     private var pendingShiftSampleTime: Int64 = -1
@@ -146,6 +158,8 @@ final class GameAudio: @unchecked Sendable {
         /// `begin()` の仮置き時計を `audioQueue` 上の実際の開始時刻で確定し終えたか。
         /// false の間にキー音を先行予約すると、コールド低速再生の下ごしらえ遅延分だけキー音が早く鳴ってしまう。
         var clockCommitted: Bool = false
+        /// `clockCommitted == false` の間 (コールドデコード中) に表示位置が仮時計で先走りしないよう保持する開始譜面時刻
+        var pendingChartTime: Double = 0
         /// ハードウェア実開始時刻へ時計を再基準化した回数 (エディタ側が先行予約済みキー音を即座に取り直すために参照)
         var clockRevision: Int = 0
         var clock: GameAudioClock = GameAudioClock()
@@ -184,7 +198,7 @@ final class GameAudio: @unchecked Sendable {
         self.source = src
         self.sr = sampleRate
         self.format = fmt
-        self.pool = AudioBufferPool(format: fmt, frameCapacity: AVAudioFrameCount(chunk), count: stretchedQueued + 6)
+        self.pool = AudioBufferPool(format: fmt, frameCapacity: AVAudioFrameCount(chunk), count: stretchedQueued + idleQueued + 6)
 
         var initial = SharedState()
         initial.clock.sampleRate = sampleRate
@@ -193,7 +207,7 @@ final class GameAudio: @unchecked Sendable {
         host.prepareAsync()
     }
 
-    private static func uptime() -> Double { ProcessInfo.processInfo.systemUptime }
+    private static func uptime() -> Double { CACurrentMediaTime() }
 
     private static func currentOutputLatency() -> Double {
         let s = AVAudioSession.sharedInstance()
@@ -203,12 +217,12 @@ final class GameAudio: @unchecked Sendable {
     // MARK: - 再生制御 (すべてメインスレッド非ブロッキング)
 
     /// 譜面時刻 `tc` から再生を始める (初回・ポーズ復帰・リトライ共通)。
-    /// メインスレッドをブロックせず、即時クロックを初期化して `audioQueue` 上で再生を開始する。
+    /// メインスレッドをブロックせず、`decodeQueue` で先頭バッファを用意したうえで
+    /// `host.audioQueue` 上で確実に `player.stop() -> scheduleBuffer -> play(at:)` を行う。
     func begin(chartTime tc: Double, offsetTotal off: Double) {
         let t0 = Self.uptime()
         let lat = Self.currentOutputLatency()
 
-        // まずは即座にクロック・世代を確定 (メインスレッドがすぐ chartTime を読めるように)
         let (gen, desiredRate, desiredStretch, initialStartHost, allowWarmReuse): (Int, Double, Int, Double, Bool) = stateLock.withLock { st in
             let wasRunning = st.running
             st.generation &+= 1
@@ -233,96 +247,153 @@ final class GameAudio: @unchecked Sendable {
             st.clock.hasAnchor = false
             st.anchorProbeInFlight = false
             st.clockCommitted = false
+            st.pendingChartTime = tc
             return (g, r, sz, startHost, !wasRunning)
         }
 
-        host.audioQueue.async { [weak self] in
-            guard let self = self else { return }
-            guard self.currentGeneration() == gen else { return }
-            guard self.host.claimMusicOnQueue(token: self.token, format: self.format) else {
-                let reason = self.host.lastError
-                if let cb = self.onBeginMetrics {
-                    DispatchQueue.main.async { cb(-1, false, reason.isEmpty ? "不明" : reason) }
-                }
-                return
-            }
+        decodeQueue.async { [weak self] in
+            guard let self = self, self.currentGeneration() == gen else { return }
+            self.syncStretcherOnDecodeQueue(rate: desiredRate, size: desiredStretch)
 
-            let player = self.host.musicPlayer
-            self.syncStretcherOnQueue(rate: desiredRate, size: desiredStretch)
-
-            // グラフ再構築・経路切替後に最新の出力遅延を取り直し、開始フレームを厳密に合わせる
             let freshLat = Self.currentOutputLatency()
             let audibleOff = off - freshLat * desiredRate
             let m0 = tc - audibleOff
             let wantFrame: Int64 = m0 >= 0 ? Int64((m0 * self.sr).rounded()) : 0
             let tol = Int64(0.02 * desiredRate * self.sr)
+            let minInitial = desiredRate < 1.0 ? min(self.idleQueued, self.runQueued) : 2
+
             let canReuseWarm = allowWarmReuse &&
-                self.warmedEpoch == self.host.musicEpoch &&
                 self.warmedFrame >= 0 &&
                 self.warmedRate == desiredRate &&
                 self.warmedStretchSize == desiredStretch &&
                 abs(self.warmedFrame - wantFrame) <= tol &&
-                self.queued > 0
+                (self.warmedBuffers.count >= minInitial || (self.warmedEOF && !self.warmedBuffers.isEmpty))
 
+            let initialBuffers: [AVAudioPCMBuffer]
             let actualBaseFrame: Int64
+            let initialEOF: Bool
+
             if canReuseWarm {
+                initialBuffers = self.warmedBuffers
                 actualBaseFrame = self.warmedFrame
+                initialEOF = self.warmedEOF
+                self.warmedBuffers.removeAll(keepingCapacity: true)
                 self.warmedFrame = -1
-                self.warmedEpoch = -1
+                self.warmedEOF = false
             } else {
-                self.warmedFrame = -1
-                self.warmedEpoch = -1
-                player.stop()
-                self.queued = 0
-                self.eof = false
-                self.targetQueued = min(self.idleQueued, self.runQueued)
+                self.clearWarmOnDecodeQueue()
                 self.activeSource.seek(to: wantFrame)
-                for _ in 0..<2 { self.scheduleNextOnQueue(gen) }
+                var decoded: [AVAudioPCMBuffer] = []
+                decoded.reserveCapacity(minInitial)
+                var hitEOF = false
+                for _ in 0..<minInitial {
+                    guard self.currentGeneration() == gen else {
+                        for b in decoded { self.pool.release(b) }
+                        return
+                    }
+                    if let buf = self.decodeOneBufferOnDecodeQueue() {
+                        decoded.append(buf)
+                    } else {
+                        hitEOF = true
+                        break
+                    }
+                }
+                initialBuffers = decoded
                 actualBaseFrame = wantFrame
+                initialEOF = hitEOF
             }
 
-            guard self.currentGeneration() == gen else { return }
-
-            // 50ms 先行予約に間に合っていればそのまま、コールド 0.1x 等で超過したら実時刻 + リードへ補正。
-            // エンジン起動直後 (イヤホン抜き差し直後等) は CoreAudio の初回レンダリング到達余裕として 60ms 確保する。
-            let now = Self.uptime()
-            let minLead = self.host.wasEngineJustStartedOnQueue(within: 0.15) ? 0.060 : 0.015
-            let effectiveStartHost = (now < initialStartHost - 0.005) ? initialStartHost : (now + minLead)
-            var effectiveAudioStart = effectiveStartHost + (Double(actualBaseFrame) / self.sr - m0) / desiredRate
-            let minAudioStart = now + minLead
-            if effectiveAudioStart < minAudioStart {
-                effectiveAudioStart = minAudioStart
-            }
-            self.pendingShiftGen = -1
-            let elapsedMs = (now - t0) * 1000.0
-            let engineLabel = self.stateLock.withLock { st -> String in
-                guard st.generation == gen else { return st.stretchEngine }
-                st.clock.outputLatency = freshLat
-                st.clock.baseFrame = actualBaseFrame
-                st.clock.audioStartHost = effectiveAudioStart
-                st.clock.hasAnchor = false
-                st.lastBeginMs = elapsedMs
-                st.lastBeginWarm = canReuseWarm
-                st.clockCommitted = true
-                return st.stretchEngine
+            guard self.currentGeneration() == gen else {
+                for b in initialBuffers { self.pool.release(b) }
+                return
             }
 
-            player.play(at: AVAudioTime(hostTime: AVAudioTime.hostTime(forSeconds: effectiveAudioStart)))
-
-            // 残りのバッファを再生中目標まで積み増す
+            self.inFlight = initialBuffers.count
+            self.eof = initialEOF
             self.rampDone = false
             self.targetQueued = self.runQueued
-            self.refillOnQueue(gen)
 
-            if let cb = self.onBeginMetrics {
-                DispatchQueue.main.async {
-                    cb(elapsedMs, canReuseWarm, engineLabel)
+            // 共有 audioQueue には軽量なプレイヤー起動だけを渡す (Rubber Band の残余先読みは裏で継続)
+            self.host.audioQueue.async { [weak self] in
+                guard let self = self else { return }
+                guard self.currentGeneration() == gen else {
+                    self.releaseBuffersOnDecodeQueue(initialBuffers)
+                    return
+                }
+                guard self.host.claimMusicOnQueue(token: self.token, format: self.format) else {
+                    self.stateLock.withLock { st in
+                        if st.generation == gen {
+                            st.running = false
+                            st.clockCommitted = false
+                            st.generation &+= 1
+                        }
+                    }
+                    self.releaseBuffersOnDecodeQueue(initialBuffers)
+                    let reason = self.host.lastError
+                    if let cb = self.onBeginMetrics {
+                        DispatchQueue.main.async { cb(-1, false, reason.isEmpty ? "不明" : reason) }
+                    }
+                    return
+                }
+
+                let player = self.host.musicPlayer
+                // 先読み再利用時も含めて毎回確実に stop() してから新規投入することで、
+                // テストプレイ復帰後などの古い playerTime / 残余バッファ / 世代ズレを根絶する。
+                player.stop()
+
+                let latestLat = Self.currentOutputLatency()
+                let latestM0 = tc - (off - latestLat * desiredRate)
+                for buf in initialBuffers {
+                    player.scheduleBuffer(buf, completionCallbackType: .dataConsumed) { [weak self] _ in
+                        self?.handleBufferConsumed(buf, gen: gen)
+                    }
+                }
+
+                // 50ms 先行予約に間に合っていればそのまま、コールド低速再生等で超過したら実時刻 + 安全リードへ補正。
+                // CoreAudio の初回レンダリング到達余裕として通常 35ms / エンジン起動直後 60ms を確保する。
+                let now = Self.uptime()
+                let minLead = self.host.wasEngineJustStartedOnQueue(within: 0.15) ? 0.060 : 0.035
+                let effectiveStartHost = (now < initialStartHost - 0.005) ? initialStartHost : (now + minLead)
+                var effectiveAudioStart = effectiveStartHost + (Double(actualBaseFrame) / self.sr - latestM0) / desiredRate
+                let minAudioStart = now + minLead
+                if effectiveAudioStart < minAudioStart {
+                    effectiveAudioStart = minAudioStart
+                }
+
+                self.pendingShiftGen = -1
+                let elapsedMs = (now - t0) * 1000.0
+                let (committed, engineLabel) = self.stateLock.withLock { st -> (Bool, String) in
+                    guard st.generation == gen, st.running else { return (false, st.stretchEngine) }
+                    st.clock.outputLatency = latestLat
+                    st.clock.baseFrame = actualBaseFrame
+                    st.clock.audioStartHost = effectiveAudioStart
+                    st.clock.hasAnchor = false
+                    st.lastBeginMs = elapsedMs
+                    st.lastBeginWarm = canReuseWarm
+                    st.clockCommitted = true
+                    return (true, st.stretchEngine)
+                }
+                guard committed else {
+                    player.stop()
+                    return
+                }
+
+                player.play(at: AVAudioTime(hostTime: AVAudioTime.hostTime(forSeconds: effectiveAudioStart)))
+
+                if let cb = self.onBeginMetrics {
+                    DispatchQueue.main.async {
+                        cb(elapsedMs, canReuseWarm, engineLabel)
+                    }
                 }
             }
+
+            // 残りのバッファは decodeQueue 上で非同期に生成し、1 枚ずつ軽量に audioQueue へ渡す
+            self.produceMoreOnDecodeQueue(gen)
         }
     }
 
-    /// 停止中に、次の再生位置 (`tc`) を `audioQueue` 上で非同期に先読みしておく。
+    /// 停止中に、次の再生位置 (`tc`) を `decodeQueue` 上でメモリ内へ先読みしておく。
+    /// 共有 `host.musicPlayer` には一切触れないため、テストプレイとの競合やキー音遅延を起こさない。
     func warm(chartTime tc: Double, offsetTotal off: Double) {
         let (isRunning, desiredRate, desiredStretch, gen) = stateLock.withLock { st -> (Bool, Double, Int, Int) in
             if st.running { return (true, st.rate, st.stretchSize, st.generation) }
@@ -331,34 +402,50 @@ final class GameAudio: @unchecked Sendable {
         }
         guard !isRunning else { return }
 
-        host.audioQueue.async { [weak self] in
+        decodeQueue.async { [weak self] in
             guard let self = self, self.currentGeneration() == gen else { return }
-            guard self.host.claimMusicOnQueue(token: self.token, format: self.format) else { return }
-            self.syncStretcherOnQueue(rate: desiredRate, size: desiredStretch)
+            self.syncStretcherOnDecodeQueue(rate: desiredRate, size: desiredStretch)
 
             let lat = Self.currentOutputLatency()
             let m0 = tc - (off - lat * desiredRate)
             let want: Int64 = m0 >= 0 ? Int64((m0 * self.sr).rounded()) : 0
-            let curEpoch = self.host.musicEpoch
+            let targetCount = min(self.idleQueued, self.runQueued)
 
-            if self.warmedEpoch == curEpoch &&
-                self.warmedFrame == want &&
+            if self.warmedFrame == want &&
                 self.warmedRate == desiredRate &&
                 self.warmedStretchSize == desiredStretch &&
-                self.queued > 0 {
+                (self.warmedBuffers.count >= targetCount || (self.warmedEOF && !self.warmedBuffers.isEmpty)) {
                 return
             }
 
-            self.host.musicPlayer.stop()
-            self.queued = 0
-            self.eof = false
-            self.targetQueued = min(self.idleQueued, self.runQueued)
+            self.clearWarmOnDecodeQueue()
             self.activeSource.seek(to: want)
+
+            var decoded: [AVAudioPCMBuffer] = []
+            decoded.reserveCapacity(targetCount)
+            var hitEOF = false
+            for _ in 0..<targetCount {
+                guard self.currentGeneration() == gen else {
+                    for b in decoded { self.pool.release(b) }
+                    return
+                }
+                if let buf = self.decodeOneBufferOnDecodeQueue() {
+                    decoded.append(buf)
+                } else {
+                    hitEOF = true
+                    break
+                }
+            }
+            guard self.currentGeneration() == gen else {
+                for b in decoded { self.pool.release(b) }
+                return
+            }
+
+            self.warmedBuffers = decoded
             self.warmedFrame = want
             self.warmedRate = desiredRate
             self.warmedStretchSize = desiredStretch
-            self.warmedEpoch = curEpoch
-            self.refillOnQueue(gen)
+            self.warmedEOF = hitEOF
         }
     }
 
@@ -375,16 +462,12 @@ final class GameAudio: @unchecked Sendable {
         }
         guard changed else { return }
 
-        host.audioQueue.async { [weak self] in
+        decodeQueue.async { [weak self] in
             guard let self = self, self.currentGeneration() == gen else { return }
-            if self.host.isMusicOwnerOnQueue(self.token) {
-                self.host.musicPlayer.stop()
-            }
-            self.queued = 0
+            self.clearWarmOnDecodeQueue()
+            self.inFlight = 0
             self.eof = false
-            self.warmedFrame = -1
-            self.warmedEpoch = -1
-            self.rebuildStretcherOnQueue(rate: nr, size: sz)
+            self.rebuildStretcherOnDecodeQueue(rate: nr, size: sz)
         }
     }
 
@@ -401,16 +484,12 @@ final class GameAudio: @unchecked Sendable {
         }
         guard needsRebuild else { return }
 
-        host.audioQueue.async { [weak self] in
+        decodeQueue.async { [weak self] in
             guard let self = self, self.currentGeneration() == gen else { return }
-            if self.host.isMusicOwnerOnQueue(self.token) {
-                self.host.musicPlayer.stop()
-            }
-            self.queued = 0
+            self.clearWarmOnDecodeQueue()
+            self.inFlight = 0
             self.eof = false
-            self.warmedFrame = -1
-            self.warmedEpoch = -1
-            self.rebuildStretcherOnQueue(rate: r, size: sz)
+            self.rebuildStretcherOnDecodeQueue(rate: r, size: sz)
         }
     }
 
@@ -431,12 +510,13 @@ final class GameAudio: @unchecked Sendable {
             if host.isMusicOwnerOnQueue(token) {
                 host.musicPlayer.stop()
             }
+            self?.pendingShiftGen = -1
+        }
+        decodeQueue.async { [weak self] in
             guard let self = self else { return }
-            self.warmedFrame = -1
-            self.warmedEpoch = -1
-            self.pendingShiftGen = -1
+            self.clearWarmOnDecodeQueue()
             if self.currentGeneration() == gen {
-                self.queued = 0
+                self.inFlight = 0
                 self.eof = false
             }
         }
@@ -448,9 +528,13 @@ final class GameAudio: @unchecked Sendable {
         // halt() と同じく、所有権の解放は self の生死に依存させない
         let host = self.host
         let token = self.token
-        host.audioQueue.async { [weak self] in
+        host.audioQueue.async {
             host.releaseMusicOnQueue(token: token)
-            self?.stretched = nil
+        }
+        decodeQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.clearWarmOnDecodeQueue()
+            self.stretched = nil
         }
     }
 
@@ -462,9 +546,9 @@ final class GameAudio: @unchecked Sendable {
     // MARK: - 時計読み取り & アンカー更新
 
     /// 毎フレーム 1 回呼ぶ。audioQueue 上で安全に `lastRenderTime` を読んでアンカーを更新する。
-    /// イヤホン抜き差しや Bluetooth 起動待ちで `musicPlayerNode` の実開始が 50ms 以上遅れた場合も、
-    /// 2 回連続のレンダリングコールバックで一致確認して `audioStartHost` を再基準化し、
-    /// `clockRevision` を進めてキー音側へ即座に同期を伝える。
+    /// - 初回アンカー確定時に予定開始時刻から 5ms 以上ズレていれば `clockRevision` を進めてキー音予約を取り直す。
+    /// - イヤホン抜き差しや Bluetooth 起動待ちで `musicPlayerNode` の実開始が 50ms 以上ズレた場合も、
+    ///   2 回連続のレンダリングコールバックで一致確認して `audioStartHost` を再基準化し、`clockRevision` を進める。
     func refreshAnchor() {
         let (shouldProbe, gen) = stateLock.withLock { st -> (Bool, Int) in
             guard st.running, st.clockCommitted, !st.anchorProbeInFlight else { return (false, st.generation) }
@@ -486,7 +570,16 @@ final class GameAudio: @unchecked Sendable {
             let hostLR = AVAudioTime.seconds(forHostTime: lr.hostTime)
             let (applied, measuredShift, validHost) = self.stateLock.withLock { st -> (Bool, Double?, Bool) in
                 guard st.generation == gen, st.running else { return (true, nil, false) }
+                let wasAnchored = st.clock.hasAnchor
+                let refChartT = Double(st.clock.baseFrame) / st.clock.sampleRate + st.clock.rawOffset
+                let prevRenderStart = st.clock.renderHost(atChartTime: refChartT)
                 if st.clock.applyAnchor(hostLR: hostLR, sampleTime: pt.sampleTime, nodeSampleRate: pt.sampleRate) {
+                    if !wasAnchored {
+                        let newRenderStart = st.clock.renderHost(atChartTime: refChartT)
+                        if abs(newRenderStart - prevRenderStart) > 0.005 {
+                            st.clockRevision &+= 1
+                        }
+                    }
                     return (true, nil, true)
                 }
                 let okHost = hostLR >= st.clock.audioStartHost - 0.05
@@ -497,7 +590,7 @@ final class GameAudio: @unchecked Sendable {
                 self.pendingShiftGen = -1
                 return
             }
-            guard validHost, let shift = measuredShift, shift > -0.5, shift < 1.8 else {
+            guard validHost, let shift = measuredShift, abs(shift) < 5.0 else {
                 self.pendingShiftGen = -1
                 return
             }
@@ -521,7 +614,12 @@ final class GameAudio: @unchecked Sendable {
 
     /// ホスト時刻 (`systemUptime` / `UITouch.timestamp` 基準) に対応する「聞こえる譜面時刻」(秒)
     func chartTime(atUptime h: Double) -> Double {
-        stateLock.withLock { $0.clock.chartTime(atUptime: h) }
+        stateLock.withLock { st in
+            if st.running && !st.clockCommitted {
+                return st.pendingChartTime
+            }
+            return st.clock.chartTime(atUptime: h)
+        }
     }
 
     /// レンダリング時刻 `h` に対応する譜面時刻 (秒)。同一エンジン上のキー音先読み地平線に使用
@@ -546,13 +644,30 @@ final class GameAudio: @unchecked Sendable {
         }
     }
 
-    // MARK: - ストリーミング (audioQueue 専用)
+    // MARK: - ストリーミング (decodeQueue 専用)
 
     private func currentGeneration() -> Int {
         stateLock.withLock { $0.generation }
     }
 
-    private func syncStretcherOnQueue(rate: Double, size: Int) {
+    private func clearWarmOnDecodeQueue() {
+        for b in warmedBuffers {
+            pool.release(b)
+        }
+        warmedBuffers.removeAll(keepingCapacity: true)
+        warmedFrame = -1
+        warmedEOF = false
+    }
+
+    private func releaseBuffersOnDecodeQueue(_ bufs: [AVAudioPCMBuffer]) {
+        guard !bufs.isEmpty else { return }
+        decodeQueue.async { [weak self] in
+            guard let self = self else { return }
+            for b in bufs { self.pool.release(b) }
+        }
+    }
+
+    private func syncStretcherOnDecodeQueue(rate: Double, size: Int) {
         let needStretched = rate < 1.0
         if needStretched {
             if let rb = stretched as? RubberBandPCMSource,
@@ -560,13 +675,13 @@ final class GameAudio: @unchecked Sendable {
                (size == 512) == (rb.engineLabel == "Rubber Band R2") {
                 return
             }
-            rebuildStretcherOnQueue(rate: rate, size: size)
+            rebuildStretcherOnDecodeQueue(rate: rate, size: size)
         } else if stretched != nil {
-            rebuildStretcherOnQueue(rate: 1.0, size: size)
+            rebuildStretcherOnDecodeQueue(rate: 1.0, size: size)
         }
     }
 
-    private func rebuildStretcherOnQueue(rate: Double, size: Int) {
+    private func rebuildStretcherOnDecodeQueue(rate: Double, size: Int) {
         if rate < 1.0 {
             if let s = RubberBandPCMSource(base: source, rate: rate, sharp: size == 512) {
                 stretched = s
@@ -584,54 +699,81 @@ final class GameAudio: @unchecked Sendable {
         targetQueued = min(idleQueued, runQueued)
     }
 
-    private func refillOnQueue(_ g: Int) {
-        // scheduleNextOnQueue が 1 つも積めなかった (世代切れ・音楽スロットの所有権喪失) 場合は必ず抜ける。
-        // 以前はここが無限ループになり、他セッション (テストプレイ ⇔ エディタ) が共有プレイヤーを
-        // 奪った直後の完了コールバックで audioQueue が永久に塞がり、曲もキー音も一切鳴らなくなっていた。
-        while currentGeneration() == g && !eof && queued < targetQueued {
-            if !scheduleNextOnQueue(g) { break }
-        }
-        if currentGeneration() == g && queued >= targetQueued && targetQueued >= runQueued {
-            rampDone = true
-        }
-    }
-
-    /// 1 チャンク積む。積めたら true、積めなかったら (世代切れ・所有権喪失・終端) false
-    @discardableResult
-    private func scheduleNextOnQueue(_ g: Int) -> Bool {
-        guard currentGeneration() == g, host.isMusicOwnerOnQueue(token) else { return false }
+    private func decodeOneBufferOnDecodeQueue() -> AVAudioPCMBuffer? {
         guard let buf = pool.checkout(),
               let cd = buf.floatChannelData else {
-            eof = true
-            return false
+            return nil
         }
         let n = activeSource.read(into: cd[0], cd[1], frames: chunk)
         if n <= 0 {
             pool.release(buf)
-            eof = true
-            return false
+            return nil
         }
         buf.frameLength = AVAudioFrameCount(n)
-        guard currentGeneration() == g, host.isMusicOwnerOnQueue(token) else {
-            pool.release(buf)
-            return false
-        }
-        queued += 1
-        host.musicPlayer.scheduleBuffer(buf, completionCallbackType: .dataConsumed) { [weak self] _ in
-            guard let self = self else { return }
-            self.host.audioQueue.async {
-                self.pool.release(buf)
-                guard self.currentGeneration() == g else { return }
-                self.queued = max(0, self.queued - 1)
-                if !self.eof && self.rampDone {
-                    let q = self.queued
-                    self.stateLock.withLock { st in
-                        if q < st.minQueued { st.minQueued = q }
-                    }
+        return buf
+    }
+
+    private func produceMoreOnDecodeQueue(_ g: Int) {
+        while currentGeneration() == g && !eof && inFlight < targetQueued {
+            guard let buf = decodeOneBufferOnDecodeQueue() else {
+                eof = true
+                break
+            }
+            guard currentGeneration() == g else {
+                pool.release(buf)
+                return
+            }
+            inFlight += 1
+            host.audioQueue.async { [weak self] in
+                guard let self = self else { return }
+                guard self.currentGeneration() == g else {
+                    self.releaseUnusedBuffer(buf, gen: g)
+                    return
                 }
-                self.refillOnQueue(g)
+                guard self.host.isMusicOwnerOnQueue(self.token) else {
+                    // 別セッション (テストプレイ等) に音楽スロットが移った場合はこのストリームを即終了する
+                    self.stateLock.withLock { st in
+                        if st.generation == g {
+                            st.running = false
+                            st.clockCommitted = false
+                            st.generation &+= 1
+                        }
+                    }
+                    self.releaseUnusedBuffer(buf, gen: g)
+                    return
+                }
+                self.host.musicPlayer.scheduleBuffer(buf, completionCallbackType: .dataConsumed) { [weak self] _ in
+                    self?.handleBufferConsumed(buf, gen: g)
+                }
             }
         }
-        return true
+        if currentGeneration() == g && inFlight >= targetQueued && targetQueued >= runQueued {
+            rampDone = true
+        }
+    }
+
+    private func handleBufferConsumed(_ buf: AVAudioPCMBuffer, gen g: Int) {
+        decodeQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.pool.release(buf)
+            guard self.currentGeneration() == g else { return }
+            self.inFlight = max(0, self.inFlight - 1)
+            if !self.eof && self.rampDone {
+                let q = self.inFlight
+                self.stateLock.withLock { st in
+                    if q < st.minQueued { st.minQueued = q }
+                }
+            }
+            self.produceMoreOnDecodeQueue(g)
+        }
+    }
+
+    private func releaseUnusedBuffer(_ buf: AVAudioPCMBuffer, gen g: Int) {
+        decodeQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.pool.release(buf)
+            guard self.currentGeneration() == g else { return }
+            self.inFlight = max(0, self.inFlight - 1)
+        }
     }
 }

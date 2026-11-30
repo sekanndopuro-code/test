@@ -626,12 +626,12 @@ final class EditorState {
         viewport.frameHost = link.targetTimestamp
         if viewport.useEngine, let a = engineAudio {
             a.refreshAnchor()
-            // ハードウェア実開始時刻へ時計が再基準化されたら、古い時刻で先行予約済みのキー音を即破棄して取り直す
+            // ハードウェア実開始時刻へ時計が再基準化されたら、未発音の先行予約キー音だけを即破棄して取り直す
             let rev = a.clockRevision
             if rev != lastAudioClockRevision {
                 lastAudioClockRevision = rev
-                KeySound.shared.cancelScheduled()
-                keyDone = a.renderChartTime(atRenderHost: now) - 0.001
+                KeySound.shared.cancelScheduled(futureOnly: true)
+                keyDone = a.renderChartTime(atRenderHost: now)
             }
         }
         scheduleKeySounds(now: now)

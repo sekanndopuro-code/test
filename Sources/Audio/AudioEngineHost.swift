@@ -29,6 +29,7 @@ final class AudioEngineHost: @unchecked Sendable {
     private let keySoundMixer = AVAudioMixerNode()
     private let musicPlayerNode = AVAudioPlayerNode()
     private var keySoundNodes: [AVAudioPlayerNode] = []
+    private var keySoundStartHost: [Double] = []
     private var keySoundPendingUntil: [Double] = []
     private var keySoundCursor = 0
 
@@ -190,6 +191,7 @@ final class AudioEngineHost: @unchecked Sendable {
         if !node.isPlaying { node.play() }
         node.scheduleBuffer(buffer, at: nil, options: .interrupts, completionHandler: nil)
         let dur = Double(buffer.frameLength) / max(1.0, buffer.format.sampleRate)
+        keySoundStartHost[idx] = now
         keySoundPendingUntil[idx] = now + dur + 0.02
         return idx
     }
@@ -207,20 +209,26 @@ final class AudioEngineHost: @unchecked Sendable {
         if hostTimeSec > now + 0.002 {
             let when = AVAudioTime(hostTime: AVAudioTime.hostTime(forSeconds: hostTimeSec))
             node.play(at: when)
+            keySoundStartHost[idx] = hostTimeSec
             keySoundPendingUntil[idx] = hostTimeSec + bufferDuration + 0.02
         } else {
             node.play()
+            keySoundStartHost[idx] = now
             keySoundPendingUntil[idx] = now + bufferDuration + 0.02
         }
     }
 
-    /// 未発音の先行予約を持つキー音ボイスのみ停止する
-    func cancelScheduledKeySoundsOnQueue() {
+    /// 先行予約済みのキー音ボイスを停止する。
+    /// `futureOnly == true` のときはまだ発音開始前の予約だけを止め、すでに鳴り始めた音の余韻は切らない。
+    func cancelScheduledKeySoundsOnQueue(futureOnly: Bool = false) {
         guard configured else { return }
         let now = CACurrentMediaTime()
         let running = engine.isRunning
-        for i in keySoundNodes.indices where keySoundPendingUntil[i] > now {
+        for i in keySoundNodes.indices {
+            let shouldCancel = futureOnly ? (keySoundStartHost[i] > now) : (keySoundPendingUntil[i] > now)
+            guard shouldCancel else { continue }
             if running { keySoundNodes[i].stop() }
+            keySoundStartHost[i] = 0
             keySoundPendingUntil[i] = 0
         }
     }
@@ -255,6 +263,7 @@ final class AudioEngineHost: @unchecked Sendable {
             engine.connect(node, to: keySoundMixer, format: ksFmt)
             keySoundNodes.append(node)
         }
+        keySoundStartHost = Array(repeating: 0, count: keySoundNodes.count)
         keySoundPendingUntil = Array(repeating: 0, count: keySoundNodes.count)
 
         engine.mainMixerNode.outputVolume = 1.0
@@ -292,6 +301,7 @@ final class AudioEngineHost: @unchecked Sendable {
         musicEpoch &+= 1
         for i in keySoundNodes.indices {
             keySoundNodes[i].stop()
+            keySoundStartHost[i] = 0
             keySoundPendingUntil[i] = 0
         }
         if fullReset {

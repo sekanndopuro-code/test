@@ -1,6 +1,7 @@
 import XCTest
 import UIKit
 import AVFoundation
+import QuartzCore
 import Metal
 import MetalKit
 import simd
@@ -418,14 +419,19 @@ final class Milestone4Tests: XCTestCase {
         var engineStarted = false
         do {
             let g1 = try GameAudio(song: song, host: host)
-            g1.warm(chartTime: 0, offsetTotal: 0)
-            let expWarm = expectation(description: "warm claimed music slot")
+            let expClaim = expectation(description: "begin claimed music slot")
+            g1.onBeginMetrics = { _, _, _ in
+                expClaim.fulfill()
+            }
+            g1.begin(chartTime: 0, offsetTotal: 0)
+            wait(for: [expClaim], timeout: 5.0)
+            let expState = expectation(description: "read epoch after claim")
             host.audioQueue.async {
                 epochAfterClaim = host.musicEpoch
                 engineStarted = host.isEngineRunningOnQueue()
-                expWarm.fulfill()
+                expState.fulfill()
             }
-            wait(for: [expWarm], timeout: 3.0)
+            wait(for: [expState], timeout: 3.0)
             g1.shutdown()
         } // g1 はここで即座に解放される
         let expShutdown = expectation(description: "dealloc-safe shutdown")
@@ -461,26 +467,33 @@ final class Milestone4Tests: XCTestCase {
         wait(for: [expDone], timeout: 3.0)
     }
 
+    private func makeSilentSong(seconds: Int, sampleRate: Double = 44_100) throws -> SongPCM {
+        let frames = Int(sampleRate) * seconds
+        let raw = try XCTUnwrap(calloc(frames, MemoryLayout<Float>.size))
+        let ptr = raw.assumingMemoryBound(to: Float.self)
+        return SongPCM(left: ptr, right: nil, frames: frames, sampleRate: sampleRate, info: "test")
+    }
+
     /// テストプレイ無音バグの回帰テスト:
-    /// エディタ側セッションが先読み (warm) 済みのまま、テストプレイ側セッションが共有 musicPlayer を奪っても、
+    /// エディタ側セッションが再生中・先読み済みのまま、テストプレイ側セッションが共有 musicPlayer を奪っても、
     /// 旧セッションの完了コールバック内 refill が無限ループせず audioQueue が応答し続けること。
     func testMusicOwnershipHandoffDoesNotFreezeAudioQueue() throws {
         let host = AudioEngineHost.shared
-        let frames = 44_100 * 10       // 10 秒の無音 (warm で EOF に達しない長さ)
-        let l = UnsafeMutablePointer<Float>.allocate(capacity: frames)
-        l.initialize(repeating: 0, count: frames)
-        let song = SongPCM(left: l, right: nil, frames: frames, sampleRate: 44_100, info: "test")
+        let song = try makeSilentSong(seconds: 10)
 
         let editor = try GameAudio(song: song, host: host)
         let play = try GameAudio(song: song, host: host)
-        editor.warm(chartTime: 1.0, offsetTotal: 0)
-        let expWarm = expectation(description: "editor warmed")
-        host.audioQueue.async { expWarm.fulfill() }
-        wait(for: [expWarm], timeout: 3.0)
+        let expEditor = expectation(description: "editor began")
+        editor.onBeginMetrics = { _, _, _ in expEditor.fulfill() }
+        editor.begin(chartTime: 1.0, offsetTotal: 0)
+        wait(for: [expEditor], timeout: 5.0)
 
         // エディタ側を halt せずにテストプレイが所有権を奪う (修正前はここで audioQueue が永久に塞がった)
+        let expPlay = expectation(description: "play began")
+        play.onBeginMetrics = { _, _, _ in expPlay.fulfill() }
         play.begin(chartTime: 0, offsetTotal: 0)
-        Thread.sleep(forTimeInterval: 0.3)     // player.stop() の完了コールバックが audioQueue に届くのを待つ
+        wait(for: [expPlay], timeout: 5.0)
+        Thread.sleep(forTimeInterval: 0.2)
         let expAlive = expectation(description: "audioQueue still responsive")
         host.audioQueue.async { expAlive.fulfill() }
         wait(for: [expAlive], timeout: 3.0)
@@ -490,5 +503,149 @@ final class Milestone4Tests: XCTestCase {
         let expDone = expectation(description: "shutdown")
         host.audioQueue.async { expDone.fulfill() }
         wait(for: [expDone], timeout: 3.0)
+    }
+
+    /// スロー再生 → テストプレイ → エディタ復帰時の同期回帰テスト:
+    /// 1) warm() が共有 musicPlayer の所有権や musicEpoch を汚さず decodeQueue 上で完結すること
+    /// 2) 復帰後のスロー再生開始直後に 24 チャンク先読みが走っても、共有 audioQueue (キー音予約側) が
+    ///    Rubber Band に塞がれず即座に応答すること
+    /// 3) スロー再生用の時計 (0.5x / 0.25x) のアンカー・再基準化が正確に一致すること
+    func testSlowPlaybackTestPlayReturnSyncAndAudioQueueResponsiveness() throws {
+        let host = AudioEngineHost.shared
+        let song = try makeSilentSong(seconds: 15)
+
+        let editor = try GameAudio(song: song, host: host)
+        editor.setRate(0.5)
+
+        // 1) エディタでスロー再生開始
+        let expSlow1 = expectation(description: "initial slow begin")
+        editor.onBeginMetrics = { _, _, _ in expSlow1.fulfill() }
+        editor.begin(chartTime: 2.0, offsetTotal: 0.05)
+        wait(for: [expSlow1], timeout: 5.0)
+
+        // 2) スロー再生中のまま停止 → テストプレイ (1.0x) を実行して終了
+        editor.halt()
+        let testPlay = try GameAudio(song: song, host: host)
+        let expTP = expectation(description: "testplay begin")
+        testPlay.onBeginMetrics = { _, _, _ in expTP.fulfill() }
+        testPlay.begin(chartTime: 0.0, offsetTotal: 0.05)
+        wait(for: [expTP], timeout: 5.0)
+        testPlay.shutdown()
+
+        // 3) テストプレイ終了後の epoch を記録し、editor.warm() が共有 musicPlayer を触らないことを確認
+        var epochBeforeWarm = 0
+        let expE1 = expectation(description: "epoch before warm")
+        host.audioQueue.async {
+            epochBeforeWarm = host.musicEpoch
+            expE1.fulfill()
+        }
+        wait(for: [expE1], timeout: 3.0)
+
+        editor.warm(chartTime: 2.0, offsetTotal: 0.05)
+        Thread.sleep(forTimeInterval: 0.35) // decodeQueue 上の warm 完了を待つ
+
+        var epochAfterWarm = 0
+        let expE2 = expectation(description: "epoch after warm")
+        host.audioQueue.async {
+            epochAfterWarm = host.musicEpoch
+            expE2.fulfill()
+        }
+        wait(for: [expE2], timeout: 3.0)
+        XCTAssertEqual(epochAfterWarm, epochBeforeWarm, "warm() は共有 musicPlayer を触らず musicEpoch を進めないこと")
+
+        // 4) エディタ復帰後にスロー再生を再開: 24 チャンク先読み中でも audioQueue が詰まらないこと
+        let expSlow2 = expectation(description: "return slow begin")
+        var returnedMs: Double = -1
+        var returnedWarm = false
+        editor.onBeginMetrics = { ms, warmed, _ in
+            returnedMs = ms
+            returnedWarm = warmed
+            expSlow2.fulfill()
+        }
+        editor.begin(chartTime: 2.0, offsetTotal: 0.05)
+        wait(for: [expSlow2], timeout: 5.0)
+
+        let probeStart = CACurrentMediaTime()
+        let expQueueFast = expectation(description: "audioQueue stays unblocked during slow refill")
+        host.audioQueue.async { expQueueFast.fulfill() }
+        wait(for: [expQueueFast], timeout: 2.0)
+        let probeElapsed = CACurrentMediaTime() - probeStart
+        XCTAssertLessThan(probeElapsed, 0.15, "スロー再生の残余先読み中でも audioQueue (キー音予約側) が塞がれないこと")
+        if returnedMs >= 0 {
+            XCTAssertTrue(editor.isClockCommitted)
+            XCTAssertTrue(returnedWarm, "decodeQueue 上のメモリ先読みがテストプレイ復帰後も再利用されること")
+        }
+
+        // 5) コールド 0.25x でも audioQueue を塞がず clockCommitted になること
+        editor.halt()
+        editor.setRate(0.25)
+        let expQuarter = expectation(description: "cold 0.25x begin")
+        editor.onBeginMetrics = { _, _, _ in expQuarter.fulfill() }
+        editor.begin(chartTime: 3.0, offsetTotal: 0.05)
+        wait(for: [expQuarter], timeout: 5.0)
+        let expQueueFast2 = expectation(description: "audioQueue fast on 0.25x")
+        host.audioQueue.async { expQueueFast2.fulfill() }
+        wait(for: [expQueueFast2], timeout: 2.0)
+
+        editor.shutdown()
+        let expDone = expectation(description: "final shutdown")
+        host.audioQueue.async { expDone.fulfill() }
+        wait(for: [expDone], timeout: 3.0)
+    }
+
+    /// RubberBandPCMSource のシーク後インパルス位置検証 (0.5x / 0.25x, R3 / R2):
+    /// 複数回 seek を繰り返した後も出力サンプル位置が `(impulse - seek) / rate` に一致すること。
+    func testRubberBandImpulseTimingAfterRepeatedSeeks() throws {
+        let sr = 44_100.0
+        let totalFrames = Int(sr) * 4
+        let raw = try XCTUnwrap(calloc(totalFrames, MemoryLayout<Float>.size))
+        let ptr = raw.assumingMemoryBound(to: Float.self)
+        let impulseFrame = Int(sr) * 2 // 2.000s に短いインパルス (4 サンプル) を配置
+        for i in 0..<4 {
+            ptr[impulseFrame + i] = 1.0
+        }
+        let song = SongPCM(left: ptr, right: nil, frames: totalFrames, sampleRate: sr, info: "impulse")
+
+        for (rate, sharp) in [(0.5, false), (0.5, true), (0.25, false)] {
+            let src = SongPCMSource(song)
+            let rb = try XCTUnwrap(RubberBandPCMSource(base: src, rate: rate, sharp: sharp))
+
+            // 1 回目のシーク (スロー再生中を模擬) → 途中まで読む → 2 回目のシーク (テストプレイ復帰後を模擬)
+            rb.seek(to: Int64(sr * 0.5))
+            var tmpL = [Float](repeating: 0, count: 8192)
+            var tmpR = [Float](repeating: 0, count: 8192)
+            _ = rb.read(into: &tmpL, &tmpR, frames: 8192)
+
+            let seekFrame = Int(sr * 1.5) // 1.500s から再開 → 0.500s 先にインパルス
+            rb.seek(to: Int64(seekFrame))
+
+            let expectedOutFrame = Double(impulseFrame - seekFrame) / rate
+            let readTotal = Int(expectedOutFrame) + Int(sr * 0.4)
+            var outL = [Float](repeating: 0, count: readTotal)
+            var outR = [Float](repeating: 0, count: readTotal)
+            var got = 0
+            while got < readTotal {
+                let n = outL.withUnsafeMutableBufferPointer { lp in
+                    outR.withUnsafeMutableBufferPointer { rp in
+                        rb.read(into: lp.baseAddress! + got, rp.baseAddress! + got, frames: min(4096, readTotal - got))
+                    }
+                }
+                if n <= 0 { break }
+                got += n
+            }
+
+            var peakIdx = 0
+            var peakVal: Float = 0
+            for i in 0..<got {
+                let v = abs(outL[i])
+                if v > peakVal {
+                    peakVal = v
+                    peakIdx = i
+                }
+            }
+            XCTAssertGreaterThan(peakVal, 0.05, "rate=\(rate) sharp=\(sharp) でインパルスが検出できること")
+            let errSec = abs(Double(peakIdx) - expectedOutFrame) / sr
+            XCTAssertLessThan(errSec, 0.030, "rate=\(rate) sharp=\(sharp) の再シーク後出力位置誤差が 30ms 未満であること (実測 \(errSec * 1000)ms)")
+        }
     }
 }

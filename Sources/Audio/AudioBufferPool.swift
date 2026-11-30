@@ -2,7 +2,7 @@ import Foundation
 import AVFoundation
 
 /// ストリーミング再生用の `AVAudioPCMBuffer` を事前確保して使い回すリングプール。
-/// `AudioEngineHost.audioQueue` 上でのみ操作する (ロック不要)。
+/// `GameAudio` の専用 `decodeQueue` 上でのみ操作する (ロック不要)。
 /// 通常再生・Rubber Band 伸縮再生中のチャンク単位のヒープ確保 (64 KB / chunk) をゼロ化する。
 final class AudioBufferPool {
     let frameCapacity: AVAudioFrameCount
