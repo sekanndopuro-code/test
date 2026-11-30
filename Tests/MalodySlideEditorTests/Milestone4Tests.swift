@@ -460,4 +460,35 @@ final class Milestone4Tests: XCTestCase {
         host.audioQueue.async { expDone.fulfill() }
         wait(for: [expDone], timeout: 3.0)
     }
+
+    /// テストプレイ無音バグの回帰テスト:
+    /// エディタ側セッションが先読み (warm) 済みのまま、テストプレイ側セッションが共有 musicPlayer を奪っても、
+    /// 旧セッションの完了コールバック内 refill が無限ループせず audioQueue が応答し続けること。
+    func testMusicOwnershipHandoffDoesNotFreezeAudioQueue() throws {
+        let host = AudioEngineHost.shared
+        let frames = 44_100 * 10       // 10 秒の無音 (warm で EOF に達しない長さ)
+        let l = UnsafeMutablePointer<Float>.allocate(capacity: frames)
+        l.initialize(repeating: 0, count: frames)
+        let song = SongPCM(left: l, right: nil, frames: frames, sampleRate: 44_100, info: "test")
+
+        let editor = try GameAudio(song: song, host: host)
+        let play = try GameAudio(song: song, host: host)
+        editor.warm(chartTime: 1.0, offsetTotal: 0)
+        let expWarm = expectation(description: "editor warmed")
+        host.audioQueue.async { expWarm.fulfill() }
+        wait(for: [expWarm], timeout: 3.0)
+
+        // エディタ側を halt せずにテストプレイが所有権を奪う (修正前はここで audioQueue が永久に塞がった)
+        play.begin(chartTime: 0, offsetTotal: 0)
+        Thread.sleep(forTimeInterval: 0.3)     // player.stop() の完了コールバックが audioQueue に届くのを待つ
+        let expAlive = expectation(description: "audioQueue still responsive")
+        host.audioQueue.async { expAlive.fulfill() }
+        wait(for: [expAlive], timeout: 3.0)
+
+        play.shutdown()
+        editor.shutdown()
+        let expDone = expectation(description: "shutdown")
+        host.audioQueue.async { expDone.fulfill() }
+        wait(for: [expDone], timeout: 3.0)
+    }
 }

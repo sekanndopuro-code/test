@@ -585,31 +585,36 @@ final class GameAudio: @unchecked Sendable {
     }
 
     private func refillOnQueue(_ g: Int) {
+        // scheduleNextOnQueue が 1 つも積めなかった (世代切れ・音楽スロットの所有権喪失) 場合は必ず抜ける。
+        // 以前はここが無限ループになり、他セッション (テストプレイ ⇔ エディタ) が共有プレイヤーを
+        // 奪った直後の完了コールバックで audioQueue が永久に塞がり、曲もキー音も一切鳴らなくなっていた。
         while currentGeneration() == g && !eof && queued < targetQueued {
-            scheduleNextOnQueue(g)
+            if !scheduleNextOnQueue(g) { break }
         }
         if currentGeneration() == g && queued >= targetQueued && targetQueued >= runQueued {
             rampDone = true
         }
     }
 
-    private func scheduleNextOnQueue(_ g: Int) {
-        guard currentGeneration() == g, host.isMusicOwnerOnQueue(token) else { return }
+    /// 1 チャンク積む。積めたら true、積めなかったら (世代切れ・所有権喪失・終端) false
+    @discardableResult
+    private func scheduleNextOnQueue(_ g: Int) -> Bool {
+        guard currentGeneration() == g, host.isMusicOwnerOnQueue(token) else { return false }
         guard let buf = pool.checkout(),
               let cd = buf.floatChannelData else {
             eof = true
-            return
+            return false
         }
         let n = activeSource.read(into: cd[0], cd[1], frames: chunk)
         if n <= 0 {
             pool.release(buf)
             eof = true
-            return
+            return false
         }
         buf.frameLength = AVAudioFrameCount(n)
         guard currentGeneration() == g, host.isMusicOwnerOnQueue(token) else {
             pool.release(buf)
-            return
+            return false
         }
         queued += 1
         host.musicPlayer.scheduleBuffer(buf, completionCallbackType: .dataConsumed) { [weak self] _ in
@@ -617,7 +622,7 @@ final class GameAudio: @unchecked Sendable {
             self.host.audioQueue.async {
                 self.pool.release(buf)
                 guard self.currentGeneration() == g else { return }
-                self.queued -= 1
+                self.queued = max(0, self.queued - 1)
                 if !self.eof && self.rampDone {
                     let q = self.queued
                     self.stateLock.withLock { st in
@@ -627,5 +632,6 @@ final class GameAudio: @unchecked Sendable {
                 self.refillOnQueue(g)
             }
         }
+        return true
     }
 }

@@ -764,6 +764,12 @@ final class EditorState {
         routeResyncWork = nil
         resumeAfterRouteResync = false
         if viewport.isPlaying { pause() }
+        // pause() が viewBeat を書き換えると scheduleWarm() が 40ms 後に走り、エディタ側 GameAudio が
+        // 共有 musicPlayer の所有権をテストプレイから奪って曲を止めてしまう。先読みを確実に破棄し、
+        // エディタ側セッションの世代も進めて、先読み済みバッファの完了コールバックを無効化しておく。
+        warmWork?.cancel()
+        warmWork = nil
+        engineAudio?.halt()
         overlay.popup = .none
         do {
             let played = try MalodyChart.make(from: document.chart)
@@ -1082,7 +1088,7 @@ final class EditorState {
         guard engineAudio != nil else { return }
         let rate = viewport.playSpeed
         let w = DispatchWorkItem { [weak self] in
-            guard let self = self, !self.viewport.isPlaying else { return }
+            guard let self = self, !self.viewport.isPlaying, self.overlay.testLaunch == nil else { return }
             if self.keyDirty { self.rebuildKeyTimes() }
             let sec = max(0, self.timeMap.sec(atBeat: self.viewport.viewBeat))
             let offSec = Double(self.document.chart.offsetMs) / 1000.0
