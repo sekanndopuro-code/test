@@ -128,6 +128,7 @@ final class DigitAtlas {
 
     init?(context: MetalContext) {
         let chars: [Character] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "-"]
+        let sx = scaleX
         let font = UIFont.systemFont(ofSize: baseFontSize, weight: .regular)
         let attrs: [NSAttributedString.Key: Any] = [
             .font: font,
@@ -139,7 +140,7 @@ final class DigitAtlas {
         var maxH: CGFloat = 0
         for ch in chars {
             let s = (String(ch) as NSString).size(withAttributes: attrs)
-            let w = ceil(s.width * scaleX)
+            let w = ceil(s.width * sx)
             let h = ceil(s.height)
             sizes.append(CGSize(width: w, height: h))
             totalW += w + pad
@@ -160,7 +161,7 @@ final class DigitAtlas {
                 let yTop = (CGFloat(atlasH) - sz.height) * 0.5
                 cg.saveGState()
                 cg.translateBy(x: xCursor, y: yTop)
-                cg.scaleBy(x: scaleX, y: 1.0)
+                cg.scaleBy(x: sx, y: 1.0)
                 (String(ch) as NSString).draw(at: .zero, withAttributes: attrs)
                 cg.restoreGState()
                 xCursor += sz.width + pad
