@@ -187,6 +187,8 @@ final class EditorState {
     @ObservationIgnored private var keyDone = -1.0
     @ObservationIgnored private var warmWork: DispatchWorkItem?
     @ObservationIgnored private var routeResyncWork: DispatchWorkItem?
+    @ObservationIgnored private var resumeAfterRouteResync = false
+    @ObservationIgnored private var lastAudioClockRevision = 0
     @ObservationIgnored private var lifecycleObservers: [NSObjectProtocol] = []
 
     private static let keyLookahead = 0.25
@@ -453,6 +455,7 @@ final class EditorState {
     func shutdownAudio() {
         routeResyncWork?.cancel()
         routeResyncWork = nil
+        resumeAfterRouteResync = false
         warmWork?.cancel()
         warmWork = nil
         frameLink?.stop()
@@ -575,26 +578,35 @@ final class EditorState {
         warmWork?.cancel()
         warmWork = nil
 
+        // 通知が連続して届いても「元々再生中だった」意図を失わないようフラグを保持する
         if viewport.isPlaying {
+            resumeAfterRouteResync = true
             pause(cancelRouteResync: false)
-            let work = DispatchWorkItem { [weak self] in
-                guard let self = self else { return }
-                self.routeResyncWork = nil
-                guard self.overlay.testLaunch == nil, !self.viewport.isPlaying else { return }
-                self.play()
-            }
-            routeResyncWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: work)
-        } else {
-            let work = DispatchWorkItem { [weak self] in
-                guard let self = self else { return }
-                self.routeResyncWork = nil
-                guard self.overlay.testLaunch == nil, !self.viewport.isPlaying else { return }
+        }
+
+        // イヤホン抜き差し (特に Bluetooth) では複数の通知が連続して届き、
+        // 出力遅延とサンプルレートが落ち着くまで 0.3〜0.4 秒かかる。
+        // 0.15 秒後にエンジン再構築を先行開始し、0.35 秒後に安定した遅延値で再生再開／先読みを取り直す。
+        let shouldResume = resumeAfterRouteResync
+        let scheduledWork = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.routeResyncWork = nil
+            guard self.overlay.testLaunch == nil else { return }
+            if shouldResume && self.resumeAfterRouteResync {
+                self.resumeAfterRouteResync = false
+                if !self.viewport.isPlaying {
+                    self.play()
+                }
+            } else if !self.viewport.isPlaying {
                 self.scheduleWarm()
             }
-            routeResyncWork = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: work)
         }
+        routeResyncWork = scheduledWork
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self, weak scheduledWork] in
+            guard let self = self, let work = scheduledWork, self.routeResyncWork === work else { return }
+            AudioEngineHost.shared.prepareAsync()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: scheduledWork)
     }
 
     func addFrameObserver(_ block: @escaping () -> Void) -> Int {
@@ -612,8 +624,15 @@ final class EditorState {
         guard viewport.isPlaying else { return }
         let now = CACurrentMediaTime()
         viewport.frameHost = link.targetTimestamp
-        if viewport.useEngine {
-            engineAudio?.refreshAnchor()
+        if viewport.useEngine, let a = engineAudio {
+            a.refreshAnchor()
+            // ハードウェア実開始時刻へ時計が再基準化されたら、古い時刻で先行予約済みのキー音を即破棄して取り直す
+            let rev = a.clockRevision
+            if rev != lastAudioClockRevision {
+                lastAudioClockRevision = rev
+                KeySound.shared.cancelScheduled()
+                keyDone = a.renderChartTime(atRenderHost: now) - 0.001
+            }
         }
         scheduleKeySounds(now: now)
         for observer in frameObservers.values {
@@ -643,6 +662,7 @@ final class EditorState {
         guard !viewport.isPlaying else { return }
         routeResyncWork?.cancel()
         routeResyncWork = nil
+        resumeAfterRouteResync = false
         overlay.popup = .none
         let sec = max(0, timeMap.sec(atBeat: viewport.viewBeat))
         let rate = viewport.playSpeed
@@ -652,6 +672,7 @@ final class EditorState {
         KeySound.shared.prepare()
         if let a = engineAudio {
             viewport.useEngine = true
+            lastAudioClockRevision = a.clockRevision
             a.setStretchSize(settings.sharpStretch ? 512 : 1024)
             a.setRate(rate)
             a.begin(chartTime: sec, offsetTotal: offSec)
@@ -676,6 +697,7 @@ final class EditorState {
         if cancelRouteResync {
             routeResyncWork?.cancel()
             routeResyncWork = nil
+            resumeAfterRouteResync = false
         }
         guard viewport.isPlaying else { return }
         let b = timeMap.beat(atSec: currentSec())
@@ -740,6 +762,7 @@ final class EditorState {
     func startTestPlay() {
         routeResyncWork?.cancel()
         routeResyncWork = nil
+        resumeAfterRouteResync = false
         if viewport.isPlaying { pause() }
         overlay.popup = .none
         do {

@@ -201,16 +201,23 @@ private final class EditorLabelOverlay {
 /// `isPaused = true` / `enableSetNeedsDisplay = false` の MTKView は自動再描画しないため、
 /// レイアウト確定・ウィンドウ参加を検知してコーディネータへ再描画を依頼する。
 final class EditorLaneMTKView: MTKView {
-    var onLayoutOrWindowChange: (() -> Void)?
+    var onWindowJoined: (() -> Void)?
+    var onBoundsChanged: (() -> Void)?
+    private var lastLaidOutSize: CGSize = .zero
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        if window != nil { onLayoutOrWindowChange?() }
+        if window != nil { onWindowJoined?() }
     }
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        onLayoutOrWindowChange?()
+        let s = bounds.size
+        guard s.width > 1, s.height > 1 else { return }
+        if abs(s.width - lastLaidOutSize.width) > 0.5 || abs(s.height - lastLaidOutSize.height) > 0.5 {
+            lastLaidOutSize = s
+            onBoundsChanged?()
+        }
     }
 }
 
@@ -229,8 +236,11 @@ struct EditorLaneMetalView<Trigger: Equatable>: UIViewRepresentable {
 
     func makeUIView(context: Context) -> MTKView {
         let view = EditorLaneMTKView(frame: .zero, device: MetalContext.shared?.device)
-        view.onLayoutOrWindowChange = { [weak coordinator = context.coordinator] in
-            coordinator?.requestRedraw()
+        view.onWindowJoined = { [weak coordinator = context.coordinator] in
+            coordinator?.requestRedraw(force: true)
+        }
+        view.onBoundsChanged = { [weak coordinator = context.coordinator] in
+            coordinator?.requestRedraw(force: false)
         }
         view.colorPixelFormat = .bgra8Unorm
         view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
@@ -350,40 +360,48 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
             self.laneSize = laneSize
             self.spillL = spillL
             self.spillR = spillR
-            self.retryCount = 0
-            renderNow()
+            // 再生中かつ初回描画済みなら 120Hz CADisplayLink が直接描くため重複ドローしない
+            if hasRenderedFrame && state.viewport.isPlaying {
+                return
+            }
+            requestRedraw(force: !hasRenderedFrame)
         }
 
-        /// 条件が揃わず描けなかったときの再試行 (起動直後のレイアウト確定待ち)。1 フレームでも描けたら 0 に戻す
+        /// 初回起動直後のレイアウト確定待ち専用のリトライ管理 (初回コミット完了後は停止)
+        private var hasRenderedFrame = false
         private var retryCount = 0
         private var retryScheduled = false
         private var redrawQueued = false
+        private var lastDrawableSize: CGSize = .zero
 
         func renderNow() {
             guard let view = mtkView else { return }
             guard view.window != nil,
                   view.bounds.width > 1, view.bounds.height > 1,
                   laneSize.width > 1, laneSize.height > 1 else {
-                scheduleRetry()
+                if !hasRenderedFrame { scheduleRetry() }
                 return
             }
             view.draw()
         }
 
-        /// layoutSubviews / didMoveToWindow / drawableSize 変更の最中に直接 draw() しないよう、次のランループへ回して 1 回にまとめる
-        func requestRedraw() {
+        /// 同一ランループ内の複数回の再描画要求を 1 回にまとめる (重複 draw() による drawable 枯渇を防ぐ)
+        func requestRedraw(force: Bool) {
+            if !force && hasRenderedFrame && (state?.viewport.isPlaying ?? false) {
+                return
+            }
             guard !redrawQueued else { return }
             redrawQueued = true
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
                 self.redrawQueued = false
-                self.retryCount = 0
+                if !self.hasRenderedFrame { self.retryCount = 0 }
                 self.renderNow()
             }
         }
 
         private func scheduleRetry() {
-            guard mtkView != nil, !retryScheduled, retryCount < 90 else { return }
+            guard !hasRenderedFrame, mtkView != nil, !retryScheduled, retryCount < 60 else { return }
             retryScheduled = true
             retryCount += 1
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.016) { [weak self] in
@@ -394,8 +412,11 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
         }
 
         func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
-            // このタイミングでは drawableSize がまだ古い (0) ことがあり、直接 draw() すると currentDrawable が nil で黙って終わる
-            requestRedraw()
+            guard size.width > 1, size.height > 1 else { return }
+            if abs(size.width - lastDrawableSize.width) > 0.5 || abs(size.height - lastDrawableSize.height) > 0.5 {
+                lastDrawableSize = size
+                requestRedraw(force: !hasRenderedFrame)
+            }
         }
 
         func draw(in view: MTKView) {
@@ -403,15 +424,20 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
                   let st = state,
                   let arena = frameArena,
                   laneSize.width > 1, laneSize.height > 1,
-                  view.bounds.width > 1, view.bounds.height > 1 else { return }
+                  view.bounds.width > 1, view.bounds.height > 1,
+                  view.drawableSize.width > 1, view.drawableSize.height > 1 else {
+                if !hasRenderedFrame { scheduleRetry() }
+                return
+            }
 
-            guard inflightSem.wait(timeout: .now() + 0.05) == .success else { return }
+            // メインスレッドを長時間ブロックしない (GPU 3 フレーム埋まっていたらこのフレームはスキップ)
+            guard inflightSem.wait(timeout: .now() + 0.004) == .success else { return }
             var committed = false
             defer { if !committed { inflightSem.signal() } }
 
             guard let passDesc = view.currentRenderPassDescriptor,
                   let drawable = view.currentDrawable else {
-                scheduleRetry()
+                if !hasRenderedFrame { scheduleRetry() }
                 return
             }
             guard let cmdBuf = ctx.commandQueue.makeCommandBuffer(),
@@ -586,6 +612,7 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
             }
             cmdBuf.commit()
             committed = true
+            hasRenderedFrame = true
             retryCount = 0
 
             // テキストオーバーレイ同期 (変更があるときのみ CATextLayer 更新)

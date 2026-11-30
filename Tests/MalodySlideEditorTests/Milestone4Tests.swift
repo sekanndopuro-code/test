@@ -1,6 +1,8 @@
 import XCTest
+import UIKit
 import AVFoundation
 import Metal
+import MetalKit
 import simd
 @testable import MalodySlideEditor
 
@@ -342,15 +344,66 @@ final class Milestone4Tests: XCTestCase {
     // MARK: - 7. 音声経路変更フィルタ & GameAudio clockCommitted / dealloc 安全停止回帰テスト
 
     func testAudioRouteChangeFilterIgnoresSelfNotificationsAndDetectsHeadphones() {
-        // 自分の AudioSessionSetup.activate() で発火する通知は無視すること (再生停止・無音ループ防止)
+        // 自分の AudioSessionSetup.activate() で発火する同一ポート通知は無視すること (再生停止・無音ループ防止)
         XCTAssertFalse(AudioEngineHost.shouldRebuildForRouteChange(reasonRaw: AVAudioSession.RouteChangeReason.categoryChange.rawValue))
         XCTAssertFalse(AudioEngineHost.shouldRebuildForRouteChange(reasonRaw: AVAudioSession.RouteChangeReason.routeConfigurationChange.rawValue))
         XCTAssertFalse(AudioEngineHost.shouldRebuildForRouteChange(reasonRaw: AVAudioSession.RouteChangeReason.override.rawValue))
+
+        // コントロールセンター切替等で実際にポート構成が変わった場合は .override / .routeConfigurationChange でも再同期対象であること
+        XCTAssertTrue(AudioEngineHost.shouldRebuildForRouteChange(reasonRaw: AVAudioSession.RouteChangeReason.override.rawValue, routeChanged: true))
+        XCTAssertTrue(AudioEngineHost.shouldRebuildForRouteChange(reasonRaw: AVAudioSession.RouteChangeReason.routeConfigurationChange.rawValue, routeChanged: true))
 
         // イヤホン抜き差し等の実ハードウェア変更は必ず再構築・再同期対象であること
         XCTAssertTrue(AudioEngineHost.shouldRebuildForRouteChange(reasonRaw: AVAudioSession.RouteChangeReason.newDeviceAvailable.rawValue))
         XCTAssertTrue(AudioEngineHost.shouldRebuildForRouteChange(reasonRaw: AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue))
         XCTAssertTrue(AudioEngineHost.shouldRebuildForRouteChange(reasonRaw: nil))
+    }
+
+    @MainActor
+    func testGameAudioClockStartupShiftRebasingAndMTKViewBoundsGating() {
+        // 1) Bluetooth / イヤホン抜き差し直後に musicPlayerNode が予定より 150ms 遅れて開始した場合:
+        //    単発の applyAnchor は 50ms ガードで棄却しつつ、measuredStartShift -> rebaseAndApplyAnchor で
+        //    実開始時刻へ再基準化し、キー音予約時刻 renderHost が実再生位置と完全に一致すること
+        var clock = GameAudioClock(
+            sampleRate: 48_000,
+            baseFrame: 48_000,      // 1.000s
+            audioStartHost: 100.0,  // 予定開始時刻
+            rawOffset: 0.050,
+            outputLatency: 0.200,
+            rate: 1.0
+        )
+        // 実際には 100.150s から鳴り始め、100.250s 時点で 0.100s (4800 samples) 再生済み
+        let hostLR = 100.250
+        let sampleTime: Int64 = 4_800
+        XCTAssertFalse(clock.applyAnchor(hostLR: hostLR, sampleTime: sampleTime, nodeSampleRate: 48_000))
+        let shift = clock.measuredStartShift(hostLR: hostLR, sampleTime: sampleTime, nodeSampleRate: 48_000)
+        XCTAssertEqual(shift ?? 0, 0.150, accuracy: 1e-9)
+        XCTAssertTrue(clock.rebaseAndApplyAnchor(shiftSec: shift!, hostLR: hostLR, sampleTime: sampleTime, nodeSampleRate: 48_000))
+        XCTAssertTrue(clock.hasAnchor)
+        // 曲内 1.100s (= 譜面時刻 1.150s) のキー音予約時刻は実レンダリング時刻 100.250s と完全一致すること
+        XCTAssertEqual(clock.renderHost(atChartTime: 1.150), 100.250, accuracy: 1e-9)
+
+        // 2) EditorLaneMTKView.layoutSubviews() が同一サイズで何度呼ばれても再描画ストームを起こさないこと
+        let mtk = EditorLaneMTKView(frame: .zero, device: MetalContext.shared?.device)
+        var boundsChangeCount = 0
+        mtk.onBoundsChanged = { boundsChangeCount += 1 }
+        mtk.layoutSubviews() // サイズ 0 は無視
+        XCTAssertEqual(boundsChangeCount, 0)
+
+        mtk.frame = CGRect(x: 0, y: 0, width: 320, height: 640)
+        mtk.layoutSubviews() // 初回確定で 1 回発火
+        XCTAssertEqual(boundsChangeCount, 1)
+
+        // 同一サイズのまま layoutSubviews が連続で呼ばれても再発火しないこと (ガクつき防止)
+        for _ in 0..<20 {
+            mtk.layoutSubviews()
+        }
+        XCTAssertEqual(boundsChangeCount, 1)
+
+        // 実際にサイズが変わったときだけ再発火すること
+        mtk.frame = CGRect(x: 0, y: 0, width: 400, height: 640)
+        mtk.layoutSubviews()
+        XCTAssertEqual(boundsChangeCount, 2)
     }
 
     func testGameAudioClockCommittedEpochAndDeallocSafeShutdown() throws {

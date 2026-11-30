@@ -16,7 +16,9 @@ enum AudioSessionSetup {
         if s.category != .playback {
             try? s.setCategory(.playback)
         }
-        try? s.setPreferredIOBufferDuration(ioBufferSec)
+        if abs(s.preferredIOBufferDuration - ioBufferSec) > 0.0005 {
+            try? s.setPreferredIOBufferDuration(ioBufferSec)
+        }
         try? s.setActive(true)
     }
 }

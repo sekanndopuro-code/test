@@ -16,8 +16,8 @@ import os
 final class AudioEngineHost: @unchecked Sendable {
     static let shared = AudioEngineHost()
 
-    /// 同時に鳴らせるキー音のボイス数 (ラウンドロビン)
-    static let keySoundVoices = 16
+    /// 同時に鳴らせるキー音のボイス数 (空きボイス優先割り当て)
+    static let keySoundVoices = 24
     static let keySoundSampleRate: Double = 44100
 
     /// すべての AVAudioEngine / AVAudioPlayerNode 操作を実行する専用シリアルキュー
@@ -40,6 +40,12 @@ final class AudioEngineHost: @unchecked Sendable {
     /// `musicPlayerNode.stop()` やグラフ再構築が走るたびに増加するエポック (audioQueue 専用)。
     /// `GameAudio` が先読み済みバッファの有効性を厳密検証するために使用する。
     private(set) var musicEpoch: Int = 0
+    /// 最後にグラフ構築・フォーマット切替・エンジン起動を行った時刻 (自己発火の ConfigChange 抑止用)
+    private var lastEngineMutationHostTime: Double = 0
+    /// 最後に `engine.start()` を実行した時刻 (経路切替直後の安全リード時間算出用)
+    private var lastEngineStartHostTime: Double = 0
+    /// 現在の出力ポート構成シグネチャ (`portType:uid,...`)。実際の出力先変化の判定に使用する
+    private var lastOutputRouteSignature: String = ""
 
     private var musicVolumeValue: Float = 1.0
     private var keySoundVolumeValue: Float = 0.8
@@ -113,6 +119,11 @@ final class AudioEngineHost: @unchecked Sendable {
     /// 音楽プレイヤーノード (必ず audioQueue 上から参照すること)
     var musicPlayer: AVAudioPlayerNode { musicPlayerNode }
 
+    /// 直近 `seconds` 以内に `engine.start()` した直後かどうか (audioQueue 専用)
+    func wasEngineJustStartedOnQueue(within seconds: Double) -> Bool {
+        (CACurrentMediaTime() - lastEngineStartHostTime) < seconds
+    }
+
     /// 現在の音楽セッションの所有権を取得し、必要なら `musicPlayer` のフォーマットを切り替える
     @discardableResult
     func claimMusicOnQueue(token: UUID, format: AVAudioFormat) -> Bool {
@@ -142,35 +153,64 @@ final class AudioEngineHost: @unchecked Sendable {
         engine.isRunning
     }
 
+    /// 発音終了済みの空きボイスを優先して選ぶ (全ボイス使用中のみ最も早く終わるボイスを再利用)
+    private func pickKeySoundVoiceOnQueue(now: Double) -> Int {
+        let count = keySoundNodes.count
+        for offset in 0..<count {
+            let idx = (keySoundCursor + offset) % count
+            if keySoundPendingUntil[idx] <= now {
+                keySoundCursor = (idx + 1) % count
+                return idx
+            }
+        }
+        var bestIdx = keySoundCursor
+        var bestUntil = keySoundPendingUntil[bestIdx]
+        for i in 0..<count where keySoundPendingUntil[i] < bestUntil {
+            bestUntil = keySoundPendingUntil[i]
+            bestIdx = i
+        }
+        keySoundCursor = (bestIdx + 1) % count
+        return bestIdx
+    }
+
     /// キー音を即時再生 (または同一ボイス差し替え) する
     func playKeySoundNowOnQueue(buffer: AVAudioPCMBuffer, reuseVoice: Int?) -> Int? {
         guard ensureRunningOnQueue(), !keySoundNodes.isEmpty else { return nil }
+        let now = CACurrentMediaTime()
         let idx: Int
         if let v = reuseVoice, v >= 0, v < keySoundNodes.count {
             idx = v
         } else {
-            idx = keySoundCursor
-            keySoundCursor = (keySoundCursor + 1) % keySoundNodes.count
+            idx = pickKeySoundVoiceOnQueue(now: now)
+            if keySoundPendingUntil[idx] > now {
+                keySoundNodes[idx].stop()
+            }
         }
         let node = keySoundNodes[idx]
         if !node.isPlaying { node.play() }
         node.scheduleBuffer(buffer, at: nil, options: .interrupts, completionHandler: nil)
+        let dur = Double(buffer.frameLength) / max(1.0, buffer.format.sampleRate)
+        keySoundPendingUntil[idx] = now + dur + 0.02
         return idx
     }
 
-    /// キー音を指定ホスト時刻 (同一エンジンのレンダリング時刻) に先行予約する
+    /// キー音を指定ホスト時刻 (同一エンジンのレンダリング時刻) に先行予約する。
+    /// `musicPlayerNode` とまったく同じ `stop() -> scheduleBuffer(at: nil) -> play(at: hostTime)` 経路を使うことで、
+    /// 44.1kHz/48kHz 変換やイヤホン抜き差し後でも `AVAudioPlayerNode.scheduleBuffer(at: hostTime)` 特有のズレ・無音を根絶する。
     func scheduleKeySoundOnQueue(buffer: AVAudioPCMBuffer, atHostTime hostTimeSec: Double, bufferDuration: Double) {
         guard ensureRunningOnQueue(), !keySoundNodes.isEmpty else { return }
-        let idx = keySoundCursor
+        let now = CACurrentMediaTime()
+        let idx = pickKeySoundVoiceOnQueue(now: now)
         let node = keySoundNodes[idx]
-        keySoundCursor = (keySoundCursor + 1) % keySoundNodes.count
-        if !node.isPlaying { node.play() }
-        if hostTimeSec > CACurrentMediaTime() + 0.002 {
+        node.stop()
+        node.scheduleBuffer(buffer, at: nil, options: [], completionHandler: nil)
+        if hostTimeSec > now + 0.002 {
             let when = AVAudioTime(hostTime: AVAudioTime.hostTime(forSeconds: hostTimeSec))
-            node.scheduleBuffer(buffer, at: when, options: [], completionHandler: nil)
-            keySoundPendingUntil[idx] = max(keySoundPendingUntil[idx], hostTimeSec + bufferDuration + 0.01)
+            node.play(at: when)
+            keySoundPendingUntil[idx] = hostTimeSec + bufferDuration + 0.02
         } else {
-            node.scheduleBuffer(buffer, at: nil, options: .interrupts, completionHandler: nil)
+            node.play()
+            keySoundPendingUntil[idx] = now + bufferDuration + 0.02
         }
     }
 
@@ -190,6 +230,7 @@ final class AudioEngineHost: @unchecked Sendable {
     @discardableResult
     func ensureConfiguredOnQueue() -> Bool {
         if configured { return true }
+        lastEngineMutationHostTime = CACurrentMediaTime()
         AudioSessionSetup.activate()
         guard let ksFmt = AVAudioFormat(standardFormatWithSampleRate: Self.keySoundSampleRate, channels: 2) else {
             errorLock.withLock { $0 = "キー音フォーマットを作成できませんでした" }
@@ -219,6 +260,7 @@ final class AudioEngineHost: @unchecked Sendable {
         engine.mainMixerNode.outputVolume = 1.0
         musicMixer.outputVolume = musicVolumeValue
         keySoundMixer.outputVolume = keySoundVolumeValue
+        lastOutputRouteSignature = Self.currentOutputRouteSignature()
         configured = true
         return true
     }
@@ -231,6 +273,7 @@ final class AudioEngineHost: @unchecked Sendable {
            cur.isInterleaved == newFormat.isInterleaved {
             return
         }
+        lastEngineMutationHostTime = CACurrentMediaTime()
         let wasRunning = engine.isRunning
         if wasRunning {
             engine.stop()
@@ -243,6 +286,7 @@ final class AudioEngineHost: @unchecked Sendable {
     }
 
     private func rebuildGraphOnQueue(fullReset: Bool = false) {
+        lastEngineMutationHostTime = CACurrentMediaTime()
         engine.stop()
         musicPlayerNode.stop()
         musicEpoch &+= 1
@@ -253,15 +297,9 @@ final class AudioEngineHost: @unchecked Sendable {
         if fullReset {
             engine.reset()
         }
-        engine.disconnectNodeOutput(musicPlayerNode)
-        for node in keySoundNodes {
-            engine.disconnectNodeOutput(node)
-        }
-        engine.disconnectNodeOutput(musicMixer)
-        engine.disconnectNodeOutput(keySoundMixer)
-        engine.disconnectNodeOutput(engine.mainMixerNode)
-
-        engine.connect(engine.mainMixerNode, to: engine.outputNode, format: nil)
+        let out = engine.outputNode.outputFormat(forBus: 0)
+        let outFmt = (out.sampleRate > 0 && out.channelCount > 0) ? out : nil
+        engine.connect(engine.mainMixerNode, to: engine.outputNode, format: outFmt)
         engine.connect(musicMixer, to: engine.mainMixerNode, format: nil)
         engine.connect(keySoundMixer, to: engine.mainMixerNode, format: nil)
         if let mf = musicFormat {
@@ -275,12 +313,14 @@ final class AudioEngineHost: @unchecked Sendable {
         engine.mainMixerNode.outputVolume = 1.0
         musicMixer.outputVolume = musicVolumeValue
         keySoundMixer.outputVolume = keySoundVolumeValue
+        lastOutputRouteSignature = Self.currentOutputRouteSignature()
     }
 
     @discardableResult
     func ensureRunningOnQueue() -> Bool {
         guard ensureConfiguredOnQueue() else { return false }
         if needsRebuild || !engine.isRunning {
+            lastEngineMutationHostTime = CACurrentMediaTime()
             AudioSessionSetup.activate()
             if needsRebuild {
                 rebuildGraphOnQueue()
@@ -299,20 +339,28 @@ final class AudioEngineHost: @unchecked Sendable {
                     return false
                 }
             }
+            lastEngineStartHostTime = CACurrentMediaTime()
+            lastEngineMutationHostTime = lastEngineStartHostTime
+            lastOutputRouteSignature = Self.currentOutputRouteSignature()
             needsRebuild = false
             errorLock.withLock { $0 = "" }
-        }
-        for node in keySoundNodes where !node.isPlaying {
-            node.play()
         }
         return true
     }
 
     // MARK: - ルート変更・割り込み・メディアリセット監視 (1 箇所に一元化)
 
+    /// 現在の出力ポート構成シグネチャ (`portType:uid,...`)。
+    static func currentOutputRouteSignature() -> String {
+        AVAudioSession.sharedInstance().currentRoute.outputs
+            .map { "\($0.portType.rawValue):\($0.uid)" }
+            .joined(separator: ",")
+    }
+
     /// 自分の `AudioSessionSetup.activate()` で起きる非ハードウェア通知 (`.categoryChange` 等) を除外し、
-    /// イヤホン抜き差し等の実際の出力先変更かどうかを判定する。
-    static func shouldRebuildForRouteChange(reasonRaw: UInt?) -> Bool {
+    /// イヤホン抜き差しやコントロールセンターでの出力先切替など実際の出力先変更かどうかを判定する。
+    static func shouldRebuildForRouteChange(reasonRaw: UInt?, routeChanged: Bool = false) -> Bool {
+        if routeChanged { return true }
         guard let raw = reasonRaw, let reason = AVAudioSession.RouteChangeReason(rawValue: raw) else {
             return true
         }
@@ -337,22 +385,35 @@ final class AudioEngineHost: @unchecked Sendable {
             guard let self = self else { return }
             self.audioQueue.async { [weak self] in
                 guard let self = self else { return }
+                let now = CACurrentMediaTime()
+                let newSig = Self.currentOutputRouteSignature()
+                let routeChanged = !self.lastOutputRouteSignature.isEmpty && newSig != self.lastOutputRouteSignature
+                // 自分の rebuild / configure / activate 直後でエンジン稼働中かつ出力先不変なら無視 (再構築ループ防止)
+                if self.engine.isRunning && !routeChanged && (now - self.lastEngineMutationHostTime) < 0.5 {
+                    return
+                }
+                self.lastOutputRouteSignature = newSig
                 self.needsRebuild = true
                 self.musicEpoch &+= 1
+                self.cancelScheduledKeySoundsOnQueue()
+                self.notifyRouteOrConfigChanged()
             }
-            self.notifyRouteOrConfigChanged()
         })
 
         observers.append(nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil) { [weak self] note in
             guard let self = self else { return }
             let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
-            guard Self.shouldRebuildForRouteChange(reasonRaw: raw) else { return }
             self.audioQueue.async { [weak self] in
                 guard let self = self else { return }
+                let newSig = Self.currentOutputRouteSignature()
+                let routeChanged = !self.lastOutputRouteSignature.isEmpty && newSig != self.lastOutputRouteSignature
+                guard Self.shouldRebuildForRouteChange(reasonRaw: raw, routeChanged: routeChanged) else { return }
+                self.lastOutputRouteSignature = newSig
                 self.needsRebuild = true
                 self.musicEpoch &+= 1
+                self.cancelScheduledKeySoundsOnQueue()
+                self.notifyRouteOrConfigChanged()
             }
-            self.notifyRouteOrConfigChanged()
         })
 
         observers.append(nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: nil) { [weak self] _ in
@@ -363,8 +424,8 @@ final class AudioEngineHost: @unchecked Sendable {
                 if self.configured {
                     self.rebuildGraphOnQueue(fullReset: true)
                 }
+                self.notifyRouteOrConfigChanged()
             }
-            self.notifyRouteOrConfigChanged()
         })
 
         observers.append(nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: nil) { [weak self] note in

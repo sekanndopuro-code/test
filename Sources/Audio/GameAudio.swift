@@ -75,6 +75,25 @@ struct GameAudioClock: Sendable {
         hasAnchor = true
         return true
     }
+
+    /// `musicPlayerNode` の実再生位置 `(hostLR, sampleTime)` から推定される実開始時刻のズレ (秒: 実際 − 予定)。
+    /// 正の値なら、イヤホン切替・Bluetooth 起動待ち等で `musicPlayerNode` が予定より遅れて鳴り始めたことを示す。
+    func measuredStartShift(hostLR: Double, sampleTime: Int64, nodeSampleRate: Double) -> Double? {
+        guard sampleTime > 0, nodeSampleRate > 0 else { return nil }
+        let actualElapsedHost = Double(sampleTime) / nodeSampleRate
+        let expectedElapsedHost = hostLR - audioStartHost
+        return expectedElapsedHost - actualElapsedHost
+    }
+
+    /// 2 回連続のレンダリングコールバックで一致確認されたハードウェア起動遅延 (`shiftSec`) を反映し、
+    /// `audioStartHost` を実開始時刻へ補正した上でアンカーを確定する。
+    @discardableResult
+    mutating func rebaseAndApplyAnchor(shiftSec: Double, hostLR: Double, sampleTime: Int64, nodeSampleRate: Double) -> Bool {
+        guard shiftSec.isFinite, abs(shiftSec) < 2.0 else { return false }
+        audioStartHost += shiftSec
+        hasAnchor = false
+        return applyAnchor(hostLR: hostLR, sampleTime: sampleTime, nodeSampleRate: nodeSampleRate)
+    }
 }
 
 // MARK: - 音声再生セッション (AudioEngineHost.shared 上の非ブロッキング制御)
@@ -108,6 +127,10 @@ final class GameAudio: @unchecked Sendable {
     private var warmedRate: Double = 1.0
     private var warmedStretchSize: Int = 1024
     private var warmedEpoch: Int = -1
+    /// 起動直後の実開始ズレ (50ms 超) を 2 回連続のレンダリングコールバックで裏取りするための一時状態
+    private var pendingShiftGen: Int = -1
+    private var pendingShiftSampleTime: Int64 = -1
+    private var pendingShiftSec: Double = 0
 
     // スレッド間共有の軽量原子状態 (OSAllocatedUnfairLock)
     private struct SharedState: Sendable {
@@ -123,6 +146,8 @@ final class GameAudio: @unchecked Sendable {
         /// `begin()` の仮置き時計を `audioQueue` 上の実際の開始時刻で確定し終えたか。
         /// false の間にキー音を先行予約すると、コールド低速再生の下ごしらえ遅延分だけキー音が早く鳴ってしまう。
         var clockCommitted: Bool = false
+        /// ハードウェア実開始時刻へ時計を再基準化した回数 (エディタ側が先行予約済みキー音を即座に取り直すために参照)
+        var clockRevision: Int = 0
         var clock: GameAudioClock = GameAudioClock()
     }
 
@@ -145,6 +170,8 @@ final class GameAudio: @unchecked Sendable {
     var outputLatency: Double { stateLock.withLock { $0.clock.outputLatency } }
     /// 時計が実際の開始時刻で確定済みか (false の間はキー音の先行予約を控える)
     var isClockCommitted: Bool { stateLock.withLock { $0.clockCommitted } }
+    /// ハードウェア実開始時刻へ時計が再基準化されたリビジョン番号
+    var clockRevision: Int { stateLock.withLock { $0.clockRevision } }
 
     /// song: 展開済みの曲 (`SongPCM`)。エディタ再生もテストプレイも同じ `SongPCM` と `AudioEngineHost.shared` を共有する。
     init(song: SongPCM, host: AudioEngineHost = .shared) throws {
@@ -256,15 +283,17 @@ final class GameAudio: @unchecked Sendable {
 
             guard self.currentGeneration() == gen else { return }
 
-            // 50ms 先行予約に間に合っていればそのまま、コールド 0.1x 等で超過したら実時刻 + 15ms へ補正。
-            // さらに effectiveAudioStart が過去時刻になって player.play(at:) が遅延開始するのを防ぐ。
+            // 50ms 先行予約に間に合っていればそのまま、コールド 0.1x 等で超過したら実時刻 + リードへ補正。
+            // エンジン起動直後 (イヤホン抜き差し直後等) は CoreAudio の初回レンダリング到達余裕として 60ms 確保する。
             let now = Self.uptime()
-            let effectiveStartHost = (now < initialStartHost - 0.005) ? initialStartHost : (now + 0.015)
+            let minLead = self.host.wasEngineJustStartedOnQueue(within: 0.15) ? 0.060 : 0.015
+            let effectiveStartHost = (now < initialStartHost - 0.005) ? initialStartHost : (now + minLead)
             var effectiveAudioStart = effectiveStartHost + (Double(actualBaseFrame) / self.sr - m0) / desiredRate
-            let minAudioStart = now + 0.015
+            let minAudioStart = now + minLead
             if effectiveAudioStart < minAudioStart {
                 effectiveAudioStart = minAudioStart
             }
+            self.pendingShiftGen = -1
             let elapsedMs = (now - t0) * 1000.0
             let engineLabel = self.stateLock.withLock { st -> String in
                 guard st.generation == gen else { return st.stretchEngine }
@@ -405,6 +434,7 @@ final class GameAudio: @unchecked Sendable {
             guard let self = self else { return }
             self.warmedFrame = -1
             self.warmedEpoch = -1
+            self.pendingShiftGen = -1
             if self.currentGeneration() == gen {
                 self.queued = 0
                 self.eof = false
@@ -432,9 +462,12 @@ final class GameAudio: @unchecked Sendable {
     // MARK: - 時計読み取り & アンカー更新
 
     /// 毎フレーム 1 回呼ぶ。audioQueue 上で安全に `lastRenderTime` を読んでアンカーを更新する。
+    /// イヤホン抜き差しや Bluetooth 起動待ちで `musicPlayerNode` の実開始が 50ms 以上遅れた場合も、
+    /// 2 回連続のレンダリングコールバックで一致確認して `audioStartHost` を再基準化し、
+    /// `clockRevision` を進めてキー音側へ即座に同期を伝える。
     func refreshAnchor() {
         let (shouldProbe, gen) = stateLock.withLock { st -> (Bool, Int) in
-            guard st.running, !st.anchorProbeInFlight else { return (false, st.generation) }
+            guard st.running, st.clockCommitted, !st.anchorProbeInFlight else { return (false, st.generation) }
             st.anchorProbeInFlight = true
             return (true, st.generation)
         }
@@ -449,11 +482,39 @@ final class GameAudio: @unchecked Sendable {
                   self.host.isMusicOwnerOnQueue(self.token) else { return }
             let player = self.host.musicPlayer
             guard let lr = player.lastRenderTime, lr.isHostTimeValid, lr.isSampleTimeValid,
-                  let pt = player.playerTime(forNodeTime: lr), pt.isSampleTimeValid, pt.sampleTime >= 0 else { return }
+                  let pt = player.playerTime(forNodeTime: lr), pt.isSampleTimeValid, pt.sampleTime > 0 else { return }
             let hostLR = AVAudioTime.seconds(forHostTime: lr.hostTime)
-            self.stateLock.withLock { st in
-                guard st.generation == gen, st.running else { return }
-                st.clock.applyAnchor(hostLR: hostLR, sampleTime: pt.sampleTime, nodeSampleRate: pt.sampleRate)
+            let (applied, measuredShift, validHost) = self.stateLock.withLock { st -> (Bool, Double?, Bool) in
+                guard st.generation == gen, st.running else { return (true, nil, false) }
+                if st.clock.applyAnchor(hostLR: hostLR, sampleTime: pt.sampleTime, nodeSampleRate: pt.sampleRate) {
+                    return (true, nil, true)
+                }
+                let okHost = hostLR >= st.clock.audioStartHost - 0.05
+                let shift = okHost ? st.clock.measuredStartShift(hostLR: hostLR, sampleTime: pt.sampleTime, nodeSampleRate: pt.sampleRate) : nil
+                return (false, shift, okHost)
+            }
+            if applied {
+                self.pendingShiftGen = -1
+                return
+            }
+            guard validHost, let shift = measuredShift, shift > -0.5, shift < 1.8 else {
+                self.pendingShiftGen = -1
+                return
+            }
+            if self.pendingShiftGen == gen,
+               pt.sampleTime > self.pendingShiftSampleTime,
+               abs(shift - self.pendingShiftSec) < 0.015 {
+                self.pendingShiftGen = -1
+                self.stateLock.withLock { st in
+                    guard st.generation == gen, st.running else { return }
+                    if st.clock.rebaseAndApplyAnchor(shiftSec: shift, hostLR: hostLR, sampleTime: pt.sampleTime, nodeSampleRate: pt.sampleRate) {
+                        st.clockRevision &+= 1
+                    }
+                }
+            } else {
+                self.pendingShiftGen = gen
+                self.pendingShiftSampleTime = pt.sampleTime
+                self.pendingShiftSec = shift
             }
         }
     }
