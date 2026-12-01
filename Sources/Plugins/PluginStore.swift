@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import UIKit
+import CryptoKit
 
 // Adv. メニューに並ぶプラグインの一覧。
 //   ・内蔵プラグイン (BuiltinPlugins) は常に先頭に並ぶ
@@ -57,6 +58,51 @@ struct PluginItem: Identifiable {
     }
 }
 
+/// ユーザーのプラグインの検査結果 (PluginName など) の覚え書き。ファイルが変わっていなければ、起動のたびに Lua を動かさずに済む
+struct CachedPluginMeta: Codable, Equatable {
+    let byteCount: Int
+    let mtimeInterval: TimeInterval
+    let sha256Hex: String
+    let info: PluginInfo
+}
+
+enum PluginMetaCache {
+    /// Library/Caches の中 (システムが容量を空けるために消してもよい場所。消えても、検査し直すだけ)
+    static var fileURL: URL {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        return caches.appendingPathComponent("plugin_meta_cache_v1.json")
+    }
+
+    static func sha256Hex(of data: Data) -> String {
+        return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func mtime(of url: URL) -> TimeInterval {
+        let d = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        return d?.timeIntervalSince1970 ?? 0
+    }
+
+    static func load(from file: URL = fileURL) -> [String: CachedPluginMeta] {
+        guard let data = try? Data(contentsOf: file),
+              let dict = try? JSONDecoder().decode([String: CachedPluginMeta].self, from: data) else { return [:] }
+        return dict
+    }
+
+    static func save(_ dict: [String: CachedPluginMeta], to file: URL = fileURL) {
+        guard let data = try? JSONEncoder().encode(dict) else { return }
+        try? data.write(to: file, options: .atomic)
+    }
+
+    /// 覚え書きが、このファイルの今の中身と合っていれば、その検査結果を返す
+    /// (大きさと更新日時が同じ、または中身の SHA-256 が同じとき)
+    static func lookup(_ cache: [String: CachedPluginMeta], relPath: String, byteCount: Int, mtime: TimeInterval, data: Data) -> PluginInfo? {
+        guard let c = cache[relPath] else { return nil }
+        if c.byteCount == byteCount && c.mtimeInterval == mtime { return c.info }
+        if c.byteCount == byteCount && c.sha256Hex == sha256Hex(of: data) { return c.info }
+        return nil
+    }
+}
+
 final class PluginStore: ObservableObject {
     static let shared = PluginStore()
 
@@ -102,7 +148,7 @@ final class PluginStore: ObservableObject {
         var list: [PluginItem] = []
         for e in BuiltinPlugins.all {
             list.append(PluginItem(id: "builtin/" + e.fileName, fileName: e.fileName, source: e.source,
-                                   isBuiltin: true, baseDir: nil, relPath: "", info: nil))
+                                   isBuiltin: true, baseDir: nil, relPath: "", info: e.info))
         }
         list.append(contentsOf: PluginStore.loadUserItems())
         items = list
@@ -184,11 +230,14 @@ final class PluginStore: ObservableObject {
         }
         urls.sort { relPath(of: $0).localizedCaseInsensitiveCompare(relPath(of: $1)) == .orderedAscending }
         var out: [PluginItem] = []
+        let cache = PluginMetaCache.load()
         for url in urls {
             guard let data = try? Data(contentsOf: url), let src = decode(data) else { continue }
             let rel = relPath(of: url)
+            let cached = PluginMetaCache.lookup(cache, relPath: rel, byteCount: data.count,
+                                                mtime: PluginMetaCache.mtime(of: url), data: data)
             out.append(PluginItem(id: "user/" + rel, fileName: url.lastPathComponent, source: src, isBuiltin: false,
-                                  baseDir: url.deletingLastPathComponent(), relPath: rel, info: nil))
+                                  baseDir: url.deletingLastPathComponent(), relPath: rel, info: cached))
         }
         return out
     }
@@ -208,6 +257,26 @@ final class PluginStore: ObservableObject {
                     self.items[i].info = info
                 }
             }
+            self.saveMetaCache()
+        }
+    }
+
+    private static let metaCacheQueue = DispatchQueue(label: "msd.pluginMetaCache", qos: .utility)
+
+    /// ユーザーのプラグインの検査結果を、覚え書きに書き出す (別スレッド。ファイルの大きさ・更新日時・SHA-256 とセットで覚える)
+    private func saveMetaCache() {
+        let snapshot = items.filter { !$0.isBuiltin && $0.info != nil }.map { (rel: $0.relPath, info: $0.info!) }
+        PluginStore.metaCacheQueue.async {
+            var dict: [String: CachedPluginMeta] = [:]
+            for e in snapshot {
+                let url = PluginStore.directory.appendingPathComponent(e.rel)
+                guard let data = try? Data(contentsOf: url) else { continue }
+                dict[e.rel] = CachedPluginMeta(byteCount: data.count,
+                                               mtimeInterval: PluginMetaCache.mtime(of: url),
+                                               sha256Hex: PluginMetaCache.sha256Hex(of: data),
+                                               info: e.info)
+            }
+            PluginMetaCache.save(dict)
         }
     }
 
@@ -458,6 +527,7 @@ final class PluginStore: ObservableObject {
                 try? fm.removeItem(at: f)
             }
             self.sortUserItems()
+            self.saveMetaCache()
             completion(PluginStore.summary(added: added, failed: probs))
         }
     }
@@ -485,6 +555,7 @@ final class PluginStore: ObservableObject {
         let url = PluginStore.directory.appendingPathComponent(item.relPath)
         try? fm.removeItem(at: url)
         items.removeAll { $0.id == item.id }
+        saveMetaCache()
         // そのフォルダに .lua がもう無ければ、画像などごと消す (Plugins フォルダそのものは消さない)
         let folder = url.deletingLastPathComponent()
         let root = PluginStore.directory.standardizedFileURL.path

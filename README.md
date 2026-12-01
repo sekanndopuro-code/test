@@ -49,9 +49,11 @@
 | PluginFilePicker.swift | 「ファイル」アプリを開くピッカー (UIKit の `UIDocumentPickerViewController` を、いちばん手前の画面から直接出す。ファイルの複数選択 `present` と、フォルダを選ぶ `presentFolder`) と、「写真」アプリを開くピッカー (`PluginPhotoPicker` / `PHPickerViewController`。`ReadBytesSelect` の `'photo'`) |
 | PluginImagePreview.swift | **画像プレビューのダイアログ** (`Editor:ShowImagePreview`)。画像を 256 × (長さ × 分割数) に引き伸ばして白黒にした結果を、長さ / 分割数 / しきい値 / 反転 を変えながら見る画面 (`PluginImagePreviewCard`)。白黒化は `DecodeImage` と同じ関数 (`PluginImageTools`) |
 | PluginSession.swift | **操作型プラグイン (PluginType 2)** の実行 (`PluginSession`)、レーンの上に出す画像 (`PluginSprite`)、画像の読み込み (`PluginImageCache`) |
-| PluginBridge.swift | Lua → エディタの橋渡し。`Editor:〇〇()` の中身 (ノーツ・BPM・effect・スプライト・クリック位置) はここ |
-| LuaEngine.swift | JavaScriptCore の起動と Lua の実行 (別スレッド・停止可能) |
-| LuaEngineSource.swift | **自動生成**。Lua→JavaScript 変換器 + Lua 標準ライブラリ + `Editor` の定義 (JavaScript) を文字列で埋め込んだもの |
+| PluginBridge.swift | Lua → エディタの橋渡しの土台。Run() の間だけ使う**譜面のスナップショット** (`WorkingSnapshot`・`captureSnapshot` / `flushMain` / `discardSnapshot`)、ノーツのハンドル (Lua へ渡す 1, 2, 3… の番号)、ダイアログ・ピッカー、画像データの実体 (`BlobBuffer`)、ホールド / ウィップの一括追加 |
+| PluginBridge+Lua.swift | **`Editor:〇〇()` の中身** (ノーツ・BPM・effect・スプライト・クリック位置・ダイアログ・画像)。Lua のスタックから引数を読み、結果を積む。エラーは Swift の `throw` で返す |
+| LuaVM.swift | 公式 Lua 5.4 の VM (`lua_State`) を 1 つ持つ入れ物 (`LuaVM`)。`inspect` / `run` / `startSession` / `callEvent`。`Editor` に生やす関数の番号表 (`LuaMethod`) と、C から呼ばれる入口もここ |
+| LuaEngine.swift | プラグインの検査 (`inspect`)・実行 (`run`) の入口 (別スレッド・停止可能)・zip の解凍 |
+| CLua/ | **Lua 5.4 と Swift をつなぐ C 層**。`LuaCBridge.c` (longjmp 安全トランポリン・中断フック・Beat 計算・スプライトの表)、`LuaSandboxLibs.c` (安全な標準ライブラリ・`bit32` などの互換・画像データの不透明ハンドル `MLuaBlob`)、`module.modulemap` |
 | BuiltinPlugins.swift | 内蔵プラグイン 9 つ (`bm_ease` / `bm_img2hold` / `bm_select` (BetterMalody 用) と `quad_InOut` / `quad_OutIn` / `Join Slides (Fixed)` / `終点と始点を繋げる` / `折り返し敷` / `枝分かれ敷`) |
 | EditorState+Plugins.swift | プラグインの実行 (`runPlugin`) / 停止 (`stopPlugin`) と、Order ボタン (「順番に選択」) のタップ処理 (`orderTap`) |
 
@@ -324,16 +326,21 @@ EDIT の右ボタン列、**Remove の下・Adv. の上**に **Order** (①②) 
 選んだウィップの間に、2次のイージング (In / Out を交互) でウィップを敷き詰めるプラグイン。ウィップの数が多いと (数千個になる)、実行に何分も掛かっていた。
 - **遅かった理由**: 置くウィップ 1個につき `AddNote` → `SetNoteBeat` → `SetNoteX` → `SetNoteWidth` の 4回、Lua とメインスレッドのやり取りがあり、そのたびに譜面の配列が書き換わって画面が描き直されていた (ウィップが 5000 個なら 約 2万回)
 - **今は**: 置くウィップを全部決めてから、**1回のやり取りで一括して置く** (枝分かれ敷などの「一括」と同じ考え方)。選んだウィップの beat / x / 幅も、1個につき 1回だけ読む。**出来上がる譜面は以前と同じ** (beat・x・幅・個数・並び順・メッセージ。選んだウィップが 2〜60 個のランダムな譜面 112 通りで、以前の版と完全に一致することを確認している。ウィップ 100 個を選んだ例で、やり取りは 約 1万9千回 → 約 400 回)
-- **入口**: `PluginBridge.swift` の `bulkWipes` / `addWipesMain`。`bulkHoldsTag` と同じ「通り道」で、`Editor:GetUserInput(PluginBridge.bulkWipesTag, "整数部,分子,分母,x,幅,…")` (見出しが `@@MSE_ADD_WIPES@@` で始まるとき) は、ダイアログを出さずにウィップを一括で置く。1個ぶんは 5つの数 (beat は `[整数部, 分子, 分母]`、x は 0〜255、幅は 1〜255 に収める。beat が負なら 0 拍)。答えは `"ok <置いた数>"` で、5つずつに割り切れないなど読めない入力は、何も置かずに nil。**`LuaEngineSource.swift` (自動生成) は変えていない**ので、作り直しは要らない
+- **入口**: `PluginBridge+Lua.swift` の `bulkAnswer` / `PluginBridge.swift` の `addWipes`。新しい `Editor:AddWipesBulk({…})` を使うか、これまでどおり `bulkHoldsTag` と同じ「通り道」で、`Editor:GetUserInput(PluginBridge.bulkWipesTag, "整数部,分子,分母,x,幅,…")` (見出しが `@@MSE_ADD_WIPES@@` で始まるとき) は、ダイアログを出さずにウィップを一括で置く。1個ぶんは 5つの数 (beat は `[整数部, 分子, 分母]`、x は 0〜255、幅は 1〜255 に収める。beat が負なら 0 拍)。答えは `"ok <置いた数>"` で、5つずつに割り切れないなど読めない入力は、何も置かずに nil。どちらの呼び方も同じ結果になる
 - **本物の Malody V では**: `GetUserInput` が入力欄を出してしまうので、このエディタ独自の API (`Editor.GetOrderNotes`) があるときだけ一括で置く。無い環境や、一括が失敗したときは、従来どおり 1個ずつ置く (置く前に失敗するので、二重には置かれない)
 - Undo は、今までどおり 1回の実行 = 1回分
 
 ### 仕組み
-Swift Playgrounds のアプリには Lua 本体 (C 言語) を組み込めないため、**Lua → JavaScript の変換器と Lua 標準ライブラリを JavaScript で書き、iOS 標準の JavaScriptCore で動かしている** (`LuaEngineSource.swift`)。
-- 対応する Lua: 5.1〜5.3 の主要な文法 (クロージャ・可変長引数・多値・メタテーブル・`goto continue` など前方への goto・`//` とビット演算)、`string` (Lua パターン・`format`)、`table`、`math`、`os`、`bit32`、`pcall` / `error` など。**非対応**: coroutine、後ろ向きの goto、`require` / `dofile`、`io` のファイル操作。文字列は UTF-16 で扱うので、日本語の `#文字列` はバイト数ではなく文字数になる
-- 数値は 5.1/5.2 と同じく倍精度のみ (`3.0` は `3` と表示される)
-- プラグインごとにグローバル環境が別なので、プラグイン同士で変数が混ざらない。`Run()` のたびに最初から読み直す
-- `LuaEngineSource.swift` は自動生成のファイル。直すときは元の JavaScript (別フォルダ `lua-engine-src/`: ソース・テスト・`build.py`) を直して、`python3 build.py ../LuaEngineSource.swift` で作り直す
+**公式 C 版 Lua 5.4.9 (MIT) をそのままアプリに組み込んで動かしている**。Lua のソースはリポジトリに置かず、ビルドのたびに `scripts/fetch-lua.sh` が公式から取ってきて `Vendor/CLua/src` に展開する (`Vendor/` は `.gitignore`。Rubber Band と同じ運用)。iOS で使えない `loslib.c` (`system()` を呼ぶ) などは展開時に外し、代わりに `Sources/Plugins/CLua/LuaSandboxLibs.c` が安全な標準ライブラリを提供する。
+- **対応する Lua**: 5.4 の全文法 (整数 / 浮動小数・`//`・ビット演算・coroutine・`goto` など)。標準ライブラリは `string` / `table` / `math` / `utf8` / `coroutine` / `os` (`time` `clock` `date` `difftime` のみ) / `io` (`write` だけ。出力は Adv. の「出力」欄へ) / `bit32` (5.2 互換)。5.1 / 5.2 向けに書かれたプラグインのために、`unpack` `loadstring` `math.atan2` `math.pow` `math.log10` `table.getn` も残してある。**使えない**: `require` / `dofile` / `loadfile` / `io.open` / `os.execute`、バイナリチャンクの `load`
+- Lua 5.4 は整数と浮動小数を区別する (`3.0` は `3.0` と表示される・`string.format('%d', 2.5)` はエラー)。`GetNoteX` などが返す座標・個数は整数、`GetNoteTime` は浮動小数
+- プラグインごとに VM (グローバル環境) が別なので、プラグイン同士で変数が混ざらない。`Run()` のたびに最初から読み直す
+- **中断**: `lua_sethook` の命令カウントフックが、停止ボタン (C11 アトミックの旗) と期限 (操作型の 1 イベント = 2 秒) を見ている。`while true do end` も、`pcall` の中の無限ループも、coroutine の中も、すぐ止まる
+- **Swift とのやり取り**: `Editor:〇〇()` は、C の関数 (`LuaCBridge.c` のトランポリン) を経由して `PluginBridge+Lua.swift` に直接届く (JSON は使わない)。Lua のエラー (longjmp) は、Swift のフレームを抜けたあとで C 側が投げる
+- **譜面のスナップショット**: Run() の開始前に、譜面・選択・表示位置を丸ごと手元へ写し取り (`captureSnapshot`)、`Editor:〇〇()` はすべてそのコピーを読み書きする (メインスレッドとのやり取りは 0 回)。エディタへ書き戻す (`flushMain`) のは、**ダイアログを出す直前**と**正常終了 (.ok) のとき**だけで、Undo 1 回分・`chartChanged` 1 回。ダイアログを出す前にエラー / 中断で終わったときは、書き戻さずに捨てる (譜面を壊さず、余計な Undo も積まない)。操作型プラグインも、1 イベントごとに同じ流れ
+- **画像データ**: `ReadBytesSelect` が返すのは `MLuaBlob` (Swift が持つ画像データへの不透明ハンドル。Lua 側は 16 バイトだけ)。`#blob` / `blob:byte(i, j)` / `blob:sub(i, j)` / `blob:tostring()` と、`string.byte(blob, …)` / `string.sub(blob, …)` / `string.len(blob)` が使える。`ShowImagePreview` / `DecodeImage` は `MLuaBlob` と普通の文字列のどちらも受け取り、`DecodeImage` の戻り値は 1 ピクセル = 1 バイトの普通の Lua 文字列 (`string.byte(gray, i)` がそのまま動く)。Base64 は使わない
+- **内蔵プラグインの情報** (`PluginName` など) は `BuiltinPlugins.staticInfo` に静的に持っていて、起動のたびに Lua を動かして調べない (`.lua` を変えたら、ここも直す。`Milestone1Tests` が Lua の検査結果と突き合わせて、直し忘れを知らせる)。ユーザーのプラグインの検査結果は `Library/Caches/plugin_meta_cache_v1.json` に覚えておき、ファイルが変わっていなければ使い回す
+- **Swift Playgrounds では動かない**: Lua の C ソースが要るので、GitHub Actions (`build-ipa.yaml`) か、`bash scripts/fetch-lua.sh` と `xcodegen generate` を済ませた Xcode でビルドする
 
 ### Editor の API (APIリファレンス.txt との対応)
 `Editor:関数名(...)` の形で呼ぶ。ノーツは**番号** (1, 2, 3…。本物の Malody と同じく数値なので、`'m-' .. note .. 'grip'` のように文字列と連結できる)、`GetSelectNotes()` などの一覧は `.Length` と 0 始まりの添字 (`Notes[0]`)。拍は `{beat=, numor=, denom=}` の表。
@@ -342,7 +349,7 @@ Swift Playgrounds のアプリには Lua 本体 (C 言語) を組み込めない
 |---|---|
 | **実装済み (添付プラグインで使用・動作確認済み)** | `GetSelectNotes` `GetNoteTime` `GetNoteBeat` `GetNoteX` `GetNoteWidth` `GetNoteType` `GetNoteSlideBodyCount` `GetNoteSlideBodyBeat` `GetNoteSlideBodyX` `AddNote` `DeleteNote` `SetNoteBeat` `SetNoteX` `SetNoteWidth` `AddNoteSlideBody` `SetNoteSlideBodyX` `DeleteNoteSlideBody` `BeatAdd` `BeatMinus` `StartBatch` `FinishBatch` `ShowMessage` `ShowTip` |
 | **実装済み (操作型プラグイン GizaSlide で使用・動作確認済み)** | `GetClickX` `GetClickBeat` `GetClickBeatFree` `AddSprite` `RemoveModule` `FindModule` `MakeBeat` `GetNoteBeat(note, false)` (終点) |
-| **このエディタ独自 (本物の Malody V には無い)** | `GetOrderNotes` (Order ボタンで選んだ順のスライド) `ClearOrderNotes` (その順番をリセット) `GetNoteSlideBodyAll` (スライドの seg を全部、1回の往復で読む。戻り値は 1 始まりの平らな表で、`[整数部, 分子, 分母, x]` が seg の数だけ並び、`.Length` が seg の数) `ReplaceNoteSlideBody` (スライドの seg を、同じ形の平らな表で丸ごと置き換える。並べ替えない) `DeleteNotes` (ノーツの番号を並べた表を渡して、まとめて消す) `AppendNoteSlideBody` (seg を並べ替えず、足した順のまま末尾に足す。beat が行ったり来たりするバグスライド用) |
+| **このエディタ独自 (本物の Malody V には無い)** | `GetOrderNotes` (Order ボタンで選んだ順のスライド) `ClearOrderNotes` (その順番をリセット) `GetNoteSlideBodyAll` (スライドの seg を全部、1回の往復で読む。戻り値は 1 始まりの平らな表で、`[整数部, 分子, 分母, x]` が seg の数だけ並び、`.Length` が seg の数) `ReplaceNoteSlideBody` (スライドの seg を、同じ形の平らな表で丸ごと置き換える。並べ替えない) `DeleteNotes` (ノーツの番号を並べた表を渡して、まとめて消す) `AppendNoteSlideBody` (seg を並べ替えず、足した順のまま末尾に足す。beat が行ったり来たりするバグスライド用) `AddHoldsBulk(ompu, {頭tick, x, 長さtick, …})` (ホールドを一括で置く。置いた数を返す) `AddWipesBulk({整数部, 分子, 分母, x, 幅, …})` (ウィップを一括で置く。置いた数を返す。5 つずつに割り切れないときは何も置かずに nil) |
 | **実装済み (使い方は推測。実際のプラグインで確かめて調整)** | `GetCurrentTime` (ms) `GetSystemTime` `GetCurrentBeat` `GetCurrentDivide` `GetNoteCount` `GetNoteAt` `GetTimeCount` `GetTimeAt` `GetEffectCount` `GetEffectAt` `AddTime` `DeleteTime` `AddEffect` `DeleteEffect` `SelectNote` `SetGridLine` `SeekTo` `MakeBeat` `GetUserInput` |
 | **実装済み (BetterMalody 用の内蔵プラグインで使用。モックで動作確認)** | `GetUserOption` (題, 選択肢の表, コールバック。選んだ番号は 0 始まり。キャンセルではコールバックを呼ばない) `ReadBytesSelect` (題, コールバック, 取り込み元。取り込み元は省略可で `'file'` = 「ファイル」アプリ (既定) / `'photo'` = 「写真」アプリ (画像だけ)。1つ選ぶ。中身は 1文字 = 1バイトの文字列。キャンセルは nil) `DecodeImage` (画像を 幅×高さ の白黒に。1ピクセル = 1文字、上の行から。写真の向きは直す) `ChartInfo` (譜面の meta の値。mode など) `ClearSelection` / `AddEffect` は scroll・jump 以外の種類 (hs など) を未対応として通過 |
 | **このエディタ独自 (画像プレビュー)** | `ShowImagePreview` (題, 画像のバイト列, 長さ(拍), 分割数, しきい値, 反転(true/false), コールバック。画像のプレビュー画面を出して、「ホールドを作成」を押したときだけコールバックを `(長さ, 分割数, しきい値, 反転)` で呼ぶ。キャンセルでは呼ばない。本物の Malody V / BetterMalody には無いので、プラグイン側で `Editor.ShowImagePreview ~= nil` を調べて使う) |
@@ -355,7 +362,7 @@ Swift Playgrounds のアプリには Lua 本体 (C 言語) を組み込めない
 - スライドの seg の beat / x は、始点からの**相対値** (mc と同じ)。`DeleteNoteSlideBody(note)` は seg を全部消し、`DeleteNoteSlideBody(note, i)` は i 番目 (0 始まり) だけ消す
 - 拍の分母は約分して保存する。分母が 2^22 を超える拍や、極端に遠い拍は 1/1048576 拍に丸める。負の拍は 0 拍に直す
 - `SetNoteX` は 0〜255、`SetNoteWidth` は 1〜255 に収める
-- API を足す場所: ① `LuaEngineSource.swift` の元になっている JavaScript の `makeEditor` に `def('関数名', ...)` を足す → ② 譜面を触る処理が必要なら `PluginBridge.swift` の `handleMain` に `case "コマンド名"` を足す (JavaScript 側は `native('コマンド名', 引数…)` で呼ぶ) → ③ `LuaEngineSource.swift` を作り直す
+- API を足す場所: ① `LuaVM.swift` の `LuaMethod` に case と名前 (`all` の表) を足す → ② `PluginBridge+Lua.swift` の `execute` に `case` を足す (引数は `LuaArgs` で読み、結果は `mlua_push…` で積んで、返す値の個数を `return` する。エラーは `throw LuaArgError(message:)`)。譜面を触るときは `snap` (スナップショット) の上で行い、書き換えたら `touch()` を呼ぶ。Beat だけで済む計算は C (`LuaCBridge.c` の `mlua_register_beat_methods`) に足してもよい
 
 ## More メニュー: コピー / 範囲選択 / 変換
 コピー・反転・変換はすべて「選択状態のノーツ (赤いノーツ)」が対象。

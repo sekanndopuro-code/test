@@ -3,6 +3,8 @@
 # Generated/Info.plist を作り、テストおよび ipa ビルドを実行します。
 #
 # - Vendor/CRubberBand はリポジトリには置かず、Actions が Rubber Band v4.0.0 を取得して生成します。
+# - Vendor/CLua もリポジトリには置かず、scripts/fetch-lua.sh が公式 Lua 5.4.9 の C ソースを取得して展開します。
+#   Lua と Swift の橋渡し (C) は Sources/Plugins/CLua/ にあります。
 # - stb_vorbis は Sources/Audio/Vorbis/ に配置し、StbVorbisBridge.c / StbVorbisBridge.h で Swift と橋渡しします。
 
 name: MalodySlideEditor
@@ -31,12 +33,24 @@ targets:
           - "Audio/Vorbis/stb_vorbis.c"
           - "Audio/Vorbis/StbVorbisBridge.c"
           - "Audio/Vorbis/StbVorbisBridge.h"
+          - "Plugins/CLua"
       # stb_vorbis の橋渡し (C)。中で stb_vorbis.c を #include するので、stb_vorbis.c 自体は除外している。
       - path: Sources/Audio/Vorbis/StbVorbisBridge.c
         compilerFlags:
           - "-w"
       # Rubber Band 本体 (1 ファイル結合ビルド)
       - path: Vendor/CRubberBand/single/RubberBandSingle.cpp
+      # 公式 Lua 5.4.9 本体 (Actions / scripts/fetch-lua.sh が Vendor/CLua/src に展開する)
+      - path: Vendor/CLua/src
+        compilerFlags:
+          - "-w"
+      # Lua 5.4 と Swift の C 橋渡し層 (longjmp 安全トランポリン・中断フック・安全な標準ライブラリ・MLuaBlob)
+      - path: Sources/Plugins/CLua
+        excludes:
+          - "module.modulemap"
+          - "*.h"
+        compilerFlags:
+          - "-std=gnu11"
       # アプリアイコン (Actions が AppIcon-1024.png から生成)
       - path: Assets.xcassets
       # バンドルリソース (フォルダ参照としてサブディレクトリ構造を維持したまま .app に同梱)
@@ -117,16 +131,21 @@ targets:
         HEADER_SEARCH_PATHS:
           - "$(inherited)"
           - "$(SRCROOT)/Vendor/CRubberBand"
+          - "$(SRCROOT)/Vendor/CLua/src"
+          - "$(SRCROOT)/Sources/Plugins/CLua"
         OTHER_LDFLAGS:
           - "$(inherited)"
           - "-lc++"
         SWIFT_INCLUDE_PATHS:
           - "$(inherited)"
           - "$(SRCROOT)/Vendor/CRubberBand/include"
+          - "$(SRCROOT)/Sources/Plugins/CLua"
         OTHER_SWIFT_FLAGS:
           - "$(inherited)"
           - "-Xcc"
           - "-fmodule-map-file=$(SRCROOT)/Vendor/CRubberBand/include/module.modulemap"
+          - "-Xcc"
+          - "-fmodule-map-file=$(SRCROOT)/Sources/Plugins/CLua/module.modulemap"
         SWIFT_ENABLE_EXPLICIT_MODULES: "NO"
 
         # --- stb_vorbis (C) ---
@@ -148,8 +167,11 @@ targets:
         SWIFT_INCLUDE_PATHS:
           - "$(inherited)"
           - "$(SRCROOT)/Vendor/CRubberBand/include"
+          - "$(SRCROOT)/Sources/Plugins/CLua"
         OTHER_SWIFT_FLAGS:
           - "$(inherited)"
           - "-Xcc"
           - "-fmodule-map-file=$(SRCROOT)/Vendor/CRubberBand/include/module.modulemap"
+          - "-Xcc"
+          - "-fmodule-map-file=$(SRCROOT)/Sources/Plugins/CLua/module.modulemap"
         SWIFT_ENABLE_EXPLICIT_MODULES: "NO"

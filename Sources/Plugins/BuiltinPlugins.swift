@@ -3,7 +3,7 @@ import Foundation
 // アプリに内蔵する Lua プラグイン (Adv. メニューの先頭に並ぶ)。
 // 実体は Resources/Plugins/*.lua にバンドルリソースとして同梱し、
 // 重複する共通ヘルパーは Resources/Plugins/_common/*.lua に切り出して
-// `-- @include _common/<file>` で展開する (現行エンジンは require() 未対応のため)。
+// `-- @include _common/<file>` で展開する (プラグインの実行環境では require() を使えないため)。
 
 enum BuiltinPlugins {
     private final class BundleToken {}
@@ -11,7 +11,26 @@ enum BuiltinPlugins {
     struct Entry {
         let fileName: String
         let source: String
+        /// PluginName などの静的な情報。内蔵プラグインは中身が決まっているので、起動のたびに Lua を動かして調べない。
+        /// (.lua を変えたのにここを直し忘れても、Milestone1Tests が Lua の検査結果と突き合わせて知らせる)
+        let info: PluginInfo
     }
+
+    private static func meta(_ name: String, mode: Int?, require: String) -> PluginInfo {
+        return PluginInfo(name: name, mode: mode, type: 0, require: require, hasRun: true, hasTool: false, icon: "", error: "")
+    }
+
+    static let staticInfo: [String: PluginInfo] = [
+        "quad_InOut.lua": meta("quad_InOut", mode: 7, require: "5.2.6"),
+        "quad_OutIn.lua": meta("quad_OutIn", mode: 7, require: "5.2.6"),
+        "join_slides_fixed.lua": meta("Join Slides (Fixed)", mode: 7, require: "6.4.2"),
+        "join_end_to_start.lua": meta("終点と始点を繋げる", mode: 7, require: ""),
+        "fold_join.lua": meta("折り返し敷", mode: 7, require: ""),
+        "branch_join.lua": meta("枝分かれ敷", mode: 7, require: "6.4.2"),
+        "bm_ease.lua": meta("BM Ease effects", mode: nil, require: "5.0.1"),
+        "bm_img2hold.lua": meta("BM Image to holds (img2hold)", mode: nil, require: "5.0.1"),
+        "bm_select.lua": meta("BM Select by filter", mode: nil, require: "5.0.1"),
+    ]
 
     /// Adv. メニューでの表示順 (固定)
     static let orderedFileNames: [String] = [
@@ -34,7 +53,8 @@ enum BuiltinPlugins {
         result.reserveCapacity(orderedFileNames.count)
         for fileName in orderedFileNames {
             guard let source = loadPluginSource(fileName: fileName, from: bundle) else { continue }
-            result.append(Entry(fileName: fileName, source: source))
+            guard let info = staticInfo[fileName] else { continue }
+            result.append(Entry(fileName: fileName, source: source, info: info))
         }
         return result
     }

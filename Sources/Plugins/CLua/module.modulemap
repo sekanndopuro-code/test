@@ -1,0 +1,4 @@
+module CLua {
+    header "LuaCBridge.h"
+    export *
+}

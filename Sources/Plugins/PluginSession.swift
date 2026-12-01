@@ -1,6 +1,5 @@
 import SwiftUI
 import UIKit
-import JavaScriptCore
 
 // 操作型プラグイン (PluginType = 2。例: GizaSlide) の実行。
 //   ・Run() を1回実行する型と違って、Adv. メニューで押すと「アクティブ」になり、もう一度押す (または別のツールを選ぶ) まで動き続ける
@@ -74,8 +73,7 @@ final class PluginSession {
     let item: PluginItem
     let bridge: PluginBridge
     private weak var state: EditorState?
-    private var ctx: JSContext?
-    private let box = ExceptionBox()
+    private var vm: LuaVM?
     private var lastError = ""
 
     init(item: PluginItem, state: EditorState) {
@@ -86,43 +84,43 @@ final class PluginSession {
 
     /// プラグインを読み込んで、OnActive を呼ぶ。読み込めなければ false
     func start() -> Bool {
-        guard let c = LuaEngine.makeContext(bridge: bridge, box: box) else {
-            report("JavaScript エンジンを起動できませんでした")
+        let machine = LuaVM(bridge: bridge)
+        bridge.captureSnapshot()
+        let r = machine.startSession(source: item.source, chunkName: item.fileName, timeout: 3.0)
+        switch r {
+        case .ok:
+            bridge.flushMain()
+        case .aborted:
+            bridge.discardSnapshot()
+            report("読み込みに時間が掛かりすぎたので止めました")
+            return false
+        case .failed(let msg):
+            bridge.discardSnapshot()
+            report(msg.isEmpty ? "プラグインを読み込めませんでした" : msg)
             return false
         }
-        ctx = c
-        bridge.setDeadline(Date().addingTimeInterval(3.0))
-        let res = c.objectForKeyedSubscript("LuaHost")?.objectForKeyedSubscript("start")?
-            .call(withArguments: [item.source, item.fileName])
-        bridge.setDeadline(nil)
-        let r = parse(res)
-        if !r.ok {
-            report(r.error.isEmpty ? "プラグインを読み込めませんでした" : r.error)
-            ctx = nil
-            return false
-        }
+        vm = machine
         call("OnActive")
         return true
     }
 
     /// イベントを1つ呼ぶ (OnClick / OnDragStart / OnDragMove / OnDragEnd / OnActive / OnDeactive)。プラグインに無いイベントは何もしない
     func call(_ name: String) {
-        guard let c = ctx else { return }
-        box.text = ""
-        bridge.setDeadline(Date().addingTimeInterval(2.0))
-        let res = c.objectForKeyedSubscript("LuaHost")?.objectForKeyedSubscript("call")?.call(withArguments: [name])
-        bridge.setDeadline(nil)
-        bridge.flushMain()                                     // 書き換えを画面に反映する (1イベント = 1回)
-        let r = parse(res)
-        if r.ok {
+        guard let machine = vm else { return }
+        bridge.captureSnapshot()                               // 譜面の作業コピーを写し取って、その上でイベントを動かす
+        let r = machine.callEvent(name, timeout: 2.0)
+        switch r.result {
+        case .ok:
+            bridge.flushMain()                                 // 書き換えを画面に反映する (1イベント = 1回)
             lastError = ""
-            return
-        }
-        if name == "OnDeactive" { return }                      // 終わるときのエラーは、気にしない
-        if r.aborted {
+        case .aborted:
+            bridge.discardSnapshot()
+            if name == "OnDeactive" { return }
             report(name + " に時間が掛かりすぎたので止めました")
-        } else {
-            report(name + ": " + r.error)
+        case .failed(let msg):
+            bridge.discardSnapshot()
+            if name == "OnDeactive" { return }                  // 終わるときのエラーは、気にしない
+            report(name + ": " + msg)
         }
     }
 
@@ -130,7 +128,7 @@ final class PluginSession {
     func stop() {
         call("OnDeactive")
         bridge.cancel.cancel()
-        ctx = nil
+        vm = nil
     }
 
     /// 触れている位置 (レーン上) を、プラグインの GetClickX / GetClickBeat / GetClickBeatFree に渡す
@@ -138,18 +136,6 @@ final class PluginSession {
         let x = max(0.0, min(255.0, g.xOf(p.x)))
         let free = max(0.0, g.beatOf(p.y))
         bridge.setClick(x: x, snapped: st.snapBeat(free), free: free)
-    }
-
-    private func parse(_ v: JSValue?) -> (ok: Bool, called: Bool, aborted: Bool, error: String) {
-        guard let s = v?.toString(),
-              let data = s.data(using: .utf8),
-              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            return (false, false, false, box.text.isEmpty ? "実行結果を読み取れませんでした" : box.text)
-        }
-        return ((obj["ok"] as? Bool) ?? false,
-                (obj["called"] as? Bool) ?? false,
-                (obj["aborted"] as? Bool) ?? false,
-                (obj["error"] as? String) ?? "")
     }
 
     /// エラーを画面に出す (同じメッセージが続けて出るときは、1回だけ)

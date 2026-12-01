@@ -42,6 +42,10 @@ jobs:
           cp /tmp/rb/rubberband/rubberband-c.h "$D/include/rubberband-c.h"
           printf 'module CRubberBand {\n    header "rubberband-c.h"\n    export *\n}\n' > "$D/include/module.modulemap"
 
+      # 公式 Lua 5.4.9 (MIT) の C ソースを取得して Vendor/CLua/src に展開する (iOS で使えないファイルは除外される)。
+      - name: Lua 5.4.9 を取り込む
+        run: bash scripts/fetch-lua.sh
+
       # リポジトリ直下の AppIcon-1024.png から、アイコン用のアセットカタログを作る。
       - name: アプリアイコンを用意する
         run: |

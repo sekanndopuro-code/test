@@ -78,6 +78,7 @@ final class Milestone1BundleAndAssetTests: XCTestCase {
             XCTAssertTrue(info.error.isEmpty, "\(entry.fileName) にエラーがある: \(info.error)")
             XCTAssertFalse(info.name.isEmpty, "\(entry.fileName) の PluginName が取得できること")
             XCTAssertTrue(info.hasRun || info.hasTool, "\(entry.fileName) が実行可能であること")
+            XCTAssertEqual(entry.info, info, "\(entry.fileName) の静的 PluginInfo が Lua 5.4 inspect 結果と一致すること")
         }
     }
 
