@@ -618,7 +618,8 @@ final class GameAudio: @unchecked Sendable {
             if st.running && !st.clockCommitted {
                 return st.pendingChartTime
             }
-            return st.clock.chartTime(atUptime: h)
+            let t = st.clock.chartTime(atUptime: h)
+            return st.running ? max(st.pendingChartTime, t) : t
         }
     }
 

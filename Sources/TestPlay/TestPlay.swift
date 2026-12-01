@@ -65,12 +65,13 @@ struct GameRepresentable: UIViewRepresentable {
     let audio: GameAudio?
     let session: GameSession
     var startAt: Double = 0
+    var skipBeforeMs: Int? = nil
     var background: UIImage? = nil
     var bgDim: Double = 0.7
 
     func makeUIView(context: Context) -> GameView {
         GameView(chart: chart, audio: audio, session: session, startAt: startAt,
-                 background: background, bgDim: bgDim)
+                 skipBeforeMs: skipBeforeMs, background: background, bgDim: bgDim)
     }
     func updateUIView(_ uiView: GameView, context: Context) {}
 }
@@ -189,7 +190,8 @@ struct TestPlayLaunch: Identifiable {
     let id = UUID()
     let chart: MalodyChart
     let audio: GameAudio?
-    let startSec: Double          // 譜面時間(秒)。エディタの現在位置
+    let startSec: Double              // 再生開始する譜面時刻 (秒)
+    var skipBeforeMs: Int? = nil      // nil = 曲の最初から (全ノーツ有効) / 非nil = 途中から (これ未満をスキップ)
     var background: UIImage? = nil    // エディタの背景画像 (プレイ画面にも敷く)
     var bgDim: Double = 0.7           // その上に重ねる黒の濃さ (エディタの SETTING と同じ値)
     var touchEffect: Bool = false     // エディタの「タッチエフェクト」のチェック (プレイ中に指の位置へ出す)
@@ -204,7 +206,8 @@ struct TestPlayScreen: View {
     var body: some View {
         ZStack(alignment: .topLeading) {
             Color.black.ignoresSafeArea()
-            GameRepresentable(chart: launch.chart, audio: launch.audio, session: session, startAt: launch.startSec,
+            GameRepresentable(chart: launch.chart, audio: launch.audio, session: session,
+                              startAt: launch.startSec, skipBeforeMs: launch.skipBeforeMs,
                               background: launch.background, bgDim: launch.bgDim)
                 .ignoresSafeArea()
             if session.paused {

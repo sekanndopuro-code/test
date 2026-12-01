@@ -289,4 +289,118 @@ final class SlideCoreTests: XCTestCase {
         engine.touchMoved(id: 1, x: 195, now: 520)
         XCTAssertTrue(engine.isTouchCovering(wipe))
     }
+
+    func testMidSlideStartInitializesAndAutoPlaysWithoutMiss() {
+        var raw = SlideRawChart()
+        raw.times = [SlideRawChart.Time(beat: SlideBeat(0), bpm: 120)]
+        // 1000ms〜3000ms のスライド (beat 2 〜 beat 6)
+        raw.notes = [
+            SlideRawChart.Note(
+                beat: SlideBeat(2), x: 100, w: 48, type: nil,
+                segs: [SlideRawChart.Seg(beat: SlideBeat(4), x: 40)]
+            )
+        ]
+        guard let chart = SlideChart(raw: raw) else {
+            XCTFail("SlideChart initialization failed")
+            return
+        }
+        let slideNote = chart.notes[0]
+        XCTAssertEqual(slideNote.startMs, 1000)
+        XCTAssertEqual(slideNote.endMs, 3000)
+
+        // 途中開始 (1800ms): スキップされず、頭のみ処理済み (0x1)・未完了・cutP == pNow(1800)
+        let engine = SlideEngine(chart: chart, startAtMs: 1800)
+        XCTAssertFalse(slideNote.skipped)
+        XCTAssertTrue(slideNote.judged)
+        XCTAssertEqual(slideNote.state, 0x1)
+        XCTAssertFalse(slideNote.completed)
+        XCTAssertEqual(slideNote.cutP, chart.pNow(1800.0), accuracy: 1e-9)
+
+        // オートプレイで 1800ms -> 3200ms 進行: MISS なしで 1900ms 以降のティックが加算され完了すること
+        engine.setAutoPlay(true)
+        var t = 1800.0
+        while t <= 3200.0 {
+            engine.update(now: t)
+            t += 8.0
+        }
+        XCTAssertEqual(engine.score.n1, 0, "途中開始スライドで MISS が発生しないこと")
+        XCTAssertGreaterThan(engine.score.combo, 0, "1900ms 以降のティックが加算されること")
+        XCTAssertTrue(slideNote.completed, "3000ms 通過で完了すること")
+
+        // 終点以前 (startAtMs: 3000) ではスキップかつ完了になること
+        engine.reset(startAtMs: 3000)
+        XCTAssertTrue(slideNote.skipped)
+        XCTAssertTrue(slideNote.completed)
+    }
+
+    func testDrawXAndTrajectoryXSaturateClampSymmetry() {
+        // 左端オーバーフロー: x = 32, segX = -68 -> -36 => 0 にクランプ (220 にラップしない)
+        let leftSlide = SlideNote(
+            flags: SlideNote.flagSlide, x: 32, w: 40, startMs: 1000, endMs: 2000,
+            segRel: [1000], segX: [-68]
+        )
+        XCTAssertEqual(leftSlide.drawX(segIndex: 0), 0)
+        XCTAssertEqual(leftSlide.trajectoryX(2000), 0)
+        XCTAssertEqual(leftSlide.trajectoryX(2500), 0)
+
+        // 右端オーバーフロー: x = 223, segX = +68 -> 291 => 255 にクランプ (35 にラップしない)
+        let rightSlide = SlideNote(
+            flags: SlideNote.flagSlide, x: 223, w: 40, startMs: 1000, endMs: 2000,
+            segRel: [1000], segX: [68]
+        )
+        XCTAssertEqual(rightSlide.drawX(segIndex: 0), 255)
+        XCTAssertEqual(rightSlide.trajectoryX(2000), 255)
+        XCTAssertEqual(rightSlide.trajectoryX(2500), 255)
+    }
+
+    func testLongSlideSegCumLen32PrecisionAndQuantization() {
+        let basePlaneScale = 1080.0 / 632.5
+
+        // 1) 通常スライド (scroll = 1.0): Float32 累積長と Double 理論値の差が 0.01 未満
+        var normalRaw = SlideRawChart()
+        normalRaw.times = [SlideRawChart.Time(beat: SlideBeat(0), bpm: 120)]
+        normalRaw.notes = [
+            SlideRawChart.Note(
+                beat: SlideBeat(1), x: 80, w: 40, type: nil,
+                segs: [
+                    SlideRawChart.Seg(beat: SlideBeat(1), x: 20),
+                    SlideRawChart.Seg(beat: SlideBeat(2), x: -20)
+                ]
+            )
+        ]
+        guard let normalChart = SlideChart(raw: normalRaw) else {
+            XCTFail("Normal SlideChart initialization failed")
+            return
+        }
+        let normalNote = normalChart.notes[0]
+        XCTAssertEqual(normalNote.segCumLen32.count, normalNote.segP.count)
+        for i in 0..<normalNote.segP.count {
+            let expected = (normalNote.segP[i] - normalNote.pStart) * basePlaneScale
+            XCTAssertEqual(Double(normalNote.segCumLen32[i]), expected, accuracy: 0.01)
+        }
+
+        // 2) 大 scroll 区間後の微小 seg: Float32 の ULP に量子化されて隣接要素が同一値に潰れること
+        var gimmickRaw = SlideRawChart()
+        gimmickRaw.times = [SlideRawChart.Time(beat: SlideBeat(0), bpm: 120)]
+        gimmickRaw.effects = [
+            SlideRawChart.Effect(beat: SlideBeat(0), scroll: 1_000_000.0, jump: nil),
+            SlideRawChart.Effect(beat: SlideBeat(1), scroll: 1.0, jump: nil)
+        ]
+        gimmickRaw.notes = [
+            SlideRawChart.Note(
+                beat: SlideBeat(0), x: 100, w: 40, type: nil,
+                segs: [
+                    SlideRawChart.Seg(beat: SlideBeat(1), x: 20),
+                    SlideRawChart.Seg(beat: SlideBeat(1, 1, 32), x: 60)
+                ]
+            )
+        ]
+        guard let gimmickChart = SlideChart(raw: gimmickRaw) else {
+            XCTFail("Gimmick SlideChart initialization failed")
+            return
+        }
+        let gimmickNote = gimmickChart.notes[0]
+        XCTAssertGreaterThan(gimmickNote.segP[1], gimmickNote.segP[0], "Double P 空間では微小 seg が進んでいること")
+        XCTAssertEqual(gimmickNote.segCumLen32[0], gimmickNote.segCumLen32[1], "大 scroll 後の微小 seg が Float32 ULP で同一値に量子化されること")
+    }
 }

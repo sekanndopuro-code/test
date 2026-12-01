@@ -11,6 +11,7 @@ final class OverlayState {
     var popup: EditPopup = .none
     var sidePanel: SidePanel? = nil
     var showGridDialog: Bool = false
+    var showTestDialog: Bool = false
     var uiAdjustMode: Bool = false
     var toast: String? = nil
     var reviewNoticeTick: Int = 0

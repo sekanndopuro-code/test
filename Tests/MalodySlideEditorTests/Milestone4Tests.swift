@@ -57,7 +57,7 @@ final class Milestone4Tests: XCTestCase {
         if tAbs < note.startMs { return note.x }
         if tAbs > note.endMs {
             guard let last = note.segX.last else { return note.x }
-            return (note.x + (last & 0xFF)) & 0xFF
+            return min(max(note.x + last, 0), 255)
         }
         let rel = tAbs - note.startMs
         var i = 0
@@ -67,14 +67,14 @@ final class Milestone4Tests: XCTestCase {
         }
         if i >= note.segRel.count { return note.x }
         let rel0 = i == 0 ? 0 : note.segRel[i - 1]
-        let x0 = i == 0 ? note.x : note.x + note.segX[i - 1]
+        let x0 = i == 0 ? note.x : min(max(note.x + note.segX[i - 1], 0), 255)
         let rel1 = note.segRel[i]
-        let x1 = note.x + note.segX[i]
+        let x1 = min(max(note.x + note.segX[i], 0), 255)
         let r = Float(rel - rel0) / Float(rel1 - rel0)
         let v = Double(x0).addingProduct(Double(x1 - x0), Double(r))
         if v.isNaN || v <= 0 { return 0 }
-        if v >= 4294967295 { return 0xFF }
-        return Int(v.rounded(.toNearestOrAwayFromZero)) & 0xFF
+        if v >= 255 { return 255 }
+        return Int(v.rounded(.toNearestOrAwayFromZero))
     }
 
     // MARK: - 1. SlideNote.trajectoryX O(log N) 等価性テスト (単調 & 逆行カオス)
@@ -647,5 +647,33 @@ final class Milestone4Tests: XCTestCase {
             let errSec = abs(Double(peakIdx) - expectedOutFrame) / sr
             XCTAssertLessThan(errSec, 0.030, "rate=\(rate) sharp=\(sharp) の再シーク後出力位置誤差が 30ms 未満であること (実測 \(errSec * 1000)ms)")
         }
+    }
+
+    // MARK: - Test Start Dialog & Launch Mode Branching (追加要件 F)
+
+    func testOpenTestPlayDialogAndStartModeBranching() {
+        let emptyState = makeEditorState(notes: [])
+        emptyState.openTestPlayDialog()
+        XCTAssertFalse(emptyState.showTestDialog, "ノーツが空のときはダイアログを開かないこと")
+
+        let state = makeEditorState(notes: [
+            Note(beat: Beat(2, 0, 1), x: 100, w: 48),
+            Note(beat: Beat(6, 0, 1), x: 140, w: 48)
+        ])
+        state.openTestPlayDialog()
+        XCTAssertTrue(state.showTestDialog, "テストボタン押下で選択ダイアログが開くこと")
+
+        // 1) 曲の最初からテストする
+        state.startTestPlay(fromBeginning: true)
+        XCTAssertFalse(state.showTestDialog)
+        XCTAssertNotNil(state.testLaunch)
+        XCTAssertNil(state.testLaunch?.skipBeforeMs, "曲の最初からモードでは skipBeforeMs が nil であること")
+
+        // 2) この位置からテストする (BPM 120 で viewBeat = 4.0 -> 2000ms)
+        state.testLaunch = nil
+        state.viewport.viewBeat = 4.0
+        state.startTestPlay(fromBeginning: false)
+        XCTAssertFalse(state.showTestDialog)
+        XCTAssertEqual(state.testLaunch?.skipBeforeMs, 2000, "BPM 120 の 4.0 拍から開始したとき skipBeforeMs == 2000 であること")
     }
 }

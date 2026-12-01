@@ -102,6 +102,8 @@ final class SlideNote {
     var pStart = 0.0
     var pEnd = 0.0
     var segP: [Double] = []         // 各 seg 点の P (絶対)
+    var segCumLen32: [Float] = []   // 始点 pStart から各 seg 点までの累積平面長 ((p - pStart) * 1080 / 632.5 を Float32 化)
+    var maxAbsCumLen32: Float = 0   // |segCumLen32| の最大値 (二分探索の ULP マージン計算用)
     var pMonotone = true            // pStart → seg の P が増え続ける (描く範囲を二分探索できる)
     var judgedSeg: [Bool] = []      // seg ごと: 触れる判定が追う経路の区間か (false = 戻る区間・同じ時刻の区間。見た目だけで、保持しても消費されない)
     var hasDecor = false            // 見た目だけの区間が、高さを持って 1 つでもある
@@ -184,19 +186,17 @@ final class SlideNote {
         resetSamples()
     }
 
-    /// seg の絶対 x を描画するときの値 (§10.1: 各点で先に byte 化してから float 化)
+    /// seg の絶対 x を描画するときの値 (0...255 に飽和クランプ)
     func drawX(segIndex i: Int) -> Int {
-        (x + (segX[i] & 0xFF)) & 0xFF
+        min(max(x + segX[i], 0), 255)
     }
 
     /// 軌跡 X(t) (§4.2 / 付録 B.5)。tAbs は絶対 ms (整数)。
-    /// `prefixMaxSegRel` 上の二分探索 (lower_bound) で O(log M) に高速化しつつ、
-    /// 非単調・逆行 segRel を含む全スライドで先頭からの線形探索とビット完全一致する。
     func trajectoryX(_ tAbs: Int) -> Int {
         if tAbs < startMs { return x }
         if tAbs > endMs {
             guard let last = segX.last else { return x }
-            return (x + (last & 0xFF)) & 0xFF
+            return min(max(x + last, 0), 255)
         }
         let rel = tAbs - startMs
         let m = prefixMaxSegRel.count
@@ -213,15 +213,14 @@ final class SlideNote {
         let i = lo
         if i >= segRel.count { return x }
         let rel0 = i == 0 ? 0 : segRel[i - 1]
-        let x0 = i == 0 ? x : x + segX[i - 1]
+        let x0 = i == 0 ? x : min(max(x + segX[i - 1], 0), 255)
         let rel1 = segRel[i]
-        let x1 = x + segX[i]
+        let x1 = min(max(x + segX[i], 0), 255)
         let r = Float(rel - rel0) / Float(rel1 - rel0)             // float32 の除算 (0/0 は NaN)
         let v = Double(x0).addingProduct(Double(x1 - x0), Double(r))   // fmadd
-        // fcvtau: 最も近い整数 (同点は 0 から遠い側)、負と NaN は 0 → uxtb
         if v.isNaN || v <= 0 { return 0 }
-        if v >= 4294967295 { return 0xFF }
-        return Int(v.rounded(.toNearestOrAwayFromZero)) & 0xFF
+        if v >= 255 { return 255 }
+        return Int(v.rounded(.toNearestOrAwayFromZero))
     }
 }
 
@@ -430,12 +429,16 @@ final class SlideChart {
         }.map { $0.element }
 
         // ---- ノーツの P_start / P_end / seg 点ごとの P (§9.5) ----
+        let basePlaneScale = 1080.0 / 632.5
         for n in notes {
             n.pStart = pStatic(n.startMs)
             n.pEnd = pStatic(n.endMs)
             var prev = n.pStart
             var ps: [Double] = []
+            var cum32: [Float] = []
+            var maxAbs32: Float = 0
             ps.reserveCapacity(n.segRel.count)
+            cum32.reserveCapacity(n.segRel.count)
             var mono = true
             var prefixMax = Int.min
             var judged: [Bool] = []
@@ -444,6 +447,10 @@ final class SlideChart {
             for (idx, r) in n.segRel.enumerated() {
                 let p = pStatic(n.startMs + r)
                 ps.append(p)
+                let l32 = Float((p - n.pStart) * basePlaneScale)
+                cum32.append(l32)
+                let a32 = abs(l32)
+                if a32 > maxAbs32 { maxAbs32 = a32 }
                 if p < prev { mono = false }
                 // 触れる判定が追う経路 (trajectoryX) は「それまでの最大より後ろへ進む seg」だけ。
                 // 時間が戻る seg と同じ時刻の seg は、見た目だけの区間 (触れる判定がない)
@@ -454,6 +461,8 @@ final class SlideChart {
                 prev = p
             }
             n.segP = ps
+            n.segCumLen32 = cum32
+            n.maxAbsCumLen32 = maxAbs32
             n.pMonotone = mono
             n.judgedSeg = judged
             n.hasDecor = decor
@@ -624,9 +633,22 @@ final class SlideEngine {
         activeTouches = 0
         for n in notes {
             n.resetState()
-            if let s = startAtMs, n.startMs < s {
-                n.state = n.isSlide ? 0x9 : 0x1
-                n.skipped = true
+            if let s = startAtMs {
+                if n.isSlide {
+                    if n.endMs <= s {
+                        n.state = 0x9
+                        n.skipped = true
+                    } else if n.startMs < s {
+                        // 開始位置にスライドの中間地点が重なっている場合:
+                        // 頭のみ処理済み (0x1) とし、完了ビット (0x8) は立てず、開始位置までの帯を消費済みにする
+                        n.state = 0x1
+                        n.skipped = false
+                        n.cutP = chart.pNow(Double(s))
+                    }
+                } else if n.startMs < s {
+                    n.state = 0x1
+                    n.skipped = true
+                }
             }
         }
         while head < notes.count, notes[head].skipped { head += 1 }
@@ -787,7 +809,7 @@ final class SlideEngine {
         return (bestSlot, bestX)
     }
 
-    private func displayX(_ x: Int) -> Int { mirror ? 255 - x : x }
+    func displayX(_ x: Int) -> Int { mirror ? 255 - x : x }
 
     // MARK: 頭・ティック・解放 (§6.2, §6.4, §6.5 / 付録 B.8, B.10)
 

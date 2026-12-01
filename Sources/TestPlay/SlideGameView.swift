@@ -57,7 +57,7 @@ private struct CachedGlyphRow {
 
 final class GameView: UIView, MTKViewDelegate {
     // ---- 調整用 ----
-    private static let countIn = 2.0          // 秒: 開始前のカウント
+    private static let countIn = 0.0          // 秒: 待機時間なし (即座に開始)
     private static let autoKeyLookahead = 0.25 // 秒: オートプレイ時のキー音先読み時間 (エディタと同じ)
     private static let wipeKeyLookahead = 0.08 // 秒: wipe 先読み SE 予約の窓
     // ----------------
@@ -74,6 +74,7 @@ final class GameView: UIView, MTKViewDelegate {
     private let audio: GameAudio?
     private let session: GameSession
     private let startAt: Double               // 譜面時刻(秒): テストを始める位置 (0 = 最初から)
+    private let startAtMs: Int?               // nil = 曲の最初から / Int = この ms より前をスキップ
     private let background: UIImage?
     private let bgDim: Double
 
@@ -95,9 +96,8 @@ final class GameView: UIView, MTKViewDelegate {
     private var frameSlot = 0
     private var bgTexture: MTLTexture?
 
-    // 最前面 UIView (タップ可能なポーズボタン & AUTO 表示 & 結果表示ラベル)
+    // 最前面 UIView (タップ可能なポーズボタン & 結果表示ラベル)
     private let pauseButton = UIButton(type: .custom)
-    private let autoLabel = UILabel()
     private let resultLabel = UILabel()
 
     // キー音先読み予約状態 (オートプレイ & wipe 曲同期 SE)
@@ -135,19 +135,19 @@ final class GameView: UIView, MTKViewDelegate {
     private var curWall: Double = 0
 
     private var firstTime: Double { startAt - Self.countIn }
-    private var startAtMs: Int? { startAt > 0 ? Int(startAt * 1000) : nil }
 
     init(chart: MalodyChart, audio: GameAudio?, session: GameSession, startAt: Double = 0,
-         background: UIImage? = nil, bgDim: Double = 0.7) {
+         skipBeforeMs: Int? = nil, background: UIImage? = nil, bgDim: Double = 0.7) {
         self.chart = chart
         self.slide = chart.slide
         self.audio = audio
         self.session = session
         self.startAt = startAt
+        self.startAtMs = skipBeforeMs
         self.background = background
         self.bgDim = bgDim
         self.engine = SlideEngine(chart: chart.slide, level: session.judgeLevel,
-                                  startAtMs: startAt > 0 ? Int(startAt * 1000) : nil)
+                                  startAtMs: skipBeforeMs)
 
         let dev = MetalContext.shared?.device
         self.mtkView = MTKView(frame: .zero, device: dev)
@@ -198,15 +198,6 @@ final class GameView: UIView, MTKViewDelegate {
         pauseButton.addTarget(self, action: #selector(pauseTapped), for: .touchUpInside)
         addSubview(pauseButton)
 
-        autoLabel.text = "AUTO"
-        autoLabel.textColor = UIColor(red: 1.0, green: 0.85, blue: 0.25, alpha: 1.0)
-        autoLabel.backgroundColor = UIColor(white: 0.0, alpha: 0.55)
-        autoLabel.textAlignment = .center
-        autoLabel.clipsToBounds = true
-        autoLabel.isUserInteractionEnabled = false
-        autoLabel.isHidden = !session.autoPlay
-        addSubview(autoLabel)
-
         resultLabel.font = UIFont.monospacedDigitSystemFont(ofSize: 28, weight: .bold)
         resultLabel.textColor = .white
         resultLabel.textAlignment = .center
@@ -227,9 +218,6 @@ final class GameView: UIView, MTKViewDelegate {
             plane = SlidePlane(width: Double(w), height: Double(h))
             let u = CGFloat(plane.unit)
             pauseButton.frame = CGRect(x: 0, y: 8 * u, width: 120 * u, height: 100 * u)
-            autoLabel.frame = CGRect(x: 126 * u, y: 26 * u, width: 96 * u, height: 48 * u)
-            autoLabel.font = UIFont.monospacedSystemFont(ofSize: max(12, 26 * u), weight: .bold)
-            autoLabel.layer.cornerRadius = max(4, 10 * u)
             resultLabel.frame = CGRect(x: 0, y: h * 0.42, width: w, height: 110)
             engine.areaWidth = Float(w)
             engine.fieldWidth = Float(w)
@@ -253,7 +241,7 @@ final class GameView: UIView, MTKViewDelegate {
     }
 
     private func handle(_ ev: SlideJudgeEvent) {
-        let wall = uptime()
+        let wall = curWall > 0 ? curWall : uptime()
         switch ev.kind {
         case .head:
             judgeGrade = SlideJudgeText.frame(grade: ev.grade)
@@ -324,7 +312,6 @@ final class GameView: UIView, MTKViewDelegate {
         }
         engine.setLevel(session.judgeLevel)
         engine.setAutoPlay(session.autoPlay)
-        autoLabel.isHidden = !session.autoPlay
         autoKeyCursor = engine.head
         autoKeyMinStartMs = Int.min
         running = true
@@ -490,6 +477,7 @@ final class GameView: UIView, MTKViewDelegate {
     @objc private func tick(_ l: CADisplayLink) {
         guard running else { return }
         let now = uptime()
+        curWall = now
         if let a = audio {
             a.refreshAnchor()
             let rev = a.clockRevision
@@ -501,12 +489,12 @@ final class GameView: UIView, MTKViewDelegate {
             }
         }
         let tJudge = chartTime(at: now) * 1000
-        engine.update(now: tJudge)
-        let tView = chartTime(at: l.targetTimestamp) * 1000       // 画面に出る時刻で描く
+        let tView = max(tJudge, chartTime(at: l.targetTimestamp) * 1000)
+        let effectiveJudge = session.autoPlay ? tView : tJudge
+        engine.update(now: effectiveJudge)
 
         curTViewMs = tView
-        curNowMs = tJudge
-        curWall = now
+        curNowMs = effectiveJudge
 
         let mediaNow = CACurrentMediaTime()
         if session.autoPlay {
@@ -515,14 +503,14 @@ final class GameView: UIView, MTKViewDelegate {
             updateWipeKeySounds(now: mediaNow)
         }
 
-        updateLogicAndHUD(nowMs: tJudge, wall: now)
+        updateLogicAndHUD(nowMs: effectiveJudge, wall: now)
         if bounds.width > 1 && bounds.height > 1 {
             mtkView.draw()
         }
 
         // 終了画面表示＋全エフェクト・フェード・HUD 追従完了後は 120Hz ループを自動停止
         if !resultLabel.isHidden && fxLive.isEmpty && holdFX.isEmpty {
-            let judgeDone = judgeGrade < 0 || (now - judgeBorn) >= 0.65
+            let judgeDone = judgeGrade < 0 || (now - judgeBorn) >= 0.35
             let hudDone = (now - scoreBorn) >= 0.35 && (now - accBorn) >= 0.35
             if judgeDone && hudDone {
                 link?.isPaused = true
@@ -589,8 +577,9 @@ final class GameView: UIView, MTKViewDelegate {
             if !(Double(note.startMs) <= nowMs + 170 || dist <= spawn) { break }
             i += 1
             if note.skipped { if i - 1 == drawHead { drawHead += 1 }; continue }
-            // 退場: 開始 < 現在 かつ P_end < P_now − 1000
-            if Double(note.startMs) < nowMs && note.pEnd < pNow - 1000 {
+            // 退場: 終了 (通常ノーツは開始) < 現在 かつ P_end < P_now − 1000
+            let endPassed = note.isSlide ? Double(note.endMs) < nowMs : Double(note.startMs) < nowMs
+            if endPassed && note.pEnd < pNow - 1000 {
                 if i - 1 == drawHead { drawHead += 1 }
                 continue
             }
@@ -598,7 +587,8 @@ final class GameView: UIView, MTKViewDelegate {
                 collectSlide(note, pNow: pNow, scale: scale, toLX: toLX, holding: &holding)
             } else if note.isType4 {
                 if note.hit { if i - 1 == drawHead && note.judged { drawHead += 1 }; continue }
-                let y = dist * scale
+                let rawY = dist * scale
+                let y = (!session.autoPlay && rawY < 0 && engine.isTouchCovering(note)) ? 0.0 : rawY
                 if y >= -80 && y <= 1080 + 80 {
                     Self.append3SliceNote(
                         &wipeVerts,
@@ -658,18 +648,25 @@ final class GameView: UIView, MTKViewDelegate {
         if note.cutP >= note.pEnd && note.pEnd > note.pStart && !note.hasDecor { return }
 
         let m = note.segRel.count
+        let fw = plane.fieldWidth
         let bandW = Double(note.w) * toLX
         let hw = Float(bandW * 0.5)
         let ribbonColor = RGBA8(r: 255, g: 255, b: 255, a: 102)
 
+        let baseScale = SlideScroll.basePlaneScale
+        let speedFactor = SlideScroll.speedFactor(n: session.speedN)
+        let nowLen64 = (pNow - note.pStart) * baseScale
+
         @inline(__always)
-        func point(_ j: Int) -> (x: Double, p: Double) {
-            j == 0 ? (Double(note.x) * toLX, note.pStart)
-                   : (Double(note.drawX(segIndex: j - 1)) * toLX, note.segP[j - 1])
+        func point(_ j: Int) -> (x: Double, p: Double, len32: Float) {
+            j == 0 ? (Double(note.x) * toLX, note.pStart, 0)
+                   : (Double(note.drawX(segIndex: j - 1)) * toLX, note.segP[j - 1], note.segCumLen32[j - 1])
         }
 
-        let pLow = pNow - 160 / scale
-        let pHigh = pNow + 1200 / scale
+        // Float32 量子化による最大ズレ幅を P 空間へ換算し、二分探索の下限・上限に余裕を持たせる
+        let ulpP = Double(note.maxAbsCumLen32) * Double(Float.ulpOfOne) / baseScale * 2.0 + 2.0
+        let pLow = pNow - 160 / max(scale, 1e-6) - ulpP
+        let pHigh = pNow + 1200 / max(scale, 1e-6) + ulpP
         var k = 0
         if note.pMonotone && m > 16 {
             var lo = 0, hi = m
@@ -681,38 +678,72 @@ final class GameView: UIView, MTKViewDelegate {
         }
 
         let cut = note.cutP > note.pStart
+        let cutLen64 = (note.cutP - note.pStart) * baseScale
+        let cutLen32 = Float(cutLen64)
         var headX = Double(note.x) * toLX
-        let headP = cut ? note.cutP : note.pStart
         var gotHead = !cut
+
         let yMin = -160.0
         let yMax = SlidePlane.planeHeight + 160.0
+        let xClampMin = -fw * 1.5
+        let xClampMax = fw * 2.5
+        let minDenom = 0.25
         var emitted = 0
+
+        @inline(__always)
+        func clampGuardX(_ v: Double) -> Double {
+            if v.isNaN { return 0 }
+            return min(max(v, xClampMin), xClampMax)
+        }
 
         while k < m && emitted < 2400 {
             var a = point(k)
-            let b = point(k + 1)
+            var b = point(k + 1)
             if note.pMonotone && a.p > pHigh { break }
+
+            let origLenA = Double(a.len32)
+            let origLenB = Double(b.len32)
+            let dl32 = origLenB - origLenA
+            let signedDenom = abs(dl32) >= minDenom ? dl32 : (b.p >= a.p ? minDenom : -minDenom)
+
             if k >= note.judgedSeg.count || note.judgedSeg[k] {
                 if b.p <= note.cutP && note.cutP > -Double.infinity { k += 1; continue }
                 if a.p < note.cutP && b.p > a.p {
-                    let t = (note.cutP - a.p) / (b.p - a.p)
-                    a = (a.x + (b.x - a.x) * t, note.cutP)
+                    // 丸められた継ぎ目長差分を分母に読み戻すため、短い seg では横位置が爆発しレーン枠を超える
+                    let t = (cutLen64 - origLenA) / signedDenom
+                    let cx = clampGuardX(a.x + (b.x - a.x) * t)
+                    a = (cx, note.cutP, cutLen32)
                 }
                 if !gotHead { headX = a.x; gotHead = true }
             }
-            let yA = (a.p - pNow) * scale
-            let yB = (b.p - pNow) * scale
+
+            var yA = (Double(a.len32) - nowLen64) * speedFactor
+            var yB = (Double(b.len32) - nowLen64) * speedFactor
             k += 1
+
+            // Float32 の目盛りより短い seg が同じ位置に潰れた場合 (yA == yB だが元の P 長 > 0 かつ横移動あり):
+            // 継ぎ目読み戻し分母による横爆発を薄い帯片として可視化する
+            if abs(yB - yA) < 1e-4 {
+                let trueLen = (b.p - a.p) * baseScale
+                if abs(trueLen) > 1e-6 && abs(b.x - a.x) > 1e-6 {
+                    let explodedX = clampGuardX(a.x + (b.x - a.x) * (trueLen / signedDenom))
+                    b.x = explodedX
+                    yB = yA + (trueLen >= 0 ? 1.5 : -1.5)
+                } else {
+                    continue
+                }
+            }
+
             if max(yA, yB) < yMin || min(yA, yB) > yMax { continue }
-            if abs(yB - yA) < 1e-9 { continue }
 
             let lo = yA < yB ? (x: a.x, y: yA) : (x: b.x, y: yB)
             let hi = yA < yB ? (x: b.x, y: yB) : (x: a.x, y: yA)
             let span = hi.y - lo.y
+            guard span > 1e-6 else { continue }
             let y0 = max(lo.y, yMin)
             let y1 = min(hi.y, yMax)
-            let x0 = Float(y0 == lo.y ? lo.x : lo.x + (hi.x - lo.x) * (y0 - lo.y) / span)
-            let x1 = Float(y1 == hi.y ? hi.x : lo.x + (hi.x - lo.x) * (y1 - lo.y) / span)
+            let x0 = Float(clampGuardX(y0 == lo.y ? lo.x : lo.x + (hi.x - lo.x) * (y0 - lo.y) / span))
+            let x1 = Float(clampGuardX(y1 == hi.y ? hi.x : lo.x + (hi.x - lo.x) * (y1 - lo.y) / span))
             let ly0 = Float(SlidePlane.planeHeight - y0)
             let ly1 = Float(SlidePlane.planeHeight - y1)
 
@@ -725,11 +756,12 @@ final class GameView: UIView, MTKViewDelegate {
             emitted += 1
         }
 
-        let yH = (headP - pNow) * scale
+        // 未保持の頭 (!cut) は倍精度で滑らかに移動させ、保持中のキャップ (cut) は Float32 累積長に沿って震わせる
+        let yH = cut ? (Double(cutLen32) - nowLen64) * speedFactor : (note.pStart - pNow) * scale
         if gotHead && yH >= -80 && yH <= 1080 + 80 {
             Self.append3SliceNote(
                 &headVerts,
-                cx: Float(headX),
+                cx: Float(clampGuardX(headX)),
                 cy: Float(1080.0 - yH),
                 width: Float(bandW),
                 height: 24.0,
@@ -769,7 +801,7 @@ final class GameView: UIView, MTKViewDelegate {
             if Double(note.startMs) > nowMs + 200 { break }
             let id = ObjectIdentifier(note)
             guard note.isSlide, holding.contains(id) else { continue }
-            let x = note.trajectoryX(slideTrunc(nowMs))
+            let x = engine.displayX(note.trajectoryX(slideTrunc(curTViewMs)))
             if let fx = holdFX[id] {
                 fx.x = x
             } else {
@@ -781,7 +813,7 @@ final class GameView: UIView, MTKViewDelegate {
     private func pruneEffects(wall: Double) {
         if fxLive.isEmpty { return }
         let maxAge2 = SlideHitLight.frameMs2 * Double(SlideHitLight.count2)
-        let maxAge1 = SlideHitLight.frameMs * Double(SlideHitLight.count)
+        let maxAge1 = SlideHitLight.frameMs * Double(SlideHitLight.count - 1)
         let maxAge = max(maxAge2, maxAge1)
         var writeIdx = 0
         for readIdx in 0..<fxLive.count {
@@ -957,11 +989,11 @@ final class GameView: UIView, MTKViewDelegate {
 
         // 2-f) 判定文字 (score0...3: 3D 平面上の (fw/2, 1080 - 100))
         if judgeGrade >= 0, let jtTex = skin.judge(judgeGrade) {
-            let age = curWall - judgeBorn
-            let hold = 0.45, fade = 0.15
+            let age = max(0.0, curWall - judgeBorn)
+            let hold = 0.165, fade = 0.165
             let alpha = age < hold ? 1.0 : max(0.0, 1.0 - (age - hold) / fade)
             if alpha > 0.001 {
-                let pop = age < 0.08 ? 1.0 + 0.18 * (1.0 - age / 0.08) : 1.0
+                let pop = age < hold ? 1.0 + 0.15 * (1.0 - age / hold) : 1.0
                 let jw = Float(SlideJudgeText.size.w * pop)
                 let jh = Float(SlideJudgeText.size.h * pop)
                 let jx = fw * 0.5
@@ -975,8 +1007,8 @@ final class GameView: UIView, MTKViewDelegate {
             }
         }
 
-        // 3) ヒット光 light2 (横に流れる光: HUD の奥・GPU ネイティブ Screen Blend)
-        drawHitLights(enc: enc, ctx: ctx, skin: skin, ortho: &ortho, isHex: false, u: u)
+        // 3) ヒット光 light2 (横に流れる光: 3D 平面上・HUD の奥・GPU ネイティブ Screen Blend)
+        drawHitLights(enc: enc, ctx: ctx, skin: skin, matrix: &proj3D, isHex: false, u: u)
 
         // 4) HUD (flat: HP バー + Score 青 / Combo 白 / Acc 赤)
         enc.setRenderPipelineState(ctx.texturedPremulPipeline)
@@ -1036,8 +1068,8 @@ final class GameView: UIView, MTKViewDelegate {
             tint: RGBA8(r: 0xC2, g: 0x49, b: 0x54, a: 255)
         )
 
-        // 5) ヒット光 light (六角形: 最前面・GPU ネイティブ Screen Blend)
-        drawHitLights(enc: enc, ctx: ctx, skin: skin, ortho: &ortho, isHex: true, u: u)
+        // 5) ヒット光 light (六角形: 2D 最前面・GPU ネイティブ Screen Blend)
+        drawHitLights(enc: enc, ctx: ctx, skin: skin, matrix: &ortho, isHex: true, u: u)
 
         enc.endEncoding()
         cmdBuf.present(drawable)
@@ -1087,29 +1119,36 @@ final class GameView: UIView, MTKViewDelegate {
         enc: MTLRenderCommandEncoder,
         ctx: MetalContext,
         skin: SlideSkinMetal,
-        ortho: inout MatrixUniform,
+        matrix: inout MatrixUniform,
         isHex: Bool,
         u: Float
     ) {
         if fxLive.isEmpty && holdFX.isEmpty { return }
         enc.setRenderPipelineState(ctx.texturedScreenPipeline)
-        enc.setVertexBytes(&ortho, length: MemoryLayout<MatrixUniform>.stride, index: 1)
+        enc.setVertexBytes(&matrix, length: MemoryLayout<MatrixUniform>.stride, index: 1)
         enc.setFragmentSamplerState(ctx.linearSampler, index: 0)
 
-        let k = Float(SlideHitLight.visualScale)
-        let wBase = Float(isHex ? SlideHitLight.size.w : SlideHitLight.size2.w) * k * u
-        let hBase = Float(isHex ? SlideHitLight.size.h : SlideHitLight.size2.h) * k * u
         let fw = plane.fieldWidth
         let wall = curWall
+        let k = Float(SlideHitLight.visualScale)
+        let wHex = Float(SlideHitLight.size.w) * k * u
+        let hHex = Float(SlideHitLight.size.h) * k * u
+        let yOffHex = Float(SlideHitLight.offsetY2D) * u
+        let wLight2 = Float(SlideHitLight.size2.w)
+        let hLight2 = Float(SlideHitLight.size2.h)
+        let lyJudge = Float(SlidePlane.planeHeight) // 3D 平面上の Y = 0 (判定線)
 
         func emit(_ fx: HitFX) {
             let age = max(0, (wall - fx.born) * 1000)
             let tex: MTLTexture?
             if isHex {
-                var f1 = Int(age / SlideHitLight.frameMs)
+                let f1: Int
                 if fx.loop {
                     let span = SlideHitLight.count - SlideHitLight.holdLoopFrom
-                    f1 = SlideHitLight.holdLoopFrom + f1 % span
+                    f1 = SlideHitLight.holdLoopFrom + Int(age / SlideHitLight.frameMs) % span
+                } else {
+                    // light0 は微細ドットのみで六角形がないため、単発ヒットは light1 から即座に開始する
+                    f1 = 1 + Int(age / SlideHitLight.frameMs)
                 }
                 guard f1 < SlideHitLight.count else { return }
                 tex = skin.light(f1)
@@ -1120,17 +1159,30 @@ final class GameView: UIView, MTKViewDelegate {
                 tex = skin.light2(f2)
             }
             guard let t = tex else { return }
-            let p = plane.screen(Double(fx.x) * fw / 255.0, 0)
-            let px = Float(p.x)
-            let py = Float(p.y)
+
             scratchTexVerts.removeAll(keepingCapacity: true)
-            Self.appendTexturedQuad(
-                &scratchTexVerts,
-                x0: px - wBase * 0.5, y0: py - hBase * 0.5,
-                x1: px + wBase * 0.5, y1: py + hBase * 0.5,
-                u0: 0, v0: 0, u1: 1, v1: 1,
-                tint: .white
-            )
+            if isHex {
+                let p = plane.screen(Double(fx.x) * fw / 255.0, 0)
+                let px = Float(p.x)
+                let py = Float(p.y) + yOffHex
+                Self.appendTexturedQuad(
+                    &scratchTexVerts,
+                    x0: px - wHex * 0.5, y0: py - hHex * 0.5,
+                    x1: px + wHex * 0.5, y1: py + hHex * 0.5,
+                    u0: 0, v0: 0, u1: 1, v1: 1,
+                    tint: .white
+                )
+            } else {
+                // 3D 平面上の (X, Y = 0) に配置することで、輝線の下方オフセットと消失点への傾斜が本家と一致する
+                let lx = Float(Double(fx.x) * fw / 255.0)
+                Self.appendTexturedQuad(
+                    &scratchTexVerts,
+                    x0: lx - wLight2 * 0.5, y0: lyJudge - hLight2 * 0.5,
+                    x1: lx + wLight2 * 0.5, y1: lyJudge + hLight2 * 0.5,
+                    u0: 0, v0: 0, u1: 1, v1: 1,
+                    tint: .white
+                )
+            }
             enc.setVertexBytes(scratchTexVerts, length: scratchTexVerts.count * MemoryLayout<TexturedVertex>.stride, index: 0)
             enc.setFragmentTexture(t, index: 0)
             enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)

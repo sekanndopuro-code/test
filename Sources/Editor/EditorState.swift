@@ -277,6 +277,7 @@ final class EditorState {
     var popup: EditPopup { get { overlay.popup } set { overlay.popup = newValue } }
     var sidePanel: SidePanel? { get { overlay.sidePanel } set { overlay.sidePanel = newValue } }
     var showGridDialog: Bool { get { overlay.showGridDialog } set { overlay.showGridDialog = newValue } }
+    var showTestDialog: Bool { get { overlay.showTestDialog } set { overlay.showTestDialog = newValue } }
     var uiAdjustMode: Bool { get { overlay.uiAdjustMode } set { overlay.uiAdjustMode = newValue } }
     var toast: String? { get { overlay.toast } set { overlay.toast = newValue } }
     var reviewNoticeTick: Int { get { overlay.reviewNoticeTick } set { overlay.reviewNoticeTick = newValue } }
@@ -759,7 +760,21 @@ final class EditorState {
 
     // MARK: - テストプレイ
 
-    func startTestPlay() {
+    /// 右パネルのテストボタン押下時: 選択ダイアログを開く
+    func openTestPlayDialog() {
+        if viewport.isPlaying { pause() }
+        overlay.popup = .none
+        let hasPlayable = document.chart.notes.contains { $0.type != 1 }
+        guard hasPlayable else {
+            showToast("ノーツがないのでテストできません")
+            return
+        }
+        overlay.showTestDialog = true
+    }
+
+    /// テストプレイを開始する (`fromBeginning == true`: 曲の最初から / `false`: 現在の再生位置から)
+    func startTestPlay(fromBeginning: Bool = false) {
+        overlay.showTestDialog = false
         routeResyncWork?.cancel()
         routeResyncWork = nil
         resumeAfterRouteResync = false
@@ -787,11 +802,26 @@ final class EditorState {
                 }
             }
             KeySound.shared.prepare()
-            let start = max(0, timeMap.sec(atBeat: viewport.viewBeat))
+
+            let startSec: Double
+            let skipBeforeMs: Int?
+            if fromBeginning {
+                // 曲の最初からテストする: 全ノーツを判定対象にし、曲頭・0秒・先頭ノーツの最も早い位置から開始
+                let firstNoteSec = Double(played.slide.notes.first?.startMs ?? 0) / 1000.0
+                startSec = song != nil ? min(0.0, played.offset, firstNoteSec) : min(0.0, firstNoteSec)
+                skipBeforeMs = nil
+            } else {
+                // この位置からテストする: エディタの現在位置から開始し、それより前の過去ノーツをスキップ (途中スライドは残す)
+                let cur = max(0.0, timeMap.sec(atBeat: viewport.viewBeat))
+                startSec = cur
+                skipBeforeMs = slideTrunc(cur * 1000.0)
+            }
+
             overlay.testLaunch = TestPlayLaunch(
                 chart: played,
                 audio: game,
-                startSec: start,
+                startSec: startSec,
+                skipBeforeMs: skipBeforeMs,
                 background: document.bgImage,
                 bgDim: settings.bgDim,
                 touchEffect: settings.touchEffect

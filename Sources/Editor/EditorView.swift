@@ -1028,7 +1028,7 @@ struct RightPanel: View {
             PanelButton(glyph: "✦") { state.openSidePanel(.effect) }
                 .frame(height: pitch)
             PanelButton(glyph: "▶︎|", icon: { PanelIconView(kind: .test, color: $0) }) {
-                state.startTestPlay()
+                state.openTestPlayDialog()
             }
             .frame(height: pitch)
             PanelButton(glyph: "≡", icon: { PanelIconView(kind: .meta, color: $0) }) {
@@ -1333,6 +1333,7 @@ struct EditorView: View {
         .background(EditorBackground(document: state.document, settings: state.settings))
         .overlay(PopupOverlay(state: state, onOpenDivideInput: openInput))
         .overlay(gridDialogLayer)
+        .overlay(testDialogLayer)
         .alert("分割 (1/n)", isPresented: $showInput) {
             TextField("2〜1024", text: $inputText)
                 .keyboardType(.numberPad)
@@ -1351,6 +1352,14 @@ struct EditorView: View {
     private var gridDialogLayer: some View {
         if state.showGridDialog {
             GridSettingsDialog(state: state)
+                .transition(.identity)
+        }
+    }
+
+    @ViewBuilder
+    private var testDialogLayer: some View {
+        if state.showTestDialog {
+            TestStartDialog(state: state)
                 .transition(.identity)
         }
     }

@@ -137,10 +137,12 @@ enum SlideFrame {
 // MARK: - スクロール速度
 
 enum SlideScroll {
+    /// P 1 単位あたりの基準平面長 (速度係数 1.0 のとき: 1080 / 632.5 ≒ 1.7075099)
+    static let basePlaneScale = SlidePlane.planeHeight / SlidePlane.windowP
     /// ユーザー速度 n (整数。−20...20) → 速度係数 (§10.1: exp(n × 0.05) × 表示スケール 1.0 × 3D の 0.7)
     static func speedFactor(n: Int) -> Double { exp(Double(n) * 0.05) * SlidePlane.tiltScale }
     /// P 1 単位あたりの平面の長さ (単位)。窓 (632.5 / 速度係数) がちょうど平面の高さ 1080 に当たる
-    static func planeUnitsPerP(n: Int) -> Double { speedFactor(n: n) * SlidePlane.planeHeight / SlidePlane.windowP }
+    static func planeUnitsPerP(n: Int) -> Double { speedFactor(n: n) * basePlaneScale }
     /// P の距離がこの値以下のノーツから、スプライトを作る (§10.1)
     static func spawnDistance(n: Int) -> Double { SlidePlane.windowP / speedFactor(n: n) }
 }
@@ -204,11 +206,10 @@ enum SlideJudgeText {
 // MARK: - ヒット光
 
 enum SlideHitLight {
-    static let size2 = (w: 900.0, h: 600.0)     // light2 (横に流れる光)。単位
-    static let size = (w: 900.0, h: 900.0)      // light (六角形)。単位
-    /// 画面収録の測定: 六角形の見た目は 900 単位 × 1.05 (位置は判定線の画面位置)。
-    /// 本家とエディタの録画を同じ時刻で並べ、六角形がいちばん大きくなる瞬間の幅を比べた (本家は 0.53 のときの約 1.9〜2.1 倍)
-    static let visualScale = 1.05
+    static let size2 = (w: 900.0, h: 600.0)     // light2 (横に流れる光。3D平面上の単位)
+    static let size = (w: 900.0, h: 900.0)      // light (六角形。2D単位)
+    static let visualScale = 1.0                // 本家実測 (900単位等倍で 1px 以内に一致)
+    static let offsetY2D = 4.0                  // 2D 六角形の中心 Y 下方向オフセット (単位)
     static let frameMs2 = 24.0                  // light2 の 1 枚あたり (ms)
     static let frameMs = 16.67                  // light の 1 枚あたり (ms)
     static let count2 = 13                      // light2-0 ... 12
