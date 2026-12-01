@@ -591,6 +591,7 @@ final class SlideEngine {
     private(set) var score = SlideScore()
     private(set) var head = 0                 // 判定列 (deque) の先頭
     var mirror = false                        // FLIP (ノーツ側だけを反転。§5)
+    private(set) var autoPlay = false         // オートプレイ (全ノーツを startMs ちょうどで自動処理)
     var level: Int { score.level }
     var windowOffset: Int { SlideEngine.levelOffset[min(max(score.level, 0), 4)] }
 
@@ -605,7 +606,7 @@ final class SlideEngine {
     // 通知
     var onJudge: ((SlideJudgeEvent) -> Void)?
     /// ヒット音: グレード 2/4/8 の頭判定と type 4 成功のとき (ミス・ティック・解放ペナルティでは鳴らない。ユーザー確認済み)
-    var onHitSound: (() -> Void)?
+    var onHitSound: ((SlideNote) -> Void)?
 
     /// startAtMs: この ms より前に始まるノーツは最初から処理済みにする (エディタの途中からテストするとき)
     init(chart: SlideChart, level: Int = 2, startAtMs: Int? = nil) {
@@ -632,6 +633,19 @@ final class SlideEngine {
     }
 
     func setLevel(_ k: Int) { score.level = min(max(k, 0), 4) }
+
+    func setAutoPlay(_ enabled: Bool) {
+        guard autoPlay != enabled else { return }
+        autoPlay = enabled
+        releaseAllTouches()
+    }
+
+    /// 現在、指定ノーツの判定幅 (`threshold`) 内に指が乗っているか (wipe の先読み SE 予約用)
+    func isTouchCovering(_ n: SlideNote) -> Bool {
+        let target = displayX(n.x)
+        let (_, fx) = nearest(to: target)
+        return fx >= 0 && abs(fx - target) < n.threshold
+    }
 
     // MARK: 入力
 
@@ -673,6 +687,7 @@ final class SlideEngine {
     }
 
     private func onTouch(slot: Int, x: Float, phase: Int, now: Double) {
+        if autoPlay { return }
         let xf = x - (areaWidth - fieldWidth) * 0.5                  // float32
         if xf < 0 || xf > fieldWidth { return }                      // 場外のイベントは丸ごと無視
         let val = Int((xf * 255.0 / fieldWidth).rounded(.toNearestOrAwayFromZero)) & 0xFF
@@ -848,10 +863,10 @@ final class SlideEngine {
         if SlideScore.isGradedHead(code) {
             let g: Int = code & 2 != 0 ? 2 : code & 4 != 0 ? 4 : code & 8 != 0 ? 8 : 1
             ev = SlideJudgeEvent(kind: .head, grade: g, early: early, note: n, x: displayX(n.x), now: now)
-            if g != 1 { onHitSound?() }
+            if g != 1 { onHitSound?(n) }
         } else if code == 0x400000 {
             ev = SlideJudgeEvent(kind: .wipe, grade: 0, early: false, note: n, x: displayX(n.x), now: now)
-            onHitSound?()
+            onHitSound?(n)
         } else if code == 0x400 {
             ev = SlideJudgeEvent(kind: .tick, grade: 0, early: false, note: n, x: displayX(n.trajectoryX(now32(now))), now: now)
         } else if code == 0x40000 {
@@ -862,27 +877,59 @@ final class SlideEngine {
 
     // MARK: 毎フレーム (§6.9 手順 5, 6, 8)
 
-    /// now: 判定時計 t_judge (ms)。見逃し → 追従評価 → 先頭の整理 の順
+    /// now: 判定時計 t_judge (ms)。見逃し → 追従評価 → 先頭の整理 の順 (オートプレイ時は自動処理)
     func update(now: Double) {
-        // 見逃し (§6.7): 開始 < 現在 − 170 (固定) で、まだ判定されていないもの。type 4 は何も出さず判定済みになる
-        var i = head
-        while i < notes.count {
-            let n = notes[i]
-            if !(Double(n.startMs) < now - 170.0) { break }
-            i += 1
-            if n.state & 1 == 0 {
-                n.state |= 1
-                if !n.isType4 {
-                    score.apply(0x21)
-                    onJudge?(SlideJudgeEvent(kind: .head, grade: 1, early: false, note: n, x: displayX(n.x), now: now))
+        if autoPlay {
+            updateAutoPlay(now: now)
+        } else {
+            // 見逃し (§6.7): 開始 < 現在 − 170 (固定) で、まだ判定されていないもの。type 4 は何も出さず判定済みになる
+            var i = head
+            while i < notes.count {
+                let n = notes[i]
+                if !(Double(n.startMs) < now - 170.0) { break }
+                i += 1
+                if n.state & 1 == 0 {
+                    n.state |= 1
+                    if !n.isType4 {
+                        score.apply(0x21)
+                        onJudge?(SlideJudgeEvent(kind: .head, grade: 1, early: false, note: n, x: displayX(n.x), now: now))
+                    }
                 }
             }
+            follow(now: now)
         }
-        follow(now: now)
         // 先頭の整理: 判定済みで、(通常ノーツ or 終了を過ぎたスライド)
         while head < notes.count {
             let n = notes[head]
             if n.state & 1 != 0 && (!n.isSlide || Double(n.endMs) < now) { head += 1 } else { break }
+        }
+    }
+
+    /// オートプレイ更新: 全ノーツを startMs ちょうどで BEST / wipe 成功 / スライド追従処理する
+    private func updateAutoPlay(now: Double) {
+        let nowI = now32(now)
+        var i = head
+        while i < notes.count {
+            let n = notes[i]
+            if n.startMs > nowI { break }
+            i += 1
+            if n.isSlide {
+                if n.state & 8 != 0 { continue }
+                if n.state & 1 == 0 {
+                    emit(judgeHead(n, n.startMs), n, Double(n.startMs))
+                }
+                while n.state & 8 == 0 {
+                    let tickNow = n.state & 4 != 0 ? min(nowI, n.nextTick) : nowI
+                    let code = judgeTick(n, tickNow)
+                    emit(code, n, Double(tickNow))
+                    if code == SlideEngine.noCode { break }
+                }
+                if n.state & 8 == 0 && n.endMs <= nowI {
+                    emit(judgeTick(n, nowI), n, now)
+                }
+            } else if n.state & 1 == 0 {
+                emit(judgeHead(n, n.startMs), n, Double(n.startMs))
+            }
         }
     }
 

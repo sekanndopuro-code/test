@@ -31,6 +31,7 @@ final class AudioEngineHost: @unchecked Sendable {
     private var keySoundNodes: [AVAudioPlayerNode] = []
     private var keySoundStartHost: [Double] = []
     private var keySoundPendingUntil: [Double] = []
+    private var keySoundTokens: [UInt64] = []
     private var keySoundCursor = 0
 
     private var configured = false
@@ -193,13 +194,14 @@ final class AudioEngineHost: @unchecked Sendable {
         let dur = Double(buffer.frameLength) / max(1.0, buffer.format.sampleRate)
         keySoundStartHost[idx] = now
         keySoundPendingUntil[idx] = now + dur + 0.02
+        keySoundTokens[idx] = 0
         return idx
     }
 
     /// キー音を指定ホスト時刻 (同一エンジンのレンダリング時刻) に先行予約する。
     /// `musicPlayerNode` とまったく同じ `stop() -> scheduleBuffer(at: nil) -> play(at: hostTime)` 経路を使うことで、
     /// 44.1kHz/48kHz 変換やイヤホン抜き差し後でも `AVAudioPlayerNode.scheduleBuffer(at: hostTime)` 特有のズレ・無音を根絶する。
-    func scheduleKeySoundOnQueue(buffer: AVAudioPCMBuffer, atHostTime hostTimeSec: Double, bufferDuration: Double) {
+    func scheduleKeySoundOnQueue(buffer: AVAudioPCMBuffer, atHostTime hostTimeSec: Double, bufferDuration: Double, token: UInt64 = 0) {
         guard ensureRunningOnQueue(), !keySoundNodes.isEmpty else { return }
         let now = CACurrentMediaTime()
         let idx = pickKeySoundVoiceOnQueue(now: now)
@@ -216,6 +218,7 @@ final class AudioEngineHost: @unchecked Sendable {
             keySoundStartHost[idx] = now
             keySoundPendingUntil[idx] = now + bufferDuration + 0.02
         }
+        keySoundTokens[idx] = token
     }
 
     /// 先行予約済みのキー音ボイスを停止する。
@@ -230,6 +233,23 @@ final class AudioEngineHost: @unchecked Sendable {
             if running { keySoundNodes[i].stop() }
             keySoundStartHost[i] = 0
             keySoundPendingUntil[i] = 0
+            keySoundTokens[i] = 0
+        }
+    }
+
+    /// 指定トークンの先行予約キー音だけを停止する (他の予約や発音済みの音には触れない)。
+    func cancelScheduledKeySoundOnQueue(token: UInt64, futureOnly: Bool = true) {
+        guard configured, token != 0 else { return }
+        let now = CACurrentMediaTime()
+        let running = engine.isRunning
+        for i in keySoundNodes.indices where keySoundTokens[i] == token {
+            let shouldCancel = futureOnly ? (keySoundStartHost[i] > now) : (keySoundPendingUntil[i] > now)
+            if shouldCancel {
+                if running { keySoundNodes[i].stop() }
+                keySoundStartHost[i] = 0
+                keySoundPendingUntil[i] = 0
+            }
+            keySoundTokens[i] = 0
         }
     }
 
@@ -265,6 +285,7 @@ final class AudioEngineHost: @unchecked Sendable {
         }
         keySoundStartHost = Array(repeating: 0, count: keySoundNodes.count)
         keySoundPendingUntil = Array(repeating: 0, count: keySoundNodes.count)
+        keySoundTokens = Array(repeating: 0, count: keySoundNodes.count)
 
         engine.mainMixerNode.outputVolume = 1.0
         musicMixer.outputVolume = musicVolumeValue
@@ -303,6 +324,7 @@ final class AudioEngineHost: @unchecked Sendable {
             keySoundNodes[i].stop()
             keySoundStartHost[i] = 0
             keySoundPendingUntil[i] = 0
+            keySoundTokens[i] = 0
         }
         if fullReset {
             engine.reset()

@@ -58,7 +58,15 @@ private struct CachedGlyphRow {
 final class GameView: UIView, MTKViewDelegate {
     // ---- 調整用 ----
     private static let countIn = 2.0          // 秒: 開始前のカウント
+    private static let autoKeyLookahead = 0.25 // 秒: オートプレイ時のキー音先読み時間 (エディタと同じ)
+    private static let wipeKeyLookahead = 0.08 // 秒: wipe 先読み SE 予約の窓
     // ----------------
+
+    private struct ScheduledWipeGroup {
+        let startMs: Int
+        let noteIndices: [Int]
+        let token: UInt64
+    }
 
     private let chart: MalodyChart
     private let slide: SlideChart
@@ -87,9 +95,17 @@ final class GameView: UIView, MTKViewDelegate {
     private var frameSlot = 0
     private var bgTexture: MTLTexture?
 
-    // 最前面 UIView (タップ可能なポーズボタン & 結果表示ラベルのみ)
+    // 最前面 UIView (タップ可能なポーズボタン & AUTO 表示 & 結果表示ラベル)
     private let pauseButton = UIButton(type: .custom)
+    private let autoLabel = UILabel()
     private let resultLabel = UILabel()
+
+    // キー音先読み予約状態 (オートプレイ & wipe 曲同期 SE)
+    private var lastAudioClockRevision = 0
+    private var autoKeyCursor = 0
+    private var autoKeyMinStartMs = Int.min
+    private var scheduledWipeGroups: [ScheduledWipeGroup] = []
+    private var scheduledWipeNoteSet: Set<Int> = []
 
     // フレーム再利用頂点配列 (毎フレームのヒープ再割当をゼロ化)
     private var ribbonVerts: [SolidVertex] = []
@@ -182,6 +198,15 @@ final class GameView: UIView, MTKViewDelegate {
         pauseButton.addTarget(self, action: #selector(pauseTapped), for: .touchUpInside)
         addSubview(pauseButton)
 
+        autoLabel.text = "AUTO"
+        autoLabel.textColor = UIColor(red: 1.0, green: 0.85, blue: 0.25, alpha: 1.0)
+        autoLabel.backgroundColor = UIColor(white: 0.0, alpha: 0.55)
+        autoLabel.textAlignment = .center
+        autoLabel.clipsToBounds = true
+        autoLabel.isUserInteractionEnabled = false
+        autoLabel.isHidden = !session.autoPlay
+        addSubview(autoLabel)
+
         resultLabel.font = UIFont.monospacedDigitSystemFont(ofSize: 28, weight: .bold)
         resultLabel.textColor = .white
         resultLabel.textAlignment = .center
@@ -202,6 +227,9 @@ final class GameView: UIView, MTKViewDelegate {
             plane = SlidePlane(width: Double(w), height: Double(h))
             let u = CGFloat(plane.unit)
             pauseButton.frame = CGRect(x: 0, y: 8 * u, width: 120 * u, height: 100 * u)
+            autoLabel.frame = CGRect(x: 126 * u, y: 26 * u, width: 96 * u, height: 48 * u)
+            autoLabel.font = UIFont.monospacedSystemFont(ofSize: max(12, 26 * u), weight: .bold)
+            autoLabel.layer.cornerRadius = max(4, 10 * u)
             resultLabel.frame = CGRect(x: 0, y: h * 0.42, width: w, height: 110)
             engine.areaWidth = Float(w)
             engine.fieldWidth = Float(w)
@@ -215,8 +243,10 @@ final class GameView: UIView, MTKViewDelegate {
     private func attachEngine() {
         engine.areaWidth = Float(max(bounds.width, 1))
         engine.fieldWidth = Float(max(bounds.width, 1))
-        engine.onHitSound = { [weak self] in
+        engine.onHitSound = { [weak self] note in
             guard let s = self, s.session.hitSound else { return }
+            if s.session.autoPlay { return }
+            if note.isType4 && s.scheduledWipeNoteSet.contains(note.index) { return }
             KeySound.shared.playNow()
         }
         engine.onJudge = { [weak self] ev in self?.handle(ev) }
@@ -272,6 +302,7 @@ final class GameView: UIView, MTKViewDelegate {
         link?.invalidate()
         link = nil
         running = false
+        clearScheduledKeySounds(futureOnly: false)
         audio?.shutdown()
         for o in observers { NotificationCenter.default.removeObserver(o) }
         observers.removeAll()
@@ -281,14 +312,21 @@ final class GameView: UIView, MTKViewDelegate {
 
     /// 譜面時刻 tc から(音も含めて)再生を始める。最初・コンティニュー・リトライ共通。
     private func begin(at tc: Double) {
+        clearScheduledKeySounds(futureOnly: false)
         let off = chart.offset - session.offsetMs / 1000
         if let a = audio {
             a.begin(chartTime: tc, offsetTotal: off)
+            lastAudioClockRevision = a.clockRevision
         } else {
             silentHost = uptime() + 0.05
             silentChart = tc
+            lastAudioClockRevision = 0
         }
         engine.setLevel(session.judgeLevel)
+        engine.setAutoPlay(session.autoPlay)
+        autoLabel.isHidden = !session.autoPlay
+        autoKeyCursor = engine.head
+        autoKeyMinStartMs = Int.min
         running = true
         link?.isPaused = false
         if session.paused { session.paused = false }
@@ -305,6 +343,7 @@ final class GameView: UIView, MTKViewDelegate {
         running = false
         link?.isPaused = true
         engine.releaseAllTouches()
+        clearScheduledKeySounds(futureOnly: false)
         audio?.halt()
         session.paused = true
     }
@@ -333,12 +372,134 @@ final class GameView: UIView, MTKViewDelegate {
         holdFX.removeAll(keepingCapacity: true)
     }
 
+    // MARK: 先読みキー音予約 (オートプレイ & wipe 曲同期 SE)
+
+    private func clearScheduledKeySounds(futureOnly: Bool) {
+        KeySound.shared.cancelScheduled(futureOnly: futureOnly)
+        scheduledWipeGroups.removeAll(keepingCapacity: true)
+        scheduledWipeNoteSet.removeAll(keepingCapacity: true)
+    }
+
+    /// オートプレイ時: 全ノーツの SE をエディタと同じ `renderHost(atChartTime:)` で先読み予約する
+    private func scheduleAutoKeySounds(now: Double) {
+        guard session.hitSound, session.autoPlay else { return }
+        let horizonMs: Double
+        if let a = audio {
+            guard a.isClockCommitted else { return }
+            horizonMs = a.renderChartTime(atRenderHost: now + Self.autoKeyLookahead) * 1000.0
+        } else {
+            horizonMs = (silentChart + (now + Self.autoKeyLookahead - silentHost)) * 1000.0
+        }
+
+        let notes = slide.notes
+        if autoKeyCursor < engine.head { autoKeyCursor = engine.head }
+        while autoKeyCursor < notes.count {
+            let n = notes[autoKeyCursor]
+            if n.skipped || n.judged || n.startMs < autoKeyMinStartMs {
+                autoKeyCursor += 1
+                continue
+            }
+            if Double(n.startMs) > horizonMs { break }
+            let tMs = n.startMs
+            var count = 0
+            while autoKeyCursor < notes.count {
+                let m = notes[autoKeyCursor]
+                if m.startMs != tMs { break }
+                if !m.skipped && !m.judged && m.startMs >= autoKeyMinStartMs {
+                    count += 1
+                }
+                autoKeyCursor += 1
+            }
+            guard count > 0 else { continue }
+            let tSec = Double(tMs) / 1000.0
+            let host: Double
+            if let a = audio {
+                host = a.renderHost(atChartTime: tSec)
+            } else {
+                host = silentHost + (tSec - silentChart)
+            }
+            if host > now - 0.08 {
+                KeySound.shared.play(atTime: host, count: count)
+            }
+        }
+    }
+
+    /// 手動プレイ時: 画面を押しっぱなし／なぞって先行接触している wipe ノーツの SE を曲の `startMs` にピッタリ予約する
+    private func updateWipeKeySounds(now: Double) {
+        guard session.hitSound, !session.autoPlay else { return }
+        guard let a = audio, a.isClockCommitted else { return }
+
+        let notes = slide.notes
+        let renderNowMs = a.renderChartTime(atRenderHost: now) * 1000.0
+        let horizonMs = a.renderChartTime(atRenderHost: now + Self.wipeKeyLookahead) * 1000.0
+
+        // 1) 予約済み wipe グループの後始末 & 途中離脱キャンセル
+        if !scheduledWipeGroups.isEmpty {
+            var kept: [ScheduledWipeGroup] = []
+            kept.reserveCapacity(scheduledWipeGroups.count)
+            for g in scheduledWipeGroups {
+                let allDone = g.noteIndices.allSatisfy { notes[$0].judged }
+                if allDone || Double(g.startMs) < curNowMs - 50.0 {
+                    for idx in g.noteIndices { scheduledWipeNoteSet.remove(idx) }
+                    continue
+                }
+                if Double(g.startMs) > renderNowMs {
+                    let stillCovered = g.noteIndices.allSatisfy { engine.isTouchCovering(notes[$0]) }
+                    if !stillCovered {
+                        KeySound.shared.cancelScheduled(token: g.token, futureOnly: true)
+                        for idx in g.noteIndices { scheduledWipeNoteSet.remove(idx) }
+                        continue
+                    }
+                }
+                kept.append(g)
+            }
+            scheduledWipeGroups = kept
+        }
+
+        // 2) 先読み窓に入った wipe ノーツのうち、すでに指が乗っているものを `renderHost` で曲同期予約
+        var i = engine.head
+        while i < notes.count {
+            let n = notes[i]
+            if Double(n.startMs) > horizonMs { break }
+            if !n.isType4 || n.skipped || n.judged || scheduledWipeNoteSet.contains(n.index) || Double(n.startMs) <= renderNowMs {
+                i += 1
+                continue
+            }
+            let tMs = n.startMs
+            var coveredIndices: [Int] = []
+            while i < notes.count && notes[i].startMs == tMs {
+                let m = notes[i]
+                if m.isType4 && !m.skipped && !m.judged && !scheduledWipeNoteSet.contains(m.index) && engine.isTouchCovering(m) {
+                    coveredIndices.append(m.index)
+                }
+                i += 1
+            }
+            if !coveredIndices.isEmpty {
+                let host = a.renderHost(atChartTime: Double(tMs) / 1000.0)
+                let token = KeySound.shared.play(atTime: host, count: coveredIndices.count)
+                if token != 0 {
+                    scheduledWipeGroups.append(ScheduledWipeGroup(startMs: tMs, noteIndices: coveredIndices, token: token))
+                    for idx in coveredIndices { scheduledWipeNoteSet.insert(idx) }
+                }
+            }
+        }
+    }
+
     // MARK: 毎フレーム (単一 120Hz CADisplayLink)
 
     @objc private func tick(_ l: CADisplayLink) {
         guard running else { return }
-        audio?.refreshAnchor()
         let now = uptime()
+        if let a = audio {
+            a.refreshAnchor()
+            let rev = a.clockRevision
+            if rev != lastAudioClockRevision {
+                lastAudioClockRevision = rev
+                clearScheduledKeySounds(futureOnly: true)
+                autoKeyCursor = engine.head
+                autoKeyMinStartMs = Int((a.renderChartTime(atRenderHost: CACurrentMediaTime()) * 1000.0).rounded())
+            }
+        }
         let tJudge = chartTime(at: now) * 1000
         engine.update(now: tJudge)
         let tView = chartTime(at: l.targetTimestamp) * 1000       // 画面に出る時刻で描く
@@ -346,6 +507,13 @@ final class GameView: UIView, MTKViewDelegate {
         curTViewMs = tView
         curNowMs = tJudge
         curWall = now
+
+        let mediaNow = CACurrentMediaTime()
+        if session.autoPlay {
+            scheduleAutoKeySounds(now: mediaNow)
+        } else {
+            updateWipeKeySounds(now: mediaNow)
+        }
 
         updateLogicAndHUD(nowMs: tJudge, wall: now)
         if bounds.width > 1 && bounds.height > 1 {
@@ -367,22 +535,28 @@ final class GameView: UIView, MTKViewDelegate {
     private func judgeMs(_ tc: UITouch) -> Double { chartTime(at: tc.timestamp) * 1000 }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard running else { return }
+        guard running, !session.autoPlay else { return }
         for tc in touches {
             engine.touchBegan(id: ObjectIdentifier(tc).hashValue, x: Float(tc.location(in: self).x), now: judgeMs(tc))
         }
+        updateWipeKeySounds(now: CACurrentMediaTime())
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard running else { return }
+        guard running, !session.autoPlay else { return }
         for tc in touches {
             engine.touchMoved(id: ObjectIdentifier(tc).hashValue, x: Float(tc.location(in: self).x), now: judgeMs(tc))
         }
+        updateWipeKeySounds(now: CACurrentMediaTime())
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard !session.autoPlay else { return }
         for tc in touches {
             engine.touchEnded(id: ObjectIdentifier(tc).hashValue, x: Float(tc.location(in: self).x), now: judgeMs(tc))
+        }
+        if running {
+            updateWipeKeySounds(now: CACurrentMediaTime())
         }
     }
 

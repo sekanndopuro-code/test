@@ -216,4 +216,77 @@ final class SlideCoreTests: XCTestCase {
         let engine = SlideEngine(chart: chart)
         XCTAssertEqual(engine.score.combo, 0)
     }
+
+    func testSlideEngineAutoPlayJudgesAllNoteTypesPerfectly() {
+        var raw = SlideRawChart()
+        raw.times = [SlideRawChart.Time(beat: SlideBeat(0), bpm: 120)]
+        raw.notes = [
+            // Tap at 1000 ms
+            SlideRawChart.Note(beat: SlideBeat(2), x: 64, w: 32, type: nil, segs: []),
+            // Wipe (type 4) at 1500 ms
+            SlideRawChart.Note(beat: SlideBeat(3), x: 128, w: 32, type: 4, segs: []),
+            // Slide from 2000 ms to 2500 ms (5 ticks: 2100, 2200, 2300, 2400, 2500)
+            SlideRawChart.Note(beat: SlideBeat(4), x: 180, w: 40, type: nil,
+                               segs: [SlideRawChart.Seg(beat: SlideBeat(1), x: -20)])
+        ]
+        guard let chart = SlideChart(raw: raw) else {
+            XCTFail("SlideChart initialization failed")
+            return
+        }
+        let engine = SlideEngine(chart: chart)
+        engine.setAutoPlay(true)
+
+        var hitNoteIndices: [Int] = []
+        engine.onHitSound = { note in hitNoteIndices.append(note.index) }
+
+        // オートプレイ中の手動タッチは無視されること
+        engine.areaWidth = 1000
+        engine.fieldWidth = 1000
+        engine.touchBegan(id: 1, x: 250, now: 900)
+        XCTAssertEqual(engine.activeTouches, 0)
+
+        // 8ms 刻みで 0 -> 3000 ms を進行
+        var t = 0.0
+        while t <= 3000.0 {
+            engine.update(now: t)
+            t += 8.0
+        }
+
+        XCTAssertEqual(engine.score.n2, 2, "タップとスライド頭が両方 BEST であること")
+        XCTAssertEqual(engine.score.n4, 0)
+        XCTAssertEqual(engine.score.n8, 0)
+        XCTAssertEqual(engine.score.n1, 0)
+        XCTAssertEqual(engine.score.accPercent, 100.0, accuracy: 0.001)
+        XCTAssertEqual(engine.score.rank, 1, "SS ランクであること")
+        XCTAssertTrue(chart.notes.allSatisfy { $0.judged })
+        XCTAssertTrue(chart.notes[2].completed, "スライドが完了していること")
+        XCTAssertEqual(hitNoteIndices, [0, 1, 2], "タップ・wipe・スライド頭すべてでヒット音通知が出ること")
+    }
+
+    func testSlideEngineIsTouchCoveringRespectsThresholdAndMirror() {
+        var raw = SlideRawChart()
+        raw.times = [SlideRawChart.Time(beat: SlideBeat(0), bpm: 120)]
+        raw.notes = [
+            SlideRawChart.Note(beat: SlideBeat(2), x: 60, w: 40, type: 4, segs: [])
+        ]
+        guard let chart = SlideChart(raw: raw) else {
+            XCTFail("SlideChart initialization failed")
+            return
+        }
+        let engine = SlideEngine(chart: chart)
+        engine.areaWidth = 255
+        engine.fieldWidth = 255
+        let wipe = chart.notes[0] // x = 60, threshold = max(18, 20) = 20
+
+        XCTAssertFalse(engine.isTouchCovering(wipe))
+        engine.touchBegan(id: 1, x: 75, now: 500) // |75 - 60| = 15 < 20
+        XCTAssertTrue(engine.isTouchCovering(wipe))
+
+        engine.touchMoved(id: 1, x: 80, now: 510) // |80 - 60| = 20 (not < 20)
+        XCTAssertFalse(engine.isTouchCovering(wipe))
+
+        engine.mirror = true // displayX(60) = 195
+        engine.touchMoved(id: 1, x: 195, now: 520)
+        XCTAssertTrue(engine.isTouchCovering(wipe))
+    }
 }

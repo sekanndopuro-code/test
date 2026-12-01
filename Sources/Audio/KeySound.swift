@@ -53,6 +53,7 @@ final class KeySound: @unchecked Sendable {
 
     private let volumeLock = OSAllocatedUnfairLock<Float>(initialState: 0.8)
     private let loadErrorLock = OSAllocatedUnfairLock<String>(initialState: "")
+    private let tokenLock = OSAllocatedUnfairLock<UInt64>(initialState: 0)
 
     /// 最後に発生したエラー (空なら正常)
     var lastError: String {
@@ -139,19 +140,35 @@ final class KeySound: @unchecked Sendable {
     /// time: 同一 `AudioEngineHost` 上のレンダリング時刻 (`CACurrentMediaTime` と同じ時間軸・秒)。
     /// すでに過ぎていたらすぐ鳴らす。
     /// count: その時刻に同時に来るノーツの数 (多いほど大きい音で鳴る)
-    func play(atTime time: Double, count: Int = 1) {
-        guard volume > 0.001 else { return }
+    /// 返り値は予約トークン (音量 0 で予約しなかった場合は 0)。`cancelScheduled(token:)` で個別キャンセルに使える。
+    @discardableResult
+    func play(atTime time: Double, count: Int = 1) -> UInt64 {
+        guard volume > 0.001 else { return 0 }
+        let token = tokenLock.withLock { v -> UInt64 in
+            v &+= 1
+            if v == 0 { v = 1 }
+            return v
+        }
         host.audioQueue.async { [weak self] in
             guard let self = self, self.ensureBuffersOnQueue(), !self.buffers.isEmpty else { return }
             let buf = self.buffers[min(max(count, 1), self.buffers.count) - 1]
-            self.host.scheduleKeySoundOnQueue(buffer: buf, atHostTime: time, bufferDuration: self.bufferDur)
+            self.host.scheduleKeySoundOnQueue(buffer: buf, atHostTime: time, bufferDuration: self.bufferDur, token: token)
         }
+        return token
     }
 
     /// 予約済み (まだ鳴っていない) の音を捨てる (非ブロッキング)
     func cancelScheduled(futureOnly: Bool = false) {
         host.audioQueue.async { [weak self] in
             self?.host.cancelScheduledKeySoundsOnQueue(futureOnly: futureOnly)
+        }
+    }
+
+    /// 指定トークンの未発音予約だけを捨てる (他の予約や発音開始済みの音は切らない)
+    func cancelScheduled(token: UInt64, futureOnly: Bool = true) {
+        guard token != 0 else { return }
+        host.audioQueue.async { [weak self] in
+            self?.host.cancelScheduledKeySoundOnQueue(token: token, futureOnly: futureOnly)
         }
     }
 

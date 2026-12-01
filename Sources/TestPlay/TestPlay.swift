@@ -26,6 +26,10 @@ final class GameSession: ObservableObject {
     @Published var hitSound: Bool {
         didSet { UserDefaults.standard.set(hitSound, forKey: "slide.hitSound") }
     }
+    /// オートプレイ (全ノーツを判定線ピッタリのタイミングで自動処理)。既定はオフ
+    @Published var autoPlay: Bool {
+        didSet { UserDefaults.standard.set(autoPlay, forKey: "slide.autoPlay") }
+    }
     @Published var offsetMs: Double {               // ±300ms。+で音に対してノーツが遅く、−で早くなる
         didSet { UserDefaults.standard.set(offsetMs, forKey: "slide.offset") }
     }
@@ -41,6 +45,7 @@ final class GameSession: ObservableObject {
         let k = ud.object(forKey: "slide.judgeLevel") == nil ? 2 : ud.integer(forKey: "slide.judgeLevel")
         judgeLevel = min(max(k, 0), 4)
         hitSound = ud.object(forKey: "slide.hitSound") == nil ? true : ud.bool(forKey: "slide.hitSound")
+        autoPlay = ud.bool(forKey: "slide.autoPlay")
         offsetMs = min(max(ud.double(forKey: "slide.offset"), -300), 300)
     }
 
@@ -92,6 +97,9 @@ struct PauseOverlay: View {
                     Text("PAUSE").font(.title.bold())
 
                     Toggle("ヒット音", isOn: $session.hitSound)
+                        .toggleStyle(CheckboxToggleStyle())
+
+                    Toggle("オートプレイ", isOn: $session.autoPlay)
                         .toggleStyle(CheckboxToggleStyle())
 
                     VStack(alignment: .leading, spacing: 6) {
