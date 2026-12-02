@@ -328,6 +328,10 @@ final class EditorState {
     var twoFingerUndoRedo: Bool { get { settings.twoFingerUndoRedo } set { settings.twoFingerUndoRedo = newValue } }
     var resnapExistingNotes: Bool { get { settings.resnapExistingNotes } set { settings.resnapExistingNotes = newValue } }
     var copyKeepsRangeOffset: Bool { get { settings.copyKeepsRangeOffset } set { settings.copyKeepsRangeOffset = newValue } }
+    var showSettingNotes: Bool { get { settings.showSettingNotes } set { settings.showSettingNotes = newValue } }
+    var pinnedSettingIDs: [String] { get { settings.pinnedSettingIDs } set { settings.pinnedSettingIDs = newValue } }
+    func isSettingPinned(_ id: String) -> Bool { settings.isSettingPinned(id) }
+    func toggleSettingPin(_ id: String) { settings.toggleSettingPin(id) }
 
     // MARK: - 初期化・終了処理
 

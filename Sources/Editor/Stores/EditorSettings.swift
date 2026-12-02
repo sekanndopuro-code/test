@@ -17,6 +17,40 @@ final class EditorSettings {
     static let visualStrengthRange = 0.0...1.0
     static let visualThresholdRange = 0.0...0.85
 
+    // MARK: 初期値定数 (変更済みインジケーターの基準)
+    static let defaultMusicVolume: Double = 1.0
+    static let defaultNoteVolume: Double = 0.8
+    static let defaultNoteSound: NoteSoundKind = .defaultKind
+    static let defaultBgDim: Double = 0.7
+    static let defaultHoldDeselectSec: Double = 2.0
+    static let defaultTouchEffect: Bool = false
+    static let defaultShowWaveform: Bool = false
+    static let defaultWaveformOpacity: Double = 0.36
+    static let defaultWaveformContrast: Double = 1.0
+    static let defaultShowSpectrogram: Bool = false
+    static let defaultSpectrogramMode: SpectrogramMode = .standard
+    static let defaultSpectrogramOpacity: Double = 0.90
+    static let defaultSpectrogramContrast: Double = 1.0
+    static let defaultHarmonicStrength: Double = 0.80
+    static let defaultHarmonicThreshold: Double = 0.20
+    static let defaultEdgeStrength: Double = 0.85
+    static let defaultEdgeThreshold: Double = 0.22
+    static let defaultSmallTextScale: Double = 1.5
+    static let defaultNoteHeightScale: Double = 1.0
+    static let defaultMenuScale: Double = 1.0
+    static let defaultAdvPanelWidth: Double = 196
+    static let defaultClipNotesToTrack: Bool = false
+    static let defaultSharpStretch: Bool = false
+    static let defaultAllowUnorderedSeg: Bool = false
+    static let defaultGridCenterAlign: Bool = true
+    static let defaultAllowNoteOverflow: Bool = false
+    static let defaultAllowSegVerticalMove: Bool = false
+    static let defaultSnapViewToLFB: Bool = true
+    static let defaultClampToSongLength: Bool = true
+    static let defaultTwoFingerUndoRedo: Bool = false
+    static let defaultResnapExistingNotes: Bool = false
+    static let defaultCopyKeepsRangeOffset: Bool = false
+
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private var isLoading = true
     @ObservationIgnored private var pendingValues: [String: Any] = [:]
@@ -250,6 +284,32 @@ final class EditorSettings {
         }
     }
 
+    // MARK: SETTING UI の状態 (説明文の一括表示・ピン留め項目)
+    var showSettingNotes: Bool = false {
+        didSet {
+            guard !isLoading else { return }
+            persistImmediate(showSettingNotes, forKey: "editor.showSettingNotes")
+        }
+    }
+    var pinnedSettingIDs: [String] = [] {
+        didSet {
+            guard !isLoading else { return }
+            persistImmediate(pinnedSettingIDs, forKey: "editor.pinnedSettingIDs")
+        }
+    }
+
+    func isSettingPinned(_ id: String) -> Bool {
+        pinnedSettingIDs.contains(id)
+    }
+
+    func toggleSettingPin(_ id: String) {
+        if let idx = pinnedSettingIDs.firstIndex(of: id) {
+            pinnedSettingIDs.remove(at: idx)
+        } else {
+            pinnedSettingIDs.append(id)
+        }
+    }
+
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         loadFromDefaults()
@@ -332,6 +392,13 @@ final class EditorSettings {
         }
         if let v = ud.object(forKey: "editor.edgeThreshold") as? Double {
             edgeThreshold = min(max(v, Self.visualThresholdRange.lowerBound), Self.visualThresholdRange.upperBound)
+        }
+        if let v = ud.object(forKey: "editor.showSettingNotes") as? Bool {
+            showSettingNotes = v
+        }
+        if let arr = ud.stringArray(forKey: "editor.pinnedSettingIDs") {
+            var seen = Set<String>()
+            pinnedSettingIDs = arr.filter { seen.insert($0).inserted }
         }
     }
 

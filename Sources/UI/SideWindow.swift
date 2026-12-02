@@ -191,7 +191,7 @@ struct SideWindow: View {
             case .information:
                 InformationWindowContent(state: state)
             case .setting:
-                SettingWindowContent(state: state)
+                SettingWindowContent(state: state, compact: compact)
             }
         }
         .padding(.leading, style.leadingPad)
@@ -765,10 +765,218 @@ private struct InformationWindowContent: View {
 
 // MARK: - SETTING
 //
-// 本家に SETTING は無いので、BPM list / Effect list と同じ窓の中に、これまでの項目をそのまま並べている
-// (曲の音量 / ノーツサウンドの音量 / 背景画像の暗さ / チェックボックス / 長押しで選択解除)。
-// 文字・縁取り・選んでいる色 (panelBlue) は、他の右ウィンドウとそろえた。縦にスクロールできる。
-// 窓は、ウィンドウより左 (レーンなど) を触ると閉じる。曲を再生したまま開いて、音量を聞き比べられる。
+// 本家に SETTING は無いので、BPM list / Effect list と同じ窓の中に、設定項目をカテゴリ別タブで整理している。
+// 説明文は初期状態で非表示にし、ヘッダーの一括トグルと各項目の「?」ボタンで開閉できる。
+// 各項目の「☆」で「★」タブへピン留めでき、ヘッダーの「🔍」で全カテゴリ横断検索も行える。
+// 初期値から変更されている項目は左端に細い水色ライン (panelBlue) で示す。
+
+enum SettingTab: String, CaseIterable, Identifiable {
+    case pinned
+    case audio
+    case edit
+    case view
+    case visual
+    case ui
+
+    var id: String { rawValue }
+
+    var shortTitle: String {
+        switch self {
+        case .pinned: return "★"
+        case .audio: return "音"
+        case .edit: return "編集"
+        case .view: return "表示"
+        case .visual: return "波形"
+        case .ui: return "UI"
+        }
+    }
+
+    var isCategory: Bool { self != .pinned }
+}
+
+enum SettingItemID: String, CaseIterable, Identifiable {
+    // 音 (Audio)
+    case musicVolume
+    case noteVolume
+    case noteSound
+    case sharpStretch
+
+    // 編集 (Edit)
+    case allowUnorderedSeg
+    case allowSegVerticalMove
+    case gridCenterAlign
+    case resnapExistingNotes
+    case copyKeepsRangeOffset
+    case allowNoteOverflow
+    case holdDeselectSec
+    case twoFingerUndoRedo
+
+    // 表示 (View)
+    case snapViewToLFB
+    case clampToSongLength
+    case bgDim
+    case touchEffect
+
+    // 波形 (Visual)
+    case waveform
+    case spectrogram
+
+    // UI・調整 (UI)
+    case smallTextScale
+    case menuScale
+    case noteHeightScale
+    case uiAdjust
+    case advPanelWidth
+    case clipNotesToTrack
+    case overflowTools
+
+    var id: String { rawValue }
+
+    var category: SettingTab {
+        switch self {
+        case .musicVolume, .noteVolume, .noteSound, .sharpStretch:
+            return .audio
+        case .allowUnorderedSeg, .allowSegVerticalMove, .gridCenterAlign,
+             .resnapExistingNotes, .copyKeepsRangeOffset, .allowNoteOverflow,
+             .holdDeselectSec, .twoFingerUndoRedo:
+            return .edit
+        case .snapViewToLFB, .clampToSongLength, .bgDim, .touchEffect:
+            return .view
+        case .waveform, .spectrogram:
+            return .visual
+        case .smallTextScale, .menuScale, .noteHeightScale, .uiAdjust,
+             .advPanelWidth, .clipNotesToTrack, .overflowTools:
+            return .ui
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .musicVolume: return "曲の音量"
+        case .noteVolume: return "ノーツサウンド音量"
+        case .noteSound: return "ノーツサウンドの種類"
+        case .sharpStretch: return "音の立ち上がりをはっきり"
+        case .allowUnorderedSeg: return "時系列外の seg 配置を許可"
+        case .allowSegVerticalMove: return "Slide modify で seg の縦移動を許可"
+        case .gridCenterAlign: return "Grid align 時にノーツ中心を吸着"
+        case .resnapExistingNotes: return "既存ノーツを LFB に再スナップ"
+        case .copyKeepsRangeOffset: return "Time range コピペで始点ズレを保存"
+        case .allowNoteOverflow: return "レーン外へのノーツはみ出しを許可"
+        case .holdDeselectSec: return "長押しで選択解除"
+        case .twoFingerUndoRedo: return "2本 / 3本指タップで Undo / Redo"
+        case .snapViewToLFB: return "現在位置を分割線 (LFB) にスナップ"
+        case .clampToSongLength: return "曲の長さ・スクロール範囲を制限"
+        case .bgDim: return "背景画像の暗さ"
+        case .touchEffect: return "タッチエフェクト"
+        case .waveform: return "波形を表示"
+        case .spectrogram: return "スペクトログラムを表示"
+        case .smallTextScale: return "小さい文字の大きさ"
+        case .menuScale: return "メニューの文字の大きさ"
+        case .noteHeightScale: return "ノーツの縦幅"
+        case .uiAdjust: return "UI調整モード"
+        case .advPanelWidth: return "プラグインメニューの幅"
+        case .clipNotesToTrack: return "ノーツをレーン枠で切り取る (表示のみ)"
+        case .overflowTools: return "はみ出しノーツの確認・修正"
+        }
+    }
+
+    var noteText: String? {
+        switch self {
+        case .musicVolume, .noteVolume, .bgDim, .waveform:
+            return nil
+        case .noteSound:
+            return "ノーツサウンドは、再生中にノーツが再生ラインに触れる瞬間と、テストプレイで叩いた瞬間に鳴ります。0% で消せます。ノーツが同時に来たときは、個数が多いほど大きな音で鳴ります (\(KeySound.maxChord) 個以上は同じ大きさ)。"
+        case .sharpStretch:
+            return "伸ばした音の、ドラムなどの出だしのにじみが約半分になります (0.1倍で前46ms・後74ms → 前26ms・後36ms)。そのかわり 60Hz付近の低音が少しゆらぎます。次の再生から変わります。"
+        case .allowUnorderedSeg:
+            return "オフのとき (初期値): 直前に置いた seg (終点) より前の時間には、seg を置けません。Slide ツールでは、そこをタップすると「完」と同じく配置を終えます。Slide modify では、そこをタップすると選択が外れます。seg を縦にドラッグしても、前後の seg の時間を越えません。オンにすると、時間を行ったり来たりする seg や、始点より前 (beat がマイナス) の seg も置けます。"
+        case .allowSegVerticalMove:
+            return "オフのとき (初期値): Slide modify で seg を動かしても、横 (x) にだけ動きます。時間 (拍) は変わりません。オンにすると、縦にも動かせます (1/n 拍に吸着)。"
+        case .gridCenterAlign:
+            return "オンのとき (初期値・本家と同じ): ノーツを動かすと、動かした先でいちばん近いグリッド線に中心が吸着します。置いたときと同じ座標になるので、グリッドに乗っていないノーツを動かして、置いたノーツに重ねても中心が必ずそろいます。スライドは始点と各 seg の中心がそれぞれ吸着します。オフにすると、動かす前の位置から「グリッド1マスの整数倍」だけずらす固定変位になります。"
+        case .resnapExistingNotes:
+            return "オフのとき (初期値): 選択したノーツを上下 (時間軸方向) に動かすと、指の移動量を 1/n 拍 (LFB) の整数倍に丸めた量だけ、いまの拍からずらします。もともとの LFB からのズレはそのまま保存されます。たとえば LFB を 24 にして 1 マス上へ → 32 に変えて 1 マス下へ戻すと、1/24 − 1/32 = 1/96 拍のズレのノーツを作れます (本家 Malody の手法)。オンにすると、動かした先でいちばん近い LFB の線に吸着します (以前の動き。ズレは消えます)。"
+        case .copyKeepsRangeOffset:
+            return "オフのとき (初期値): Copy は、いちばん前のノーツの拍を基準にします。Paste すると、そのノーツが再生ラインの位置 (LFB の線) に来るので、もとのノーツが LFB に乗っていなくても、貼り付けた先ではズレが消えます。オンにすると、Time range の範囲が出ている間の Copy は、範囲の始点の拍を基準にします。Paste すると範囲の始点が再生ラインに来て、始点から最初のノーツまでの縦のズレ (たとえば 25:273/18392 の 273/18392 拍ぶん) もそのまま保たれます。再生ラインを範囲の始点に合わせて貼ると、もとのノーツと同じ拍に重なります (同時押し用)。Time range を抜けたあとの Copy は、この設定がオンでも最初のノーツが基準です。"
+        case .allowNoteOverflow:
+            return "オフのとき (初期値): ノーツの端がレーンの外枠から出ないようになります。置く・動かす・幅を変える・seg を置く / 動かすのすべてが対象です。Grid align がオンのときも、端が外枠を越えるグリッド線には中心を合わせず、端が外枠ぴったりになる位置に止まります (端が収まるときは、今までどおり中心がグリッド線に合います)。オンにすると、ノーツの中心がレーンの中にあればよく、端は外へはみ出せます (以前の動き)。プラグインが置くノーツや、すでにはみ出している譜面は変わりません。"
+        case .holdDeselectSec:
+            return "編集ツールを選んでいないとき、レーンを動かさずに押し続けると、選択中のノーツが全部解除されます。"
+        case .twoFingerUndoRedo:
+            return "オフのとき (初期値): Undo / Redo は、EDIT の右メニューの ↶ ↷ ボタンで行います。オンにすると、お絵描きソフトと同じく、EDIT 中に画面を 2 本の指でタップすると Undo、3 本の指でタップすると Redo になり、右メニューの ↶ ↷ ボタンは消えます (そのぶんアイコンを縦に大きくできます)。指が動いたとき (ピンチ・スクロール)、指を置いたままのとき、4 本以上のときは、タップとは見なしません。右ウィンドウ・ダイアログ・UI調整モードが出ているあいだは働きません。2 本 / 3 本指のタップで、1 本目の指のノーツの配置や選択の変更は取り消されます。"
+        case .snapViewToLFB:
+            return "オンのとき (初期値): レーン・左の帯・シークバーを動かすと、再生ラインの位置が、いつも分割 (1/n 拍) の線の上で止まります。線から線へ動かして、時刻表示の差を見れば、分割 1 マスが何 ms かが分かります (分割 1/1 なら 1 拍が何 ms か)。再生を止めた位置と、「この拍へ飛ぶ」操作の位置は、そのままです。オフにすると、指の動きに合わせて線の間にも止まります。"
+        case .clampToSongLength:
+            return "オンのとき (初期値): 音源があるときは「曲の長さ + 60 秒」(音源がないときは 3 時間) より遠い点 (絶対値。マイナス側も) と有限でない値は、曲の長さの計算から除きます。再生ラインは 0 〜 曲の終わりの間だけを動き、シークバーのノーツ密度も 0 〜 曲の長さの外のノーツは数えません。オフにすると、遠い点も曲の長さに含め (nan / inf だけは除きます)、再生ラインは 0 拍より前 (マイナスの拍) にも、曲の終わりより先にも動かせます。マイナスの位置では、分割線・拍の番号・時刻に「-」が出ます。シークバーの密度は、範囲の外のノーツを両端の棒に寄せて数えます。譜面のデータは、どちらでも書き換えません。ノーツの配置は、オフでも 0 拍より前にはできません。"
+        case .touchEffect:
+            return "オンにすると、画面に触れた所に白い輪が広がって消え、触れている間は赤い半透明の丸が指についてきます (テストプレイと同じ見た目)。レーン・左の帯・シークバー・右のボタンなど、エディタのどこを触っても出ます。操作の邪魔はしません。テストプレイ中は、これまでどおりテストプレイ側の表示です。"
+        case .spectrogram:
+            return "通常: 周波数 (低音→高音) を等間隔に表示します。\n倍音集約 (メロディ向け): 横軸を C1〜C7 の対数音階にし、倍音の縞模様を抑えて基音の音程をくっきり表示します。\n2Dエッジ強調 (ドラム向け): 余韻やリバーブを抑え、各帯域の発音した瞬間のアタックだけを鋭く浮かび上がらせます。"
+        case .smallTextScale:
+            return "SETTING の説明文や Adv. メニューの文字など、小さく書かれた文字の拡大率です (iPhone 表示のときだけ効きます)。100% 〜 300% まで変えられます。"
+        case .menuScale:
+            return "LFB (分割)・再生速度のメニューと、EDIT の More (•••) のメニューの大きさです。文字に合わせて、アイコンと枠も同じ倍率で大きくなります (iPad でも iPhone でも効きます)。100% 〜 200% まで。メニューが画面の縦からはみ出さないよう、項目の多い LFB (分割) は 150% 付近が上限になります。"
+        case .noteHeightScale:
+            return "タップとウィップの縦の太さを変えます。見た目と、触れて選べる範囲の縦幅が、同じ倍率で広がります (100% が従来どおりで、240% まで)。iPhone でノーツに触りにくいときに大きくしてください。棒の下端は拍の線の上に乗ったまま、上へ伸びます。スライドの点・リボンは変わりません。"
+        case .uiAdjust:
+            return "オンにすると、譜面の編集や再生はできなくなり、画面構成だけを編集するモードになります。左の帯の右端を右へドラッグすると帯の幅が広がり、ズーム (−/＋) と FX のボタンも大きくなります (FX は、ノッチ / ダイナミックアイランドに掛かるときは、それを跨いで下へ移ります)。右メニューの左端を左へドラッグすると、右メニューのアイコンが大きくなります。縦に収まらなくなったり、アイコン同士の間隔が今より狭くなる大きさにはなりません (EDIT 中はアイコンが多いので、あまり大きくなりません)。画面の「完了」で、もとの画面に戻ります。"
+        case .advPanelWidth:
+            return "Adv. (λ) を開いたときのメニューの幅です。広げるぶん、レーンは細くなります。"
+        case .clipNotesToTrack:
+            return "オンにすると、レーンの枠 (x: 0〜255) からはみ出して描かれるノーツを、枠の端で切って描きます。譜面データは変わりません。はみ出しが譜面データ側の問題かどうかを切り分けるための確認用です。"
+        case .overflowTools:
+            return "描画は譜面データに忠実なので、データの端が x: 0〜255 の外にあるノーツは、そのまま外へ描かれます (Malody から持ってきた譜面や、プラグインが置いたノーツに多い)。「枠に収める」は、幅は変えずに中心を内側へ寄せて収めます。Undo で戻せます。"
+        }
+    }
+
+    var searchKeywords: [String] {
+        switch self {
+        case .musicVolume: return ["音量", "bgm", "music", "volume", "音"]
+        case .noteVolume: return ["ノーツ", "効果音", "se", "hit", "音量", "keysound"]
+        case .noteSound: return ["ノーツ", "音色", "hit", "sample", "効果音"]
+        case .sharpStretch: return ["立ち上がり", "ドラム", "伸ばす", "窓", "stretch", "再生速度"]
+        case .allowUnorderedSeg: return ["seg", "スライド", "slide", "時系列", "マイナス", "beat"]
+        case .allowSegVerticalMove: return ["seg", "スライド", "slide", "modify", "縦", "移動"]
+        case .gridCenterAlign: return ["grid", "グリッド", "align", "中心", "吸着", "スナップ"]
+        case .resnapExistingNotes: return ["スナップ", "lfb", "再スナップ", "ズレ", "移動"]
+        case .copyKeepsRangeOffset: return ["time range", "コピペ", "copy", "paste", "始点", "ズレ", "同時押し"]
+        case .allowNoteOverflow: return ["はみ出し", "レーン", "枠", "overflow"]
+        case .holdDeselectSec: return ["長押し", "選択解除", "hold", "秒"]
+        case .twoFingerUndoRedo: return ["undo", "redo", "ジェスチャー", "指", "タップ", "戻す"]
+        case .snapViewToLFB: return ["現在位置", "分割", "lfb", "スナップ", "シークバー", "再生ライン"]
+        case .clampToSongLength: return ["曲の長さ", "スクロール", "範囲", "マイナス", "制限"]
+        case .bgDim: return ["背景", "画像", "暗さ", "dim"]
+        case .touchEffect: return ["タッチ", "エフェクト", "指", "輪", "赤い丸"]
+        case .waveform: return ["波形", "waveform", "不透明度", "コントラスト"]
+        case .spectrogram: return ["スペクトログラム", "spectrogram", "倍音", "エッジ", "周波数", "メロディ", "ドラム"]
+        case .smallTextScale: return ["文字", "サイズ", "説明文", "拡大", "iphone"]
+        case .menuScale: return ["メニュー", "文字", "lfb", "more", "拡大"]
+        case .noteHeightScale: return ["ノーツ", "縦幅", "太さ", "当たり判定", "タップ", "ウィップ"]
+        case .uiAdjust: return ["ui", "調整", "帯", "右メニュー", "幅", "レイアウト"]
+        case .advPanelWidth: return ["プラグイン", "adv", "λ", "幅"]
+        case .clipNotesToTrack: return ["切り取り", "クリップ", "レーン", "はみ出し", "表示"]
+        case .overflowTools: return ["はみ出し", "数える", "枠に収める", "修正", "overflow"]
+        }
+    }
+
+    static func items(in tab: SettingTab) -> [SettingItemID] {
+        allCases.filter { $0.category == tab }
+    }
+
+    func matches(query rawQuery: String) -> Bool {
+        let tokens = rawQuery
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+            .split(whereSeparator: { $0.isWhitespace })
+            .map(String.init)
+        guard !tokens.isEmpty else { return true }
+
+        let haystack = ([title, noteText ?? ""] + searchKeywords)
+            .joined(separator: " ")
+            .lowercased()
+        return tokens.allSatisfy { haystack.contains($0) }
+    }
+}
 
 private struct SideDivider: View {
     var body: some View {
@@ -778,74 +986,612 @@ private struct SideDivider: View {
 
 private struct SettingWindowContent: View {
     @Bindable var state: EditorState
+    let compact: Bool
     @Environment(\.sideStyle) private var style
 
-    // SwiftUI の VStack は 1 つのブロックに 10 個までしか並べられないので、まとまりごとに分けてある
+    @State private var selectedTab: SettingTab = .audio
+    @State private var didSelectInitialTab = false
+    @State private var toggledNotes: Set<SettingItemID> = []
+    @State private var isSearchOpen = false
+    @State private var searchQuery = ""
+    @FocusState private var searchFocused: Bool
+
+    private var trimmedQuery: String {
+        searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var isSearching: Bool {
+        !trimmedQuery.isEmpty
+    }
+
+    private var visibleItems: [SettingItemID] {
+        if isSearching {
+            return SettingItemID.allCases.filter { isAvailable($0) && $0.matches(query: trimmedQuery) }
+        }
+        if selectedTab == .pinned {
+            return state.pinnedSettingIDs
+                .compactMap(SettingItemID.init(rawValue:))
+                .filter { isAvailable($0) }
+        }
+        return SettingItemID.items(in: selectedTab).filter { isAvailable($0) }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            SideTitle(text: "SETTING")
+            headerBar
 
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: style.sectionSpacing) {
-                    volumeRows
-                    SideDivider()
-                    backgroundRows
-                    checkRows
-                    SideDivider()
-                    holdRow
-                    SideDivider()
-                    touchEffectRow
-                    Group {
-                        SideDivider()
-                        audioVisualRows
-                        SideDivider()
-                        displayRows
-                        playInfoText
+            if isSearchOpen {
+                searchBar
+                    .padding(.top, 6)
+            }
+
+            if !isSearching {
+                tabBar
+                    .padding(.top, 6)
+            } else {
+                searchStatusRow
+                    .padding(.top, 6)
+            }
+
+            SideDivider()
+                .padding(.top, 6)
+
+            ScrollViewReader { proxy in
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: style.isCompact ? 10 : 12) {
+                        Color.clear
+                            .frame(height: 0)
+                            .id("setting_scroll_top")
+
+                        if visibleItems.isEmpty {
+                            emptyStateView
+                        } else {
+                            ForEach(Array(visibleItems.enumerated()), id: \.element.id) { index, item in
+                                if index > 0 {
+                                    SideDivider()
+                                }
+                                itemView(item)
+                            }
+                        }
+
+                        if !isSearching && selectedTab == .audio {
+                            playInfoText
+                        }
+                    }
+                    .padding(.top, 8)
+                    .padding(.bottom, compact ? style.keyboardBottomPad : style.bottomPad)
+                }
+                .frame(maxHeight: .infinity)
+                .onChange(of: selectedTab) { _, _ in
+                    proxy.scrollTo("setting_scroll_top", anchor: .top)
+                }
+            }
+        }
+        .onAppear {
+            guard !didSelectInitialTab else { return }
+            didSelectInitialTab = true
+            if !state.pinnedSettingIDs.isEmpty {
+                selectedTab = .pinned
+            }
+        }
+    }
+
+    // MARK: - ヘッダー・検索・タブバー
+
+    private var headerBar: some View {
+        HStack(spacing: 6) {
+            Text("SETTING")
+                .font(PanelFont.label(style.titleFont))
+                .foregroundColor(.white)
+                .lineLimit(1)
+
+            Spacer(minLength: 4)
+
+            headerActionButton(
+                icon: "magnifyingglass",
+                label: nil,
+                active: isSearchOpen || isSearching
+            ) {
+                if isSearchOpen {
+                    isSearchOpen = false
+                    searchQuery = ""
+                    searchFocused = false
+                    dismissKeyboard()
+                } else {
+                    isSearchOpen = true
+                    searchFocused = true
+                }
+            }
+
+            headerActionButton(
+                icon: "questionmark.circle",
+                label: "説明",
+                active: state.showSettingNotes
+            ) {
+                withAnimation(.easeInOut(duration: 0.14)) {
+                    state.showSettingNotes.toggle()
+                    toggledNotes.removeAll()
+                }
+            }
+        }
+        .padding(.top, compact ? min(8, style.titleTop) : style.titleTop)
+        .padding(.bottom, 2)
+    }
+
+    private func headerActionButton(icon: String, label: String?, active: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: style.isCompact ? 12 : 14, weight: .semibold))
+                if let label {
+                    Text(label)
+                        .font(PanelFont.label(style.isCompact ? 12 : 14))
+                }
+            }
+            .foregroundColor(active ? Color.panelBlue : Color.white.opacity(0.85))
+            .padding(.horizontal, label == nil ? (style.isCompact ? 7 : 9) : (style.isCompact ? 8 : 10))
+            .frame(height: style.isCompact ? 26 : 30)
+            .background(active ? Color.panelBlue.opacity(0.16) : Color.clear)
+            .overlay(
+                Rectangle().stroke(
+                    active ? Color.panelBlue : Color.white.opacity(0.55),
+                    lineWidth: 1.2
+                )
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(SidePressStyle())
+    }
+
+    private var searchBar: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: style.isCompact ? 12 : 14))
+                .foregroundColor(Color.white.opacity(0.55))
+
+            TextField("", text: $searchQuery)
+                .focused($searchFocused)
+                .font(PanelFont.label(style.isCompact ? 13 : 15))
+                .foregroundColor(.white)
+                .tint(.white)
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+                .overlay(alignment: .leading) {
+                    if searchQuery.isEmpty {
+                        Text("検索 (例: seg, スナップ, 波形)")
+                            .font(PanelFont.label(style.isCompact ? 12 : 14))
+                            .foregroundColor(Color.white.opacity(0.35))
+                            .allowsHitTesting(false)
                     }
                 }
-                .padding(.top, 8)
-                .padding(.bottom, style.bottomPad)
+
+            if !searchQuery.isEmpty {
+                Button {
+                    searchQuery = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: style.isCompact ? 13 : 15))
+                        .foregroundColor(Color.white.opacity(0.6))
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
-            .frame(maxHeight: .infinity)
+        }
+        .padding(.horizontal, 8)
+        .frame(height: style.isCompact ? 30 : 34)
+        .background(Color.white.opacity(0.06))
+        .overlay(Rectangle().stroke(Color.white.opacity(0.65), lineWidth: 1.2))
+    }
+
+    private var searchStatusRow: some View {
+        HStack {
+            Text("検索結果: \(visibleItems.count) 件")
+                .font(PanelFont.label(style.isCompact ? 11 : 13))
+                .foregroundColor(Color.panelBlue)
+            Spacer()
+            Button {
+                searchQuery = ""
+                searchFocused = false
+                dismissKeyboard()
+            } label: {
+                Text("クリア")
+                    .font(PanelFont.label(style.isCompact ? 11 : 13))
+                    .foregroundColor(Color.white.opacity(0.7))
+            }
+            .buttonStyle(.plain)
         }
     }
 
-    /// 曲の音量 / ノーツサウンドの音量 / ノーツサウンドの種類
-    private var volumeRows: some View {
-        VStack(alignment: .leading, spacing: style.sectionSpacing) {
-            sliderRow(title: "曲の音量", text: percent(state.musicVolume),
-                      value: $state.musicVolume, range: 0...1, step: 0.05, onEditingChanged: nil)
+    private var tabBar: some View {
+        HStack(spacing: style.isCompact ? 4 : 6) {
+            ForEach(SettingTab.allCases) { tab in
+                let selected = (selectedTab == tab)
+                let hasModified = tab.isCategory && tabHasModified(tab)
+                let pinCount = tab == .pinned ? state.pinnedSettingIDs.count : 0
 
-            sliderRow(title: "ノーツサウンドの音量", text: percent(state.noteVolume),
-                      value: $state.noteVolume, range: 0...1, step: 0.05) { editing in
-                // 指を離した時に1回鳴らして、音量を確かめられるようにする
+                Button {
+                    selectedTab = tab
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        HStack(spacing: 2) {
+                            Text(tab.shortTitle)
+                                .font(PanelFont.label(style.isCompact ? 12 : 14))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.75)
+                            if tab == .pinned && pinCount > 0 {
+                                Text("\(pinCount)")
+                                    .font(.system(size: style.isCompact ? 10 : 11, weight: .semibold, design: .monospaced))
+                            }
+                        }
+                        .foregroundColor(selected ? Color.panelBlue : Color.white.opacity(0.85))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: style.isCompact ? 28 : 32)
+                        .background(selected ? Color.panelBlue.opacity(0.18) : Color.clear)
+                        .overlay(
+                            Rectangle().stroke(
+                                selected ? Color.panelBlue : Color.white.opacity(0.45),
+                                lineWidth: selected ? 1.5 : 1
+                            )
+                        )
+
+                        if hasModified {
+                            Circle()
+                                .fill(Color.panelBlue)
+                                .frame(width: 4.5, height: 4.5)
+                                .padding(3)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(SidePressStyle())
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var emptyStateView: some View {
+        VStack(spacing: 8) {
+            if isSearching {
+                Text("一致する設定がありません")
+                    .font(PanelFont.label(style.isCompact ? 13 : 15))
+                    .foregroundColor(Color.white.opacity(0.7))
+            } else if selectedTab == .pinned {
+                Text("よく使う設定はまだ登録されていません")
+                    .font(PanelFont.label(style.isCompact ? 13 : 15))
+                    .foregroundColor(Color.white.opacity(0.8))
+                Text("各タブの項目にある ☆ を押すと、ここに固定して 0 スクロールで切り替えられます。")
+                    .font(.system(size: style.noteFont(smallTextScale: state.smallTextScale)))
+                    .foregroundColor(Color.white.opacity(0.55))
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 24)
+    }
+
+    // MARK: - 状態判定
+
+    private func isAvailable(_ id: SettingItemID) -> Bool {
+        if id == .bgDim {
+            return state.bgImage != nil
+        }
+        return true
+    }
+
+    private func isNoteVisible(_ id: SettingItemID) -> Bool {
+        guard id.noteText != nil else { return false }
+        return state.showSettingNotes != toggledNotes.contains(id)
+    }
+
+    private func toggleNote(_ id: SettingItemID) {
+        withAnimation(.easeInOut(duration: 0.14)) {
+            if toggledNotes.contains(id) {
+                toggledNotes.remove(id)
+            } else {
+                toggledNotes.insert(id)
+            }
+        }
+    }
+
+    private func tabHasModified(_ tab: SettingTab) -> Bool {
+        SettingItemID.items(in: tab).contains { isAvailable($0) && isModified($0) }
+    }
+
+    private func isModified(_ id: SettingItemID) -> Bool {
+        let eps = 1e-6
+        switch id {
+        case .musicVolume:
+            return abs(state.musicVolume - EditorSettings.defaultMusicVolume) > eps
+        case .noteVolume:
+            return abs(state.noteVolume - EditorSettings.defaultNoteVolume) > eps
+        case .noteSound:
+            return state.noteSound != EditorSettings.defaultNoteSound
+        case .sharpStretch:
+            return state.sharpStretch != EditorSettings.defaultSharpStretch
+        case .allowUnorderedSeg:
+            return state.allowUnorderedSeg != EditorSettings.defaultAllowUnorderedSeg
+        case .allowSegVerticalMove:
+            return state.allowSegVerticalMove != EditorSettings.defaultAllowSegVerticalMove
+        case .gridCenterAlign:
+            return state.gridCenterAlign != EditorSettings.defaultGridCenterAlign
+        case .resnapExistingNotes:
+            return state.resnapExistingNotes != EditorSettings.defaultResnapExistingNotes
+        case .copyKeepsRangeOffset:
+            return state.copyKeepsRangeOffset != EditorSettings.defaultCopyKeepsRangeOffset
+        case .allowNoteOverflow:
+            return state.allowNoteOverflow != EditorSettings.defaultAllowNoteOverflow
+        case .holdDeselectSec:
+            return abs(state.holdDeselectSec - EditorSettings.defaultHoldDeselectSec) > eps
+        case .twoFingerUndoRedo:
+            return state.twoFingerUndoRedo != EditorSettings.defaultTwoFingerUndoRedo
+        case .snapViewToLFB:
+            return state.snapViewToLFB != EditorSettings.defaultSnapViewToLFB
+        case .clampToSongLength:
+            return state.clampToSongLength != EditorSettings.defaultClampToSongLength
+        case .bgDim:
+            return abs(state.bgDim - EditorSettings.defaultBgDim) > eps
+        case .touchEffect:
+            return state.touchEffect != EditorSettings.defaultTouchEffect
+        case .waveform:
+            return state.showWaveform != EditorSettings.defaultShowWaveform
+                || abs(state.waveformOpacity - EditorSettings.defaultWaveformOpacity) > eps
+                || abs(state.waveformContrast - EditorSettings.defaultWaveformContrast) > eps
+        case .spectrogram:
+            return state.showSpectrogram != EditorSettings.defaultShowSpectrogram
+                || state.spectrogramMode != EditorSettings.defaultSpectrogramMode
+                || abs(state.spectrogramOpacity - EditorSettings.defaultSpectrogramOpacity) > eps
+                || abs(state.spectrogramContrast - EditorSettings.defaultSpectrogramContrast) > eps
+                || abs(state.harmonicStrength - EditorSettings.defaultHarmonicStrength) > eps
+                || abs(state.harmonicThreshold - EditorSettings.defaultHarmonicThreshold) > eps
+                || abs(state.edgeStrength - EditorSettings.defaultEdgeStrength) > eps
+                || abs(state.edgeThreshold - EditorSettings.defaultEdgeThreshold) > eps
+        case .smallTextScale:
+            return abs(state.smallTextScale - EditorSettings.defaultSmallTextScale) > eps
+        case .menuScale:
+            return abs(state.menuScale - EditorSettings.defaultMenuScale) > eps
+        case .noteHeightScale:
+            return abs(state.noteHeightScale - EditorSettings.defaultNoteHeightScale) > eps
+        case .uiAdjust:
+            return state.uiAdjustMode
+        case .advPanelWidth:
+            return abs(state.advPanelWidth - EditorSettings.defaultAdvPanelWidth) > eps
+        case .clipNotesToTrack:
+            return state.clipNotesToTrack != EditorSettings.defaultClipNotesToTrack
+        case .overflowTools:
+            return false
+        }
+    }
+
+    // MARK: - 項目ディスパッチ
+
+    @ViewBuilder
+    private func itemView(_ id: SettingItemID) -> some View {
+        switch id {
+        case .musicVolume:
+            sliderItem(id: id, text: percent(state.musicVolume),
+                       value: $state.musicVolume, range: 0...1, step: 0.05, onEditingChanged: nil)
+        case .noteVolume:
+            sliderItem(id: id, text: percent(state.noteVolume),
+                       value: $state.noteVolume, range: 0...1, step: 0.05) { editing in
                 if !editing { KeySound.shared.playNow() }
             }
-
-            noteSoundRows
+        case .noteSound:
+            noteSoundItem
+        case .sharpStretch:
+            checkItem(id: id, isOn: $state.sharpStretch)
+        case .allowUnorderedSeg:
+            checkItem(id: id, isOn: $state.allowUnorderedSeg)
+        case .allowSegVerticalMove:
+            checkItem(id: id, isOn: $state.allowSegVerticalMove)
+        case .gridCenterAlign:
+            checkItem(id: id, isOn: $state.gridCenterAlign)
+        case .resnapExistingNotes:
+            checkItem(id: id, isOn: $state.resnapExistingNotes)
+        case .copyKeepsRangeOffset:
+            checkItem(id: id, isOn: $state.copyKeepsRangeOffset)
+        case .allowNoteOverflow:
+            checkItem(id: id, isOn: $state.allowNoteOverflow)
+        case .holdDeselectSec:
+            sliderItem(id: id, text: String(format: "%.1f 秒", state.holdDeselectSec),
+                       value: $state.holdDeselectSec, range: EditorState.holdRange, step: 0.1,
+                       onEditingChanged: nil)
+        case .twoFingerUndoRedo:
+            checkItem(id: id, isOn: $state.twoFingerUndoRedo)
+        case .snapViewToLFB:
+            checkItem(id: id, isOn: $state.snapViewToLFB)
+        case .clampToSongLength:
+            checkItem(id: id, isOn: $state.clampToSongLength)
+        case .bgDim:
+            sliderItem(id: id, text: percent(state.bgDim),
+                       value: $state.bgDim, range: 0...0.95, step: 0.05, onEditingChanged: nil)
+        case .touchEffect:
+            checkItem(id: id, isOn: $state.touchEffect)
+        case .waveform:
+            waveformVisualItem
+        case .spectrogram:
+            spectrogramVisualItem
+        case .smallTextScale:
+            sliderItem(id: id, text: percent(state.smallTextScale),
+                       value: $state.smallTextScale, range: EditorState.smallTextScaleRange, step: 0.05,
+                       onEditingChanged: nil)
+        case .menuScale:
+            sliderItem(id: id, text: percent(state.menuScale),
+                       value: $state.menuScale, range: EditorState.menuScaleRange, step: 0.05,
+                       onEditingChanged: nil)
+        case .noteHeightScale:
+            sliderItem(id: id, text: percent(state.noteHeightScale),
+                       value: $state.noteHeightScale, range: EditorState.noteHeightScaleRange, step: 0.05,
+                       onEditingChanged: nil)
+        case .uiAdjust:
+            checkItem(id: id, isOn: Binding(
+                get: { state.uiAdjustMode },
+                set: { on in
+                    if on { state.enterUIAdjust() } else { state.exitUIAdjust() }
+                }
+            ))
+        case .advPanelWidth:
+            sliderItem(id: id, text: "\(Int(state.advPanelWidth))pt",
+                       value: $state.advPanelWidth, range: EditorState.advPanelWidthRange, step: 4,
+                       onEditingChanged: nil)
+        case .clipNotesToTrack:
+            checkItem(id: id, isOn: $state.clipNotesToTrack)
+        case .overflowTools:
+            overflowToolsItem
         }
     }
 
-    /// ノーツサウンドの種類 (hit / hit-1 / hit-2 / sample-normal)。選んでいるものが水色 (保存される)。
-    /// 押した時に1回鳴らして、音を確かめられる
-    private var noteSoundRows: some View {
-        VStack(alignment: .leading, spacing: style.sectionSpacing) {
-            Text("ノーツサウンドの種類")
-                .font(PanelFont.label(style.settingTitleFont))
-                .foregroundColor(.white)
+    // MARK: - 共通行パーツ (変更済みライン + 個別 ? + ☆ ピン留め)
 
-            VStack(spacing: style.formSpacing) {
-                HStack(spacing: style.isCompact ? 10 : 16) {
-                    soundChoice(.hit)
-                    soundChoice(.hit1)
+    private func settingItemShell<Content: View>(id: SettingItemID, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            content()
+            if isNoteVisible(id), let text = id.noteText {
+                note(text)
+            }
+        }
+        .padding(.leading, 8)
+        .overlay(alignment: .leading) {
+            Rectangle()
+                .fill(isModified(id) ? Color.panelBlue : Color.clear)
+                .frame(width: 2.5)
+        }
+    }
+
+    private func itemAccessories(_ id: SettingItemID) -> some View {
+        HStack(spacing: 2) {
+            if id.noteText != nil {
+                let open = isNoteVisible(id)
+                Button {
+                    toggleNote(id)
+                } label: {
+                    Image(systemName: open ? "questionmark.circle.fill" : "questionmark.circle")
+                        .font(.system(size: style.isCompact ? 13 : 15))
+                        .foregroundColor(open ? Color.panelBlue : Color.white.opacity(0.45))
+                        .frame(width: 26, height: 26)
+                        .contentShape(Rectangle())
                 }
-                HStack(spacing: style.isCompact ? 10 : 16) {
-                    soundChoice(.hit2)
-                    soundChoice(.sampleNormal)
-                }
+                .buttonStyle(.plain)
             }
 
-            note("ノーツサウンドは、再生中にノーツが再生ラインに触れる瞬間と、テストプレイで叩いた瞬間に鳴ります。0% で消せます。ノーツが同時に来たときは、個数が多いほど大きな音で鳴ります (\(KeySound.maxChord) 個以上は同じ大きさ)。")
+            let pinned = state.isSettingPinned(id.rawValue)
+            Button {
+                state.toggleSettingPin(id.rawValue)
+            } label: {
+                Image(systemName: pinned ? "star.fill" : "star")
+                    .font(.system(size: style.isCompact ? 12 : 14))
+                    .foregroundColor(pinned ? Color.panelBlue : Color.white.opacity(0.38))
+                    .frame(width: 26, height: 26)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private func checkItem(id: SettingItemID, isOn: Binding<Bool>) -> some View {
+        settingItemShell(id: id) {
+            HStack(spacing: 6) {
+                Button {
+                    isOn.wrappedValue.toggle()
+                } label: {
+                    HStack(spacing: style.isCompact ? 10 : 12) {
+                        ZStack {
+                            Rectangle()
+                                .stroke(isOn.wrappedValue ? Color.panelBlue : Color.white,
+                                        lineWidth: style.isCompact ? 1.5 : 2)
+                            if isOn.wrappedValue {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: style.checkMarkFont, weight: .bold))
+                                    .foregroundColor(Color.panelBlue)
+                            }
+                        }
+                        .frame(width: style.checkBoxSize, height: style.checkBoxSize)
+
+                        Text(id.title)
+                            .font(PanelFont.label(style.checkTitleFont))
+                            .foregroundColor(.white)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+
+                        Spacer(minLength: 0)
+                    }
+                    .frame(minHeight: style.isCompact ? 30 : 34)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                itemAccessories(id)
+            }
+        }
+    }
+
+    private func sliderItem(id: SettingItemID, text: String, value: Binding<Double>,
+                            range: ClosedRange<Double>, step: Double,
+                            onEditingChanged: ((Bool) -> Void)?) -> some View {
+        settingItemShell(id: id) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    Text(id.title)
+                        .font(PanelFont.label(style.settingTitleFont))
+                        .foregroundColor(.white)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                    Spacer(minLength: 4)
+                    Text(text)
+                        .font(PanelFont.label(style.settingTitleFont))
+                        .foregroundColor(Color.panelBlue)
+                    itemAccessories(id)
+                }
+                Slider(value: value, in: range, step: step, onEditingChanged: { editing in
+                    onEditingChanged?(editing)
+                })
+                .tint(Color.panelBlue)
+            }
+        }
+    }
+
+    /// 補助スライダー行 (波形・スペクトログラムの子項目用)
+    private func subSliderRow(title: String, text: String, value: Binding<Double>,
+                              range: ClosedRange<Double>, step: Double) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(title)
+                    .font(PanelFont.label(style.isCompact ? 13 : 17))
+                    .foregroundColor(Color.white.opacity(0.9))
+                Spacer(minLength: 8)
+                Text(text)
+                    .font(PanelFont.label(style.isCompact ? 13 : 17))
+                    .foregroundColor(Color.panelBlue)
+            }
+            Slider(value: value, in: range, step: step)
+                .tint(Color.panelBlue)
+        }
+    }
+
+    // MARK: - 個別複合項目
+
+    private var noteSoundItem: some View {
+        settingItemShell(id: .noteSound) {
+            VStack(alignment: .leading, spacing: style.formSpacing) {
+                HStack(spacing: 6) {
+                    Text(SettingItemID.noteSound.title)
+                        .font(PanelFont.label(style.settingTitleFont))
+                        .foregroundColor(.white)
+                    Spacer(minLength: 4)
+                    itemAccessories(.noteSound)
+                }
+                VStack(spacing: style.formSpacing) {
+                    HStack(spacing: style.isCompact ? 10 : 16) {
+                        soundChoice(.hit)
+                        soundChoice(.hit1)
+                    }
+                    HStack(spacing: style.isCompact ? 10 : 16) {
+                        soundChoice(.hit2)
+                        soundChoice(.sampleNormal)
+                    }
+                }
+            }
         }
     }
 
@@ -856,78 +1602,143 @@ private struct SettingWindowContent: View {
         }
     }
 
-    /// 背景画像の暗さ (背景画像を読み込んでいるときだけ)
-    @ViewBuilder
-    private var backgroundRows: some View {
-        if state.bgImage != nil {
-            VStack(alignment: .leading, spacing: style.sectionSpacing) {
-                sliderRow(title: "背景画像の暗さ", text: percent(state.bgDim),
-                          value: $state.bgDim, range: 0...0.95, step: 0.05, onEditingChanged: nil)
-                SideDivider()
+    private var waveformVisualItem: some View {
+        settingItemShell(id: .waveform) {
+            VStack(alignment: .leading, spacing: style.isCompact ? 8 : 10) {
+                HStack(spacing: 6) {
+                    Button {
+                        state.showWaveform.toggle()
+                    } label: {
+                        HStack(spacing: style.isCompact ? 10 : 12) {
+                            ZStack {
+                                Rectangle()
+                                    .stroke(state.showWaveform ? Color.panelBlue : Color.white,
+                                            lineWidth: style.isCompact ? 1.5 : 2)
+                                if state.showWaveform {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: style.checkMarkFont, weight: .bold))
+                                        .foregroundColor(Color.panelBlue)
+                                }
+                            }
+                            .frame(width: style.checkBoxSize, height: style.checkBoxSize)
+                            Text(SettingItemID.waveform.title)
+                                .font(PanelFont.label(style.checkTitleFont))
+                                .foregroundColor(.white)
+                            Spacer(minLength: 0)
+                        }
+                        .frame(minHeight: style.isCompact ? 30 : 34)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    itemAccessories(.waveform)
+                }
+
+                if state.showWaveform {
+                    subSliderRow(title: "波形の不透明度", text: percent(state.waveformOpacity),
+                                 value: $state.waveformOpacity, range: EditorState.visualOpacityRange, step: 0.05)
+                    subSliderRow(title: "波形のコントラスト", text: String(format: "%.2f", state.waveformContrast),
+                                 value: $state.waveformContrast, range: EditorState.visualContrastRange, step: 0.05)
+                }
             }
         }
     }
 
-    /// チェックボックス 10 個
-    private var checkRows: some View {
-        VStack(alignment: .leading, spacing: style.sectionSpacing) {
-            checkRow(title: "立ち上がりをはっきりさせる (伸ばす窓を小さく)",
-                     note: "伸ばした音の、ドラムなどの出だしのにじみが約半分になります (0.1倍で前46ms・後74ms → 前26ms・後36ms)。そのかわり 60Hz付近の低音が少しゆらぎます。次の再生から変わります。",
-                     isOn: $state.sharpStretch)
+    private var spectrogramVisualItem: some View {
+        settingItemShell(id: .spectrogram) {
+            VStack(alignment: .leading, spacing: style.isCompact ? 8 : 10) {
+                HStack(spacing: 6) {
+                    Button {
+                        state.showSpectrogram.toggle()
+                    } label: {
+                        HStack(spacing: style.isCompact ? 10 : 12) {
+                            ZStack {
+                                Rectangle()
+                                    .stroke(state.showSpectrogram ? Color.panelBlue : Color.white,
+                                            lineWidth: style.isCompact ? 1.5 : 2)
+                                if state.showSpectrogram {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: style.checkMarkFont, weight: .bold))
+                                        .foregroundColor(Color.panelBlue)
+                                }
+                            }
+                            .frame(width: style.checkBoxSize, height: style.checkBoxSize)
+                            Text(SettingItemID.spectrogram.title)
+                                .font(PanelFont.label(style.checkTitleFont))
+                                .foregroundColor(.white)
+                            Spacer(minLength: 0)
+                        }
+                        .frame(minHeight: style.isCompact ? 30 : 34)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
 
-            SideDivider()
+                    itemAccessories(.spectrogram)
+                }
 
-            checkRow(title: "beatが時系列順でないsegを置くのを許可する",
-                     note: "オフのとき (初期値): 直前に置いた seg (終点) より前の時間には、seg を置けません。Slide ツールでは、そこをタップすると「完」と同じく配置を終えます。Slide modify では、そこをタップすると選択が外れます。seg を縦にドラッグしても、前後の seg の時間を越えません。オンにすると、時間を行ったり来たりする seg や、始点より前 (beat がマイナス) の seg も置けます。",
-                     isOn: $state.allowUnorderedSeg)
+                if state.showSpectrogram {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("表示モード")
+                            .font(PanelFont.label(style.isCompact ? 13 : 17))
+                            .foregroundColor(Color.white.opacity(0.9))
+                        VStack(spacing: style.isCompact ? 6 : 8) {
+                            HStack(spacing: style.isCompact ? 8 : 10) {
+                                spectrogramModeChoice(.standard)
+                                spectrogramModeChoice(.harmonic)
+                            }
+                            spectrogramModeChoice(.edge2D)
+                        }
+                    }
 
-            SideDivider()
+                    subSliderRow(title: "スペクトログラムの不透明度", text: percent(state.spectrogramOpacity),
+                                 value: $state.spectrogramOpacity, range: EditorState.visualOpacityRange, step: 0.05)
+                    subSliderRow(title: "スペクトログラムのコントラスト", text: String(format: "%.2f", state.spectrogramContrast),
+                                 value: $state.spectrogramContrast, range: EditorState.visualContrastRange, step: 0.05)
 
-            checkRow(title: "slide modifyでのsegの移動で縦方向の移動を許可する",
-                     note: "オフのとき (初期値): Slide modify で seg を動かしても、横 (x) にだけ動きます。時間 (拍) は変わりません。オンにすると、縦にも動かせます (1/n 拍に吸着)。",
-                     isOn: $state.allowSegVerticalMove)
+                    if state.spectrogramMode == .harmonic {
+                        subSliderRow(title: "倍音集約の強さ", text: percent(state.harmonicStrength),
+                                     value: $state.harmonicStrength, range: EditorState.visualStrengthRange, step: 0.05)
+                        subSliderRow(title: "閾値 (ノイズカット)", text: percent(state.harmonicThreshold),
+                                     value: $state.harmonicThreshold, range: EditorState.visualThresholdRange, step: 0.02)
+                    } else if state.spectrogramMode == .edge2D {
+                        subSliderRow(title: "エッジ強調の強さ", text: percent(state.edgeStrength),
+                                     value: $state.edgeStrength, range: EditorState.visualStrengthRange, step: 0.05)
+                        subSliderRow(title: "閾値 (余韻カット)", text: percent(state.edgeThreshold),
+                                     value: $state.edgeThreshold, range: EditorState.visualThresholdRange, step: 0.02)
+                    }
+                }
+            }
+        }
+    }
 
-            SideDivider()
+    private func spectrogramModeChoice(_ mode: SpectrogramMode) -> some View {
+        SideChoice(title: mode.title, selected: state.spectrogramMode == mode) {
+            state.spectrogramMode = mode
+        }
+    }
 
-            checkRow(title: "grid alignがオンの時、グリッド上に常にノーツの中心を合わせる",
-                     note: "オンのとき (初期値・本家と同じ): ノーツを動かすと、動かした先でいちばん近いグリッド線に中心が吸着します。置いたときと同じ座標になるので、グリッドに乗っていないノーツを動かして、置いたノーツに重ねても中心が必ずそろいます。スライドは始点と各 seg の中心がそれぞれ吸着します。オフにすると、動かす前の位置から「グリッド1マスの整数倍」だけずらす固定変位になります。",
-                     isOn: $state.gridCenterAlign)
-
-            SideDivider()
-
-            checkRow(title: "既存のノーツを再スナップする",
-                     note: "オフのとき (初期値): 選択したノーツを上下 (時間軸方向) に動かすと、指の移動量を 1/n 拍 (LFB) の整数倍に丸めた量だけ、いまの拍からずらします。もともとの LFB からのズレはそのまま保存されます。たとえば LFB を 24 にして 1 マス上へ → 32 に変えて 1 マス下へ戻すと、1/24 − 1/32 = 1/96 拍のズレのノーツを作れます (本家 Malody の手法)。オンにすると、動かした先でいちばん近い LFB の線に吸着します (以前の動き。ズレは消えます)。",
-                     isOn: $state.resnapExistingNotes)
-
-            SideDivider()
-
-            checkRow(title: "time rangeを用いたコピペで始点beatから最初のノーツまでの長さを保存する",
-                     note: "オフのとき (初期値): Copy は、いちばん前のノーツの拍を基準にします。Paste すると、そのノーツが再生ラインの位置 (LFB の線) に来るので、もとのノーツが LFB に乗っていなくても、貼り付けた先ではズレが消えます。オンにすると、Time range の範囲が出ている間の Copy は、範囲の始点の拍を基準にします。Paste すると範囲の始点が再生ラインに来て、始点から最初のノーツまでの縦のズレ (たとえば 25:273/18392 の 273/18392 拍ぶん) もそのまま保たれます。再生ラインを範囲の始点に合わせて貼ると、もとのノーツと同じ拍に重なります (同時押し用)。Time range を抜けたあとの Copy は、この設定がオンでも最初のノーツが基準です。",
-                     isOn: $state.copyKeepsRangeOffset)
-
-            SideDivider()
-
-            checkRow(title: "レーンからノーツをはみ出せる",
-                     note: "オフのとき (初期値): ノーツの端がレーンの外枠から出ないようになります。置く・動かす・幅を変える・seg を置く / 動かすのすべてが対象です。Grid align がオンのときも、端が外枠を越えるグリッド線には中心を合わせず、端が外枠ぴったりになる位置に止まります (端が収まるときは、今までどおり中心がグリッド線に合います)。オンにすると、ノーツの中心がレーンの中にあればよく、端は外へはみ出せます (以前の動き)。プラグインが置くノーツや、すでにはみ出している譜面は変わりません。",
-                     isOn: $state.allowNoteOverflow)
-
-            SideDivider()
-
-            checkRow(title: "現在位置を分割(LFB)の線にスナップする",
-                     note: "オンのとき (初期値): レーン・左の帯・シークバーを動かすと、再生ラインの位置が、いつも分割 (1/n 拍) の線の上で止まります。線から線へ動かして、時刻表示の差を見れば、分割 1 マスが何 ms かが分かります (分割 1/1 なら 1 拍が何 ms か)。再生を止めた位置と、「この拍へ飛ぶ」操作の位置は、そのままです。オフにすると、指の動きに合わせて線の間にも止まります。",
-                     isOn: $state.snapViewToLFB)
-
-            SideDivider()
-
-            checkRow(title: "曲の長さ・スクロールの範囲を制限する",
-                     note: "オンのとき (初期値): 音源があるときは「曲の長さ + 60 秒」(音源がないときは 3 時間) より遠い点 (絶対値。マイナス側も) と有限でない値は、曲の長さの計算から除きます。再生ラインは 0 〜 曲の終わりの間だけを動き、シークバーのノーツ密度も 0 〜 曲の長さの外のノーツは数えません。オフにすると、遠い点も曲の長さに含め (nan / inf だけは除きます)、再生ラインは 0 拍より前 (マイナスの拍) にも、曲の終わりより先にも動かせます。マイナスの位置では、分割線・拍の番号・時刻に「-」が出ます。シークバーの密度は、範囲の外のノーツを両端の棒に寄せて数えます。譜面のデータは、どちらでも書き換えません。ノーツの配置は、オフでも 0 拍より前にはできません。",
-                     isOn: $state.clampToSongLength)
-
-            SideDivider()
-
-            checkRow(title: "Undo / Redo を 2 点 / 3 点同時押しで行う",
-                     note: "オフのとき (初期値): Undo / Redo は、EDIT の右メニューの ↶ ↷ ボタンで行います。オンにすると、お絵描きソフトと同じく、EDIT 中に画面を 2 本の指でタップすると Undo、3 本の指でタップすると Redo になり、右メニューの ↶ ↷ ボタンは消えます (そのぶんアイコンを縦に大きくできます)。指が動いたとき (ピンチ・スクロール)、指を置いたままのとき、4 本以上のときは、タップとは見なしません。右ウィンドウ・ダイアログ・UI調整モードが出ているあいだは働きません。2 本 / 3 本指のタップで、1 本目の指のノーツの配置や選択の変更は取り消されます。",
-                     isOn: $state.twoFingerUndoRedo)
+    private var overflowToolsItem: some View {
+        settingItemShell(id: .overflowTools) {
+            VStack(alignment: .leading, spacing: style.formSpacing) {
+                HStack(spacing: 6) {
+                    Text(SettingItemID.overflowTools.title)
+                        .font(PanelFont.label(style.settingTitleFont))
+                        .foregroundColor(.white)
+                    Spacer(minLength: 4)
+                    itemAccessories(.overflowTools)
+                }
+                SideButton(title: "はみ出しノーツを数える") {
+                    let r = state.overflowNotes()
+                    if r.count == 0 {
+                        state.showToast("はみ出しているノーツはありません", seconds: 2.6)
+                    } else if let b = r.firstBeat {
+                        state.showToast("はみ出し: \(r.count) 個 (最初は \(b.label))", seconds: 2.6)
+                    }
+                }
+                SideButton(title: "はみ出しを枠に収める") {
+                    state.fixOverflowNotes()
+                }
+            }
         }
     }
 
@@ -952,237 +1763,5 @@ private struct SettingWindowContent: View {
             .foregroundColor(Color.white.opacity(0.55))
             .frame(maxWidth: .infinity, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
-    }
-
-    /// 名前と今の値 (水色) を 1 行に、その下にスライダー
-    private func sliderRow(title: String, text: String, value: Binding<Double>,
-                           range: ClosedRange<Double>, step: Double,
-                           onEditingChanged: ((Bool) -> Void)?) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack {
-                Text(title)
-                    .font(PanelFont.label(style.settingTitleFont))
-                    .foregroundColor(.white)
-                Spacer(minLength: 8)
-                Text(text)
-                    .font(PanelFont.label(style.settingTitleFont))
-                    .foregroundColor(Color.panelBlue)
-            }
-            Slider(value: value, in: range, step: step, onEditingChanged: { editing in
-                onEditingChanged?(editing)
-            })
-            .tint(Color.panelBlue)
-        }
-    }
-
-    /// 長押しで選択解除までの秒数 (1.0〜5.0 秒、0.1 秒刻み。保存される)
-    private var holdRow: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            sliderRow(title: "長押しで選択解除", text: String(format: "%.1f 秒", state.holdDeselectSec),
-                      value: $state.holdDeselectSec, range: EditorState.holdRange, step: 0.1,
-                      onEditingChanged: nil)
-            note("編集ツールを選んでいないとき、レーンを動かさずに押し続けると、選択中のノーツが全部解除されます。")
-        }
-    }
-
-    /// タッチエフェクト (保存される。初期値オフ)。テストプレイと同じ白い輪と赤い丸を、エディタの画面にも出す (TouchEffect.swift)
-    private var touchEffectRow: some View {
-        checkRow(title: "タッチエフェクト",
-                 note: "オンにすると、画面に触れた所に白い輪が広がって消え、触れている間は赤い半透明の丸が指についてきます (テストプレイと同じ見た目)。レーン・左の帯・シークバー・右のボタンなど、エディタのどこを触っても出ます。操作の邪魔はしません。テストプレイ中は、これまでどおりテストプレイ側の表示です。",
-                 isOn: $state.touchEffect)
-    }
-
-    /// 波形 / スペクトログラムをレーンの背景に重ねる (保存される。初期値オフ)。オンにした最初の 1 回だけ曲を計算する (AudioVisuals.swift)
-    private var audioVisualRows: some View {
-        VStack(alignment: .leading, spacing: style.sectionSpacing) {
-            waveformVisualSection
-            SideDivider()
-            spectrogramVisualSection
-        }
-    }
-
-    private var waveformVisualSection: some View {
-        VStack(alignment: .leading, spacing: style.isCompact ? 10 : 12) {
-            checkRow(title: "波形を表示", isOn: $state.showWaveform)
-            if state.showWaveform {
-                sliderRow(title: "波形の不透明度", text: percent(state.waveformOpacity),
-                          value: $state.waveformOpacity, range: EditorState.visualOpacityRange, step: 0.05,
-                          onEditingChanged: nil)
-                sliderRow(title: "波形のコントラスト", text: String(format: "%.2f", state.waveformContrast),
-                          value: $state.waveformContrast, range: EditorState.visualContrastRange, step: 0.05,
-                          onEditingChanged: nil)
-            }
-        }
-    }
-
-    private var spectrogramVisualSection: some View {
-        VStack(alignment: .leading, spacing: style.isCompact ? 10 : 12) {
-            checkRow(title: "スペクトログラムを表示", isOn: $state.showSpectrogram)
-            if state.showSpectrogram {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("表示モード")
-                        .font(PanelFont.label(style.settingTitleFont))
-                        .foregroundColor(.white)
-                    VStack(spacing: style.isCompact ? 6 : 8) {
-                        HStack(spacing: style.isCompact ? 8 : 10) {
-                            spectrogramModeChoice(.standard)
-                            spectrogramModeChoice(.harmonic)
-                        }
-                        spectrogramModeChoice(.edge2D)
-                    }
-                    note(spectrogramModeNote)
-                }
-
-                sliderRow(title: "スペクトログラムの不透明度", text: percent(state.spectrogramOpacity),
-                          value: $state.spectrogramOpacity, range: EditorState.visualOpacityRange, step: 0.05,
-                          onEditingChanged: nil)
-                sliderRow(title: "スペクトログラムのコントラスト", text: String(format: "%.2f", state.spectrogramContrast),
-                          value: $state.spectrogramContrast, range: EditorState.visualContrastRange, step: 0.05,
-                          onEditingChanged: nil)
-
-                if state.spectrogramMode == .harmonic {
-                    sliderRow(title: "倍音集約の強さ", text: percent(state.harmonicStrength),
-                              value: $state.harmonicStrength, range: EditorState.visualStrengthRange, step: 0.05,
-                              onEditingChanged: nil)
-                    sliderRow(title: "閾値 (ノイズカット)", text: percent(state.harmonicThreshold),
-                              value: $state.harmonicThreshold, range: EditorState.visualThresholdRange, step: 0.02,
-                              onEditingChanged: nil)
-                } else if state.spectrogramMode == .edge2D {
-                    sliderRow(title: "エッジ強調の強さ", text: percent(state.edgeStrength),
-                              value: $state.edgeStrength, range: EditorState.visualStrengthRange, step: 0.05,
-                              onEditingChanged: nil)
-                    sliderRow(title: "閾値 (余韻カット)", text: percent(state.edgeThreshold),
-                              value: $state.edgeThreshold, range: EditorState.visualThresholdRange, step: 0.02,
-                              onEditingChanged: nil)
-                }
-            }
-        }
-    }
-
-    private func spectrogramModeChoice(_ mode: SpectrogramMode) -> some View {
-        SideChoice(title: mode.title, selected: state.spectrogramMode == mode) {
-            state.spectrogramMode = mode
-        }
-    }
-
-    private var spectrogramModeNote: String {
-        switch state.spectrogramMode {
-        case .standard:
-            return "通常: 周波数 (低音→高音) を等間隔に表示します。"
-        case .harmonic:
-            return "倍音集約 (メロディ向け): 横軸を C1〜C7 の対数音階にし、倍音の縞模様を抑えて基音の音程をくっきり表示します。"
-        case .edge2D:
-            return "2Dエッジ強調 (ドラム向け): 余韻やリバーブを抑え、各帯域の発音した瞬間のアタックだけを鋭く浮かび上がらせます。"
-        }
-    }
-
-    /// 表示の調整 (主に iPhone 向け): 小さい文字の拡大率 / UI調整モード / Adv. メニューの幅 / ノーツの切り取り。どれも保存される
-    /// (VStack の 1 ブロックは 10 個までなので、まとまりごとに分けてある)
-    private var displayRows: some View {
-        VStack(alignment: .leading, spacing: style.sectionSpacing) {
-            textSizeRows
-            SideDivider()
-            noteHeightRow
-            SideDivider()
-            uiAdjustRow
-            SideDivider()
-            advAndClipRows
-        }
-    }
-
-    /// 小さい文字の大きさ (100% 〜 300%)
-    private var textSizeRows: some View {
-        VStack(alignment: .leading, spacing: style.sectionSpacing) {
-            sliderRow(title: "小さい文字の大きさ", text: percent(state.smallTextScale),
-                      value: $state.smallTextScale, range: EditorState.smallTextScaleRange, step: 0.05,
-                      onEditingChanged: nil)
-            note("SETTING の説明文や Adv. メニューの文字など、小さく書かれた文字の拡大率です (iPhone 表示のときだけ効きます)。100% 〜 300% まで変えられます。")
-            SideDivider()
-            sliderRow(title: "メニューの文字の大きさ", text: percent(state.menuScale),
-                      value: $state.menuScale, range: EditorState.menuScaleRange, step: 0.05,
-                      onEditingChanged: nil)
-            note("LFB (分割)・再生速度のメニューと、EDIT の More (•••) のメニューの大きさです。文字に合わせて、アイコンと枠も同じ倍率で大きくなります (iPad でも iPhone でも効きます)。100% 〜 200% まで。メニューが画面の縦からはみ出さないよう、項目の多い LFB (分割) は 150% 付近が上限になります。")
-        }
-    }
-
-    /// ノーツの縦幅 (100% 〜 240%、保存される)。タップ / ウィップの棒の見た目の高さと、触れる範囲 (当たり判定) の高さが、同じ倍率で変わる
-    private var noteHeightRow: some View {
-        VStack(alignment: .leading, spacing: style.sectionSpacing) {
-            sliderRow(title: "ノーツの縦幅", text: percent(state.noteHeightScale),
-                      value: $state.noteHeightScale, range: EditorState.noteHeightScaleRange, step: 0.05,
-                      onEditingChanged: nil)
-            note("タップとウィップの縦の太さを変えます。見た目と、触れて選べる範囲の縦幅が、同じ倍率で広がります (100% が従来どおりで、240% まで)。iPhone でノーツに触りにくいときに大きくしてください。棒の下端は拍の線の上に乗ったまま、上へ伸びます。スライドの点・リボンは変わりません。")
-        }
-    }
-
-    /// UI調整モード: オンにすると SETTING が閉じて、画面構成だけを編集するモードになる (UIAdjust.swift)
-    private var uiAdjustRow: some View {
-        checkRow(title: "UI調整モード",
-                 note: "オンにすると、譜面の編集や再生はできなくなり、画面構成だけを編集するモードになります。左の帯の右端を右へドラッグすると帯の幅が広がり、ズーム (−/＋) と FX のボタンも大きくなります (FX は、ノッチ / ダイナミックアイランドに掛かるときは、それを跨いで下へ移ります)。右メニューの左端を左へドラッグすると、右メニューのアイコンが大きくなります。縦に収まらなくなったり、アイコン同士の間隔が今より狭くなる大きさにはなりません (EDIT 中はアイコンが多いので、あまり大きくなりません)。画面の「完了」で、もとの画面に戻ります。",
-                 isOn: Binding(
-                    get: { state.uiAdjustMode },
-                    set: { on in
-                        if on { state.enterUIAdjust() } else { state.exitUIAdjust() }
-                    }))
-    }
-
-    /// プラグインメニューの幅 / ノーツの切り取り / はみ出しノーツ
-    private var advAndClipRows: some View {
-        VStack(alignment: .leading, spacing: style.sectionSpacing) {
-            sliderRow(title: "プラグインメニューの幅", text: "\(Int(state.advPanelWidth))pt",
-                      value: $state.advPanelWidth, range: EditorState.advPanelWidthRange, step: 4,
-                      onEditingChanged: nil)
-            note("Adv. (λ) を開いたときのメニューの幅です。広げるぶん、レーンは細くなります。")
-            SideDivider()
-            checkRow(title: "ノーツをレーンの枠で切り取る (表示のみ)",
-                     note: "オンにすると、レーンの枠 (x: 0〜255) からはみ出して描かれるノーツを、枠の端で切って描きます。譜面データは変わりません。はみ出しが譜面データ側の問題かどうかを切り分けるための確認用です。",
-                     isOn: $state.clipNotesToTrack)
-            SideDivider()
-            SideButton(title: "はみ出しノーツを数える") {
-                let r = state.overflowNotes()
-                if r.count == 0 {
-                    state.showToast("はみ出しているノーツはありません", seconds: 2.6)
-                } else if let b = r.firstBeat {
-                    state.showToast("はみ出し: \(r.count) 個 (最初は \(b.label))", seconds: 2.6)
-                }
-            }
-            SideButton(title: "はみ出しを枠に収める") {
-                state.fixOverflowNotes()
-            }
-            note("描画は譜面データに忠実なので、データの端が x: 0〜255 の外にあるノーツは、そのまま外へ描かれます (Malody から持ってきた譜面や、プラグインが置いたノーツに多い)。「枠に収める」は、幅は変えずに中心を内側へ寄せて収めます。Undo で戻せます。")
-        }
-    }
-
-    /// 白い縁取りの四角 (BPM / Effect の入力欄と同じ線) のチェックボックス。オンのときは水色のチェック
-    private func checkRow(title: String, note noteText: String? = nil, isOn: Binding<Bool>) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Button {
-                isOn.wrappedValue.toggle()
-            } label: {
-                HStack(spacing: style.isCompact ? 10 : 12) {
-                    ZStack {
-                        Rectangle()
-                            .stroke(isOn.wrappedValue ? Color.panelBlue : Color.white, lineWidth: style.isCompact ? 1.5 : 2)
-                        if isOn.wrappedValue {
-                            Image(systemName: "checkmark")
-                                .font(.system(size: style.checkMarkFont, weight: .bold))
-                                .foregroundColor(Color.panelBlue)
-                        }
-                    }
-                    .frame(width: style.checkBoxSize, height: style.checkBoxSize)
-                    Text(title)
-                        .font(PanelFont.label(style.checkTitleFont))
-                        .foregroundColor(.white)
-                        .multilineTextAlignment(.leading)
-                    Spacer(minLength: 0)
-                }
-                .frame(minHeight: style.isCompact ? 32 : 36)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            if let noteText = noteText {
-                note(noteText)
-            }
-        }
     }
 }

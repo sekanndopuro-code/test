@@ -244,6 +244,37 @@ final class Milestone2Tests: XCTestCase {
         XCTAssertEqual(reloaded.advPanelWidth, EditorSettings.advPanelWidthRange.upperBound, accuracy: 1e-9)
     }
 
+    func testEditorSettingsUIPreferencesAndCatalogSearch() {
+        let ud = makeIsolatedDefaults()
+        let settings = EditorSettings(defaults: ud)
+        XCTAssertFalse(settings.showSettingNotes, "説明文の初期値は非表示であること")
+        XCTAssertTrue(settings.pinnedSettingIDs.isEmpty)
+
+        settings.showSettingNotes = true
+        settings.toggleSettingPin(SettingItemID.gridCenterAlign.rawValue)
+        settings.toggleSettingPin(SettingItemID.waveform.rawValue)
+        XCTAssertTrue(settings.isSettingPinned(SettingItemID.gridCenterAlign.rawValue))
+        XCTAssertEqual(settings.pinnedSettingIDs, [SettingItemID.gridCenterAlign.rawValue, SettingItemID.waveform.rawValue])
+
+        let reloaded = EditorSettings(defaults: ud)
+        XCTAssertTrue(reloaded.showSettingNotes)
+        XCTAssertEqual(reloaded.pinnedSettingIDs, [SettingItemID.gridCenterAlign.rawValue, SettingItemID.waveform.rawValue])
+
+        reloaded.toggleSettingPin(SettingItemID.gridCenterAlign.rawValue)
+        XCTAssertFalse(reloaded.isSettingPinned(SettingItemID.gridCenterAlign.rawValue))
+        XCTAssertEqual(reloaded.pinnedSettingIDs, [SettingItemID.waveform.rawValue])
+
+        // 全項目がいずれかのカテゴリに属し、キーワード検索がヒットすること
+        let categorizedCount = SettingTab.allCases
+            .filter { $0.isCategory }
+            .reduce(0) { $0 + SettingItemID.items(in: $1).count }
+        XCTAssertEqual(categorizedCount, SettingItemID.allCases.count)
+        XCTAssertTrue(SettingItemID.allowUnorderedSeg.matches(query: "seg"))
+        XCTAssertTrue(SettingItemID.resnapExistingNotes.matches(query: "スナップ"))
+        XCTAssertTrue(SettingItemID.waveform.matches(query: "波形"))
+        XCTAssertFalse(SettingItemID.musicVolume.matches(query: "スペクトログラム"))
+    }
+
     // MARK: - 5. EditorLayoutMetrics Pure Function Tests
 
     func testEditorLayoutMetricsAcrossDevices() {
