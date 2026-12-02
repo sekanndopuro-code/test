@@ -88,6 +88,7 @@ final class GameView: UIView, MTKViewDelegate {
     // 幾何
     private var plane = SlidePlane(width: 1, height: 1)
     private var laidOutSize = CGSize.zero
+    private var pendingRedrawOnForeground = false
 
     // Metal ビュー & バッファ
     private let mtkView: MTKView
@@ -222,7 +223,11 @@ final class GameView: UIView, MTKViewDelegate {
             engine.areaWidth = Float(w)
             engine.fieldWidth = Float(w)
             refreshHUDCaches(wall: uptime(), force: true)
-            if window != nil { mtkView.draw() }
+            if MetalContext.isForegroundDrawable(for: mtkView) {
+                mtkView.draw()
+            } else if window != nil {
+                pendingRedrawOnForeground = true
+            }
         }
     }
 
@@ -274,6 +279,14 @@ final class GameView: UIView, MTKViewDelegate {
         let nc = NotificationCenter.default
         observers.append(nc.addObserver(forName: UIApplication.willResignActiveNotification,
                                         object: nil, queue: .main) { [weak self] _ in self?.pause() })
+        observers.append(nc.addObserver(forName: UIApplication.didBecomeActiveNotification,
+                                        object: nil, queue: .main) { [weak self] _ in
+            guard let self = self, self.pendingRedrawOnForeground else { return }
+            self.pendingRedrawOnForeground = false
+            if MetalContext.isForegroundDrawable(for: self.mtkView) {
+                self.mtkView.draw()
+            }
+        })
         observers.append(nc.addObserver(forName: AVAudioSession.interruptionNotification,
                                         object: nil, queue: .main) { [weak self] _ in self?.pause() })
         observers.append(nc.addObserver(forName: AVAudioSession.routeChangeNotification,
@@ -865,6 +878,10 @@ final class GameView: UIView, MTKViewDelegate {
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
     func draw(in view: MTKView) {
+        guard MetalContext.isForegroundDrawable(for: view) else {
+            pendingRedrawOnForeground = true
+            return
+        }
         guard let ctx = MetalContext.shared,
               let arena = frameArena,
               view.bounds.width > 1, view.bounds.height > 1 else { return }

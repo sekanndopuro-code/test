@@ -57,6 +57,8 @@ lua_State *mlua_create(void *swiftBridge,
                        MLuaSpriteSetFn spriteSetFn,
                        MLuaBlobReleaseFn blobReleaseFn,
                        MLuaBlobAccessFn blobAccessFn);
+/// VM 単位のメモリ上限 (バイト) を設定する (0 は無制限。既定は 192MB)
+void mlua_set_memory_limit(lua_State *L, size_t maxBytes);
 /// lua_close (全 MLuaBlob の __gc が走る) → その後に内部コンテキストを解放する
 void mlua_destroy(lua_State *L);
 

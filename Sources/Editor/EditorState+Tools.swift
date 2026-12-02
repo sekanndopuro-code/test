@@ -467,8 +467,7 @@ extension EditorState {
         if delta == .zero { return orig }
         let b = orig + delta
         if resnapExistingNotes { return b }
-        let g = gcdInt(b.numerator, b.d)
-        return Beat.ticks(b.numerator / g, den: b.d / g)
+        return b.reduced
     }
 
     /// 中心をグリッド線に合わせる移動 (gridCenterAlign がオン)。

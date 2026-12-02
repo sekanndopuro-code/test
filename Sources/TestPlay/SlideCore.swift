@@ -47,10 +47,22 @@ struct SlideBeat: Equatable {
     /// beatValue = (double)拍 + (double)(float32)分数 (§2.3 / 付録 B.2)
     var value: Double { Double(m) + Double(frac) }
 
-    /// 辞書式の大小 (拍 int → 分数のクロス乗算)。本家のノーツ整列・タイミングレコード選択はこれ (§4.1 項目 4)
+    /// 辞書式の大小 (拍 int → 分数の 128bit クロス乗算)。本家のノーツ整列・タイミングレコード選択はこれ (§4.1 項目 4)
     static func lexLess(_ a: SlideBeat, _ b: SlideBeat) -> Bool {
         if a.m != b.m { return a.m < b.m }
-        return a.n * b.d < b.n * a.d
+        let lhsNeg = (a.n < 0) != (b.d < 0)
+        let rhsNeg = (b.n < 0) != (a.d < 0)
+        let lhsZero = (a.n == 0 || b.d == 0)
+        let rhsZero = (b.n == 0 || a.d == 0)
+        let lhsSign = lhsZero ? 0 : (lhsNeg ? -1 : 1)
+        let rhsSign = rhsZero ? 0 : (rhsNeg ? -1 : 1)
+        if lhsSign != rhsSign { return lhsSign < rhsSign }
+        if lhsSign == 0 { return false }
+        let l = a.n.magnitude.multipliedFullWidth(by: b.d.magnitude)
+        let r = b.n.magnitude.multipliedFullWidth(by: a.d.magnitude)
+        let magLess = (l.high != r.high) ? (l.high < r.high) : (l.low < r.low)
+        let magGreater = (l.high != r.high) ? (l.high > r.high) : (l.low > r.low)
+        return lhsSign > 0 ? magLess : magGreater
     }
 }
 

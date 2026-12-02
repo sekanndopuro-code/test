@@ -465,9 +465,15 @@ final class ChartDocument {
         }
     }
 
-    private static func writeSerializedChart(_ data: Data, name: String, url: URL, baseline: DiskBaseline) -> (state: SaveState, conflict: Bool) {
-        let dir = appFolder()
-        try? data.write(to: dir.appendingPathComponent(name), options: .atomic)
+    static func writeSerializedChart(_ data: Data, name: String, url: URL, baseline: DiskBaseline, localDir: URL? = nil) -> (state: SaveState, conflict: Bool) {
+        let dir = localDir ?? appFolder()
+        let localSaved: Bool
+        do {
+            try data.write(to: dir.appendingPathComponent(name), options: .atomic)
+            localSaved = true
+        } catch {
+            localSaved = false
+        }
         if let now = try? Data(contentsOf: url), baseline.hasConflict(with: now) {
             try? data.write(to: dir.appendingPathComponent(copyName(name, "editor")), options: .atomic)
             return (.conflict, true)
@@ -477,7 +483,7 @@ final class ChartDocument {
             baseline.set(data: data)
             return (.saved, false)
         } catch {
-            return (.localOnly, false)
+            return (localSaved ? .localOnly : .failed, false)
         }
     }
 

@@ -1,14 +1,15 @@
 import Foundation
 
 func gcdInt(_ a: Int, _ b: Int) -> Int {
-    var x = abs(a)
-    var y = abs(b)
+    var x = a.magnitude
+    var y = b.magnitude
     while y != 0 {
         let t = x % y
         x = y
         y = t
     }
-    return x == 0 ? 1 : x
+    if x == 0 { return 1 }
+    return x > UInt(Int.max) ? Int.max : Int(x)
 }
 
 /// Malody の beat 表記 [整数部, 分子, 分母] (= 整数部 + 分子/分母)。
@@ -25,8 +26,9 @@ struct Beat: Comparable, Hashable {
     }
 
     static let zero = Beat(0, 0, 1)
+    /// 本家 Malody (32bit int) と互換を保つ安全な分母上限 (2^30)
+    static let maxSafeDenominator = 1 << 30
 
-    var numerator: Int { m * d + n }
     var value: Double { Double(m) + Double(n) / Double(d) }
 
     /// m + n/d を「0 <= n < d」の形に正規化する。
@@ -45,6 +47,14 @@ struct Beat: Comparable, Hashable {
     var normalizedBeat: Beat {
         let t = normalized
         return Beat(t.m, t.n, t.d)
+    }
+
+    /// 整数部 m を分離したまま小数部 (n, d) だけを約分する (m * d を計算しないためオーバーフローしない)
+    var reduced: Beat {
+        let t = normalized
+        if t.n == 0 { return Beat(t.m, 0, 1) }
+        let g = gcdInt(t.n, t.d)
+        return Beat(t.m, t.n / g, t.d / g)
     }
 
     /// 保存用の [整数部, 分子, 分母]。
@@ -81,15 +91,24 @@ struct Beat: Comparable, Hashable {
         out.append(0x5D)
     }
 
+    private static func sanitize(_ m: Int, _ n: Int, _ d: Int) -> (Int, Int, Int) {
+        let sm = (m == Int.min) ? (Int.min + 1) : m
+        let sn = (n == Int.min) ? (Int.min + 1) : n
+        let sd = max(1, d)
+        return (sm, sn, sd)
+    }
+
     init?(json: Any?) {
         guard let arr = json as? [NSNumber], arr.count >= 3 else { return nil }
-        self.init(arr[0].intValue, arr[1].intValue, arr[2].intValue)
+        let s = Self.sanitize(arr[0].intValue, arr[1].intValue, arr[2].intValue)
+        self.init(s.0, s.1, s.2)
     }
 
     /// JSONValue から読む。要素が全部数で、3 個以上あるときだけ (以前の `[NSNumber]` と同じ条件)
     init?(json: JSONValue?) {
         guard let arr = json?.arrayOfInts, arr.count >= 3 else { return nil }
-        self.init(arr[0], arr[1], arr[2])
+        let s = Self.sanitize(arr[0], arr[1], arr[2])
+        self.init(s.0, s.1, s.2)
     }
 
     /// t/den 拍 (負数も整数除算の floor で正確に分解)
@@ -102,11 +121,13 @@ struct Beat: Comparable, Hashable {
         return Beat(q0, r0, dd)
     }
 
-    /// 1/den 拍に最も近い Beat
+    /// 1/den 拍に最も近い Beat (非有限値や極端な値でもトラップしない)
     static func nearest(_ v: Double, den: Int) -> Beat {
-        let dd = max(1, den)
-        let whole = floor(v)
-        let fracTicks = Int(((v - whole) * Double(dd)).rounded())
+        guard v.isFinite else { return .zero }
+        let clamped = max(-1_000_000_000.0, min(1_000_000_000.0, v))
+        let dd = max(1, min(den, maxSafeDenominator))
+        let whole = floor(clamped)
+        let fracTicks = Int(((clamped - whole) * Double(dd)).rounded())
         return Beat(Int(whole), fracTicks, dd).normalizedBeat
     }
 
@@ -145,26 +166,47 @@ struct Beat: Comparable, Hashable {
         }
     }
 
-    /// 2つの分母の最小公倍数。大きくなりすぎる (2^40 超) ときは nil
+    /// 2つの分母の最小公倍数。本家互換の上限 (2^30) を超えるときは nil
     private static func commonDen(_ da: Int, _ db: Int) -> Int? {
+        guard da <= maxSafeDenominator, db <= maxSafeDenominator else { return nil }
         let q = (da / gcdInt(da, db)).multipliedReportingOverflow(by: db)
-        if q.overflow || q.partialValue > (1 << 40) { return nil }
+        if q.overflow || q.partialValue > maxSafeDenominator { return nil }
         return q.partialValue
     }
 
     static func + (a: Beat, b: Beat) -> Beat {
         let na = a.normalized
         let nb = b.normalized
-        guard let l = commonDen(na.d, nb.d) else { return nearest(a.value + b.value, den: 1_048_576) }
-        let sumN = na.n * (l / na.d) + nb.n * (l / nb.d)
-        return Beat(na.m + nb.m, sumN, l).normalizedBeat
+        guard let l = commonDen(na.d, nb.d) else { return nearest(a.value + b.value, den: 1_048_576).reduced }
+        let p1 = na.n.multipliedReportingOverflow(by: l / na.d)
+        let p2 = nb.n.multipliedReportingOverflow(by: l / nb.d)
+        let sumM = na.m.addingReportingOverflow(nb.m)
+        if p1.overflow || p2.overflow || sumM.overflow {
+            return nearest(a.value + b.value, den: 1_048_576).reduced
+        }
+        let sumN = p1.partialValue.addingReportingOverflow(p2.partialValue)
+        if sumN.overflow {
+            return nearest(a.value + b.value, den: 1_048_576).reduced
+        }
+        let res = Beat(sumM.partialValue, sumN.partialValue, l).normalizedBeat
+        return l > max(na.d, nb.d) ? res.reduced : res
     }
 
     static func - (a: Beat, b: Beat) -> Beat {
         let na = a.normalized
         let nb = b.normalized
-        guard let l = commonDen(na.d, nb.d) else { return nearest(a.value - b.value, den: 1_048_576) }
-        let diffN = na.n * (l / na.d) - nb.n * (l / nb.d)
-        return Beat(na.m - nb.m, diffN, l).normalizedBeat
+        guard let l = commonDen(na.d, nb.d) else { return nearest(a.value - b.value, den: 1_048_576).reduced }
+        let p1 = na.n.multipliedReportingOverflow(by: l / na.d)
+        let p2 = nb.n.multipliedReportingOverflow(by: l / nb.d)
+        let diffM = na.m.subtractingReportingOverflow(nb.m)
+        if p1.overflow || p2.overflow || diffM.overflow {
+            return nearest(a.value - b.value, den: 1_048_576).reduced
+        }
+        let diffN = p1.partialValue.subtractingReportingOverflow(p2.partialValue)
+        if diffN.overflow {
+            return nearest(a.value - b.value, den: 1_048_576).reduced
+        }
+        let res = Beat(diffM.partialValue, diffN.partialValue, l).normalizedBeat
+        return l > max(na.d, nb.d) ? res.reduced : res
     }
 }

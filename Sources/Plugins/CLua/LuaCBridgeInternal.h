@@ -22,9 +22,14 @@ typedef struct MLuaContext {
     MLuaBlobAccessFn blobAccessFn;
     lua_State *mainL;
     bool aborted;
+    bool oom;
+    size_t memUsed;
+    size_t memLimit;
     double deadlineCFAbsTime;
     double startTime;
 } MLuaContext;
+
+#define MLUA_DEFAULT_MEM_LIMIT ((size_t)192u * 1024u * 1024u)
 
 /// Lua の extra space (スレッド作成時に、メインスレッドのものがコピーされる) からコンテキストを取り出す
 static inline MLuaContext *mlua_ctx(lua_State *L) {
@@ -36,5 +41,8 @@ void mlua_arm_abort(lua_State *L);
 
 /// サンドボックス標準ライブラリ (LuaSandboxLibs.c)
 void mlua_open_sandbox_libs(lua_State *L);
+
+/// C 側で保護呼び出しを行い、Lua の longjmp (LUA_ERRMEM 等) が Swift スタックフレームを跨ぐのを防ぐ
+bool mlua_safe_call(lua_State *L, lua_CFunction fn, void *arg, int nresults);
 
 #endif

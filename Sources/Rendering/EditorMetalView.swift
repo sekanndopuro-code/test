@@ -278,6 +278,8 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
         private var labelOverlay: EditorLabelOverlay?
         private var displayObserverID: Int?
         private var memoryObserver: NSObjectProtocol?
+        private var activeObserver: NSObjectProtocol?
+        private var pendingRedrawOnForeground = false
 
         private var laneSize: CGSize = .zero
         private var spillL: CGFloat = 0
@@ -319,11 +321,21 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
             ) { [weak self] _ in
                 self?.geometryCache.invalidate()
             }
+            activeObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                guard let self = self, self.pendingRedrawOnForeground else { return }
+                self.pendingRedrawOnForeground = false
+                self.requestRedraw(force: true)
+            }
         }
 
         deinit {
             detach()
             if let o = memoryObserver { NotificationCenter.default.removeObserver(o) }
+            if let o = activeObserver { NotificationCenter.default.removeObserver(o) }
         }
 
         func attach(view: MTKView) {
@@ -376,8 +388,11 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
 
         func renderNow() {
             guard let view = mtkView else { return }
-            guard view.window != nil,
-                  view.bounds.width > 1, view.bounds.height > 1,
+            guard MetalContext.isForegroundDrawable(for: view) else {
+                pendingRedrawOnForeground = true
+                return
+            }
+            guard view.bounds.width > 1, view.bounds.height > 1,
                   laneSize.width > 1, laneSize.height > 1 else {
                 if !hasRenderedFrame { scheduleRetry() }
                 return
@@ -420,6 +435,10 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
         }
 
         func draw(in view: MTKView) {
+            guard MetalContext.isForegroundDrawable(for: view) else {
+                pendingRedrawOnForeground = true
+                return
+            }
             guard let ctx = MetalContext.shared,
                   let st = state,
                   let arena = frameArena,
@@ -1059,8 +1078,12 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
         ) {
             var d = max(1, den)
             while d > 1 && pxPerBeat / Double(d) < 6 { d = d / Self.smallestPrime(d) }
-            let t0 = Int(floor(b0 * Double(d)))
-            let t1 = Int(ceil(b1 * Double(d)))
+            let s0 = b0 * Double(d)
+            let s1 = b1 * Double(d)
+            guard s0.isFinite, s1.isFinite,
+                  abs(s0) < 1e15, abs(s1) < 1e15 else { return }
+            let t0 = Int(floor(s0))
+            let t1 = Int(ceil(s1))
             if t1 < t0 || t1 - t0 > 800 { return }
             let x0 = ox + Float(g.trackL)
             let w = Float(g.trackW)

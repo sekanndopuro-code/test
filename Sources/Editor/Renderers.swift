@@ -679,8 +679,11 @@ enum StripRenderer {
         let b1 = vb + Double(H - center) / ppb
         var d = max(1, state.snapDen)
         while d > 1 && ppb / Double(d) < 6 { d = d / smallestPrime(d) }
-        let t0 = Int(floor(b0 * Double(d)))
-        let t1 = Int(ceil(b1 * Double(d)))
+        let s0 = b0 * Double(d)
+        let s1 = b1 * Double(d)
+        let validRange = s0.isFinite && s1.isFinite && abs(s0) < 1e15 && abs(s1) < 1e15
+        let t0 = validRange ? Int(floor(s0)) : 1
+        let t1 = validRange ? Int(ceil(s1)) : 0
         if t1 >= t0 && t1 - t0 < 1500 {
             // 色・太さごとの 6 バケットへバッチ結合し、1,500 回 → 最大 6 回の stroke に削減
             var pBeat = Path()      // rem == 0

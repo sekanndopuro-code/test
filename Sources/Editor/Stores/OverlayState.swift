@@ -12,6 +12,7 @@ final class OverlayState {
     var sidePanel: SidePanel? = nil
     var showGridDialog: Bool = false
     var showTestDialog: Bool = false
+    var showQuitSaveFailedAlert: Bool = false
     var uiAdjustMode: Bool = false
     var toast: String? = nil
     var reviewNoticeTick: Int = 0

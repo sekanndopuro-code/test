@@ -345,4 +345,47 @@ final class Lua54EngineTests: XCTestCase {
             XCTAssertEqual(e.info.error, "", e.fileName)
         }
     }
+
+    // MARK: - C-2: VM メモリ上限と Swift 境界 longjmp 安全テスト
+
+    func testMemoryLimitStopsRunawayScriptCleanly() {
+        let bridge = PluginBridge(state: nil, pluginName: "oom_test")
+        let vm = LuaVM(bridge: bridge)
+        vm.setMemoryLimit(2 * 1024 * 1024) // 2MB
+        let src = """
+        function Run()
+            local s = "abcdefgh"
+            for i = 1, 30 do
+                s = s .. s
+            end
+        end
+        """
+        let result = vm.run(source: src, chunkName: "oom.lua")
+        if case .failed(let msg) = result {
+            XCTAssertTrue(msg.contains("メモリ上限"), "unexpected error: \(msg)")
+        } else {
+            XCTFail("expected .failed on OOM, got \(result)")
+        }
+    }
+
+    func testMemoryLimitDuringSwiftBridgePushDoesNotCrash() {
+        let state = makeState(notes: [makeLongSlide(startBeat: 0, x: 100, segCount: 15_000)])
+        let bridge = PluginBridge(state: state, pluginName: "oom_bridge_test")
+        bridge.captureSnapshot()
+        let vm = LuaVM(bridge: bridge)
+        vm.setMemoryLimit(512 * 1024) // 512KB: GetNoteSlideBodyAll の巨大テーブル確保で確実に OOM する
+        let src = """
+        function Run()
+            local h = Editor:GetNoteAt(0)
+            local body = Editor:GetNoteSlideBodyAll(h)
+            print(body and body.Length or 0)
+        end
+        """
+        let result = vm.run(source: src, chunkName: "oom_bridge.lua")
+        if case .failed(let msg) = result {
+            XCTAssertTrue(msg.contains("メモリ上限"), "unexpected error: \(msg)")
+        } else {
+            XCTFail("expected .failed on bridge OOM, got \(result)")
+        }
+    }
 }

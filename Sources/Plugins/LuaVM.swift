@@ -256,6 +256,13 @@ final class LuaVM {
         }
     }
 
+    /// VM 単位のメモリ上限 (バイト) を変更する (テスト用。既定は 192MB)
+    func setMemoryLimit(_ maxBytes: Int) {
+        if let s = L {
+            mlua_set_memory_limit(s, max(0, maxBytes))
+        }
+    }
+
     deinit {
         // lua_close で、全ての MLuaBlob の __gc が走る (その後に C のコンテキストを解放する)
         if let s = L {

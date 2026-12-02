@@ -403,4 +403,70 @@ final class SlideCoreTests: XCTestCase {
         XCTAssertGreaterThan(gimmickNote.segP[1], gimmickNote.segP[0], "Double P 空間では微小 seg が進んでいること")
         XCTAssertEqual(gimmickNote.segCumLen32[0], gimmickNote.segCumLen32[1], "大 scroll 後の微小 seg が Float32 ULP で同一値に量子化されること")
     }
+
+    // MARK: - C-4: Beat / TimeMap / SlideBeat オーバーフロー・非有限値耐性テスト
+
+    func testBeatOverflowAndSanitize() {
+        // gcdInt(Int.min, ...) がトラップしないこと
+        XCTAssertEqual(gcdInt(Int.min, 4), 4)
+        XCTAssertEqual(gcdInt(0, 0), 1)
+
+        // reduced が m * d を計算せずに約分できること
+        let huge = Beat(10_000_000, 1 << 29, 1 << 30)
+        let r = huge.reduced
+        XCTAssertEqual(r.m, 10_000_000)
+        XCTAssertEqual(r.n, 1)
+        XCTAssertEqual(r.d, 2)
+
+        // 巨大分母同士の加算がオーバーフローせず、32bit 安全圏に収まること
+        let b1 = Beat(100, 1, 1 << 32)
+        let b2 = Beat(50, 1, 3)
+        let sum = b1 + b2
+        XCTAssertLessThanOrEqual(sum.d, Beat.maxSafeDenominator)
+        XCTAssertEqual(sum.value, b1.value + b2.value, accuracy: 1e-5)
+
+        // Beat.nearest に NaN / Inf / 極端な値を渡してもトラップしないこと
+        XCTAssertEqual(Beat.nearest(.nan, den: 16), .zero)
+        XCTAssertEqual(Beat.nearest(.infinity, den: 16), .zero)
+        XCTAssertTrue(Beat.nearest(1e30, den: 16).value.isFinite)
+
+        // SlideBeat.lexLess が 64bit 乗算オーバーフローせず順序を保つこと
+        let sbA = SlideBeat(1, 1_000_000_000, 3_000_000_001)
+        let sbB = SlideBeat(1, 1_000_000_000, 3_000_000_000)
+        XCTAssertTrue(SlideBeat.lexLess(sbA, sbB))
+        XCTAssertFalse(SlideBeat.lexLess(sbB, sbA))
+        let sbNeg = SlideBeat(1, -1_000_000_000, 3_000_000_000)
+        XCTAssertTrue(SlideBeat.lexLess(sbNeg, sbA))
+
+        // TimeMap に Inf / 1e308 BPM が入ってもゼロ除算・NaN にならないこと
+        let tm = TimeMap([
+            TimePoint(beat: .zero, bpm: .infinity),
+            TimePoint(beat: Beat(4, 0, 1), bpm: 1e308)
+        ])
+        XCTAssertTrue(tm.sec(atBeat: 8).isFinite)
+        XCTAssertTrue(tm.beat(atSec: 5).isFinite)
+    }
+
+    // MARK: - C-5: ChartDocument 保存失敗時の .failed / .localOnly 判定テスト
+
+    func testChartDocumentWriteSerializedFailureStates() throws {
+        let data = Data("{}".utf8)
+        let base = DiskBaseline(digest: DiskBaseline.hash(data))
+        let missingDir = FileManager.default.temporaryDirectory.appendingPathComponent("nonexistent_dir_\(UUID().uuidString)")
+        let missingURL = missingDir.appendingPathComponent("chart.mc")
+
+        // アプリ内控えも元ファイルも書けない場合は .failed を返すこと
+        let bothFailed = ChartDocument.writeSerializedChart(data, name: "chart.mc", url: missingURL, baseline: base, localDir: missingDir)
+        XCTAssertEqual(bothFailed.state, .failed)
+        XCTAssertFalse(bothFailed.conflict)
+
+        // アプリ内控えは書けて、元ファイルだけ書けない場合は .localOnly を返すこと
+        let validLocalDir = FileManager.default.temporaryDirectory.appendingPathComponent("valid_local_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: validLocalDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: validLocalDir) }
+
+        let localOnly = ChartDocument.writeSerializedChart(data, name: "chart.mc", url: missingURL, baseline: base, localDir: validLocalDir)
+        XCTAssertEqual(localOnly.state, .localOnly)
+        XCTAssertFalse(localOnly.conflict)
+    }
 }

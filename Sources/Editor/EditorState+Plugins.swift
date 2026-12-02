@@ -12,6 +12,7 @@ extension EditorState {
             showToast("このプラグインは実行できません")
             return
         }
+        stopInteractivePlugin()
         if isPlaying { pause() }
         popup = .none
         pluginRunning = true

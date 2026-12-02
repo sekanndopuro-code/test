@@ -1263,7 +1263,7 @@ struct EditorHostView: View {
         .background(
             WindowTouchOverlayInstaller(
                 touchEffectEnabled: state.settings.touchEffect && state.overlay.testLaunch == nil,
-                multiFingerEnabled: state.settings.twoFingerUndoRedo && state.overlay.testLaunch == nil,
+                multiFingerEnabled: state.settings.twoFingerUndoRedo && state.overlay.testLaunch == nil && !state.overlay.pluginRunning,
                 onSequenceBegan: { state.multiFingerSequenceBegan() },
                 onSecondFinger: { state.multiFingerSecondFingerLanded() },
                 onMultiFingerTap: { state.multiFingerTapped(fingers: $0) }
@@ -1274,6 +1274,13 @@ struct EditorHostView: View {
             Button("このエディタの内容で上書き", role: .destructive) { state.resolveConflictOverwrite() }
         } message: {
             Text("このエディタを開いている間に、ほかのアプリ (Malody など) が譜面ファイルを書き換えました。上書きするとその編集が消えるので、保存を止めています。どちらを使っても、もう一方の内容はアプリ内に控えを残します。")
+        }
+        .alert("譜面の保存に失敗しました", isPresented: $overlay.showQuitSaveFailedAlert) {
+            Button("共有して退避 (.mc)") { state.exportEmergencyMC() }
+            Button("保存せず閉じる", role: .destructive) { state.forceQuitEditorWithoutSaving() }
+            Button("編集に戻る", role: .cancel) {}
+        } message: {
+            Text("空き容量不足などの理由で譜面を保存できませんでした。このまま閉じると未保存の編集が失われます。")
         }
         .fullScreenCover(item: $overlay.testLaunch, onDismiss: { state.testPlayDidEnd() }) { launch in
             TestPlayScreen(launch: launch) { state.overlay.testLaunch = nil }
@@ -1288,11 +1295,46 @@ private struct NativeEditorOverlayLayer: View {
 
     var body: some View {
         ZStack {
-            PluginDialogLayer(state: state, keyboard: keyboard)
             SidePanelLayer(state: state, keyboard: keyboard)
+            PluginRunningGuardLayer(state: state)
+            PluginDialogLayer(state: state, keyboard: keyboard)
             ToastOverlay(overlay: state.overlay)
             ReviewNoticeLayer(tick: state.overlay.reviewNoticeTick)
             UIAdjustLayer(state: state)
+        }
+    }
+}
+
+/// Run() 型プラグイン実行中は譜面編集・Quit・テストプレイ等を排他し、中断とダイアログ操作のみ許可する
+private struct PluginRunningGuardLayer: View {
+    let state: EditorState
+
+    var body: some View {
+        if state.overlay.pluginRunning {
+            ZStack(alignment: .top) {
+                Color.black.opacity(0.22)
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                HStack(spacing: 10) {
+                    ProgressView()
+                        .tint(.white)
+                        .scaleEffect(0.85)
+                    Text("プラグインを実行中…")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundColor(.white)
+                    Button("中断") { state.stopPlugin() }
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Capsule().fill(Color.red.opacity(0.85)))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Capsule().fill(Color(white: 0.14).opacity(0.95)))
+                .overlay(Capsule().stroke(Color.white.opacity(0.25), lineWidth: 1))
+                .padding(.top, 14)
+            }
         }
     }
 }

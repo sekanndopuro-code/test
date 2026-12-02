@@ -78,6 +78,62 @@ bool mlua_is_aborted(lua_State *L) {
 }
 
 // ============================================================
+// カスタムアロケータ (VM 単位のメモリ上限) & longjmp 安全ヘルパー
+// ============================================================
+
+static void *mlua_alloc(void *ud, void *ptr, size_t osize, size_t nsize) {
+    MLuaContext *ctx = (MLuaContext *)ud;
+    size_t oldSize = (ptr == NULL) ? 0 : osize;
+    if (nsize == 0) {
+        if (ptr != NULL) {
+            if (ctx->memUsed >= oldSize) ctx->memUsed -= oldSize;
+            else ctx->memUsed = 0;
+            free(ptr);
+        }
+        return NULL;
+    }
+    if (nsize > oldSize) {
+        size_t delta = nsize - oldSize;
+        if (ctx->memLimit > 0 && (delta > ctx->memLimit || ctx->memUsed > ctx->memLimit - delta)) {
+            return NULL;
+        }
+    }
+    void *np = realloc(ptr, nsize);
+    if (np != NULL) {
+        if (nsize >= oldSize) {
+            ctx->memUsed += (nsize - oldSize);
+        } else {
+            size_t diff = oldSize - nsize;
+            if (ctx->memUsed >= diff) ctx->memUsed -= diff;
+            else ctx->memUsed = 0;
+        }
+    }
+    return np;
+}
+
+bool mlua_safe_call(lua_State *L, lua_CFunction fn, void *arg, int nresults) {
+    MLuaContext *ctx = mlua_ctx(L);
+    if (ctx->oom) return false;
+    if (!lua_checkstack(L, 4 + nresults)) {
+        ctx->oom = true;
+        return false;
+    }
+    lua_pushcfunction(L, fn);
+    lua_pushlightuserdata(L, arg);
+    int st = lua_pcall(L, 1, nresults, 0);
+    if (st != LUA_OK) {
+        if (st == LUA_ERRMEM) ctx->oom = true;
+        lua_pop(L, 1);
+        return false;
+    }
+    return true;
+}
+
+static void mlua_push_nil_safe(lua_State *L) {
+    if (lua_checkstack(L, 1)) lua_pushnil(L);
+}
+
+// ============================================================
 // VM の作成・破棄
 // ============================================================
 
@@ -90,7 +146,10 @@ lua_State *mlua_create(void *swiftBridge,
                        MLuaBlobAccessFn blobAccessFn) {
     MLuaContext *ctx = (MLuaContext *)calloc(1, sizeof(MLuaContext));
     if (!ctx) return NULL;
-    lua_State *L = luaL_newstate();
+    ctx->memLimit = MLUA_DEFAULT_MEM_LIMIT;
+    ctx->memUsed = 0;
+    ctx->oom = false;
+    lua_State *L = lua_newstate(mlua_alloc, ctx);
     if (!L) {
         free(ctx);
         return NULL;
@@ -114,6 +173,11 @@ lua_State *mlua_create(void *swiftBridge,
     lua_newtable(L);
     lua_setfield(L, LUA_REGISTRYINDEX, "MLUA_MODULES");
     return L;
+}
+
+void mlua_set_memory_limit(lua_State *L, size_t maxBytes) {
+    if (!L) return;
+    mlua_ctx(L)->memLimit = maxBytes;
 }
 
 void mlua_destroy(lua_State *L) {
@@ -141,6 +205,10 @@ static int mlua_editor_trampoline(lua_State *L) {
     errBuf[0] = '\0';
     // Swift が戻ってくる「前」に luaL_error を呼ぶと Swift のフレームが巻き戻されないので、必ず戻り値を見てから投げる
     int32_t rc = ctx->dispatchFn(ctx->swiftBridge, methodID, L, errBuf, (int32_t)sizeof(errBuf));
+    if (ctx->oom) {
+        ctx->oom = false;
+        return luaL_error(L, "メモリ上限を超えたためプラグインを停止しました");
+    }
     if (rc >= 0) return (int)rc;
     if (rc == -2) {
         mlua_arm_abort(L);
@@ -271,6 +339,13 @@ int32_t mlua_pcall_guarded(lua_State *L, int32_t nargs, int32_t nresults, double
         mlua_copy_err(errBuf, errBufSize, "", 0);
         return MLUA_ABORTED;
     }
+    if (st == LUA_ERRMEM || ctx->oom) {
+        ctx->oom = false;
+        lua_pop(L, 1);
+        const char *oomMsg = "メモリ上限を超えたためプラグインを停止しました";
+        mlua_copy_err(errBuf, errBufSize, oomMsg, strlen(oomMsg));
+        return MLUA_ERROR;
+    }
     mlua_report_error(L, errBuf, errBufSize);
     return MLUA_ERROR;
 }
@@ -368,8 +443,27 @@ bool mlua_tohandle(lua_State *L, int32_t idx, int64_t *out) {
     return true;
 }
 
+typedef struct { int absIdx; const char *outPtr; size_t outLen; } MLuaToLStrArg;
+static int mlua_do_tolstring(lua_State *L) {
+    MLuaToLStrArg *a = (MLuaToLStrArg *)lua_touserdata(L, 1);
+    a->outPtr = lua_tolstring(L, a->absIdx, &a->outLen);
+    return 0;
+}
 const char *mlua_tolstring(lua_State *L, int32_t idx, size_t *len) {
-    return lua_tolstring(L, idx, len);
+    if (lua_type(L, idx) == LUA_TSTRING) {
+        return lua_tolstring(L, idx, len);
+    }
+    if (mlua_ctx(L)->oom) {
+        if (len) *len = 0;
+        return NULL;
+    }
+    MLuaToLStrArg a = { lua_absindex(L, idx), NULL, 0 };
+    if (!mlua_safe_call(L, mlua_do_tolstring, &a, 0)) {
+        if (len) *len = 0;
+        return NULL;
+    }
+    if (len) *len = a.outLen;
+    return a.outPtr;
 }
 
 size_t mlua_rawlen(lua_State *L, int32_t idx) { return (size_t)lua_rawlen(L, idx); }
@@ -410,51 +504,142 @@ char *mlua_tostring_copy(lua_State *L, int32_t idx, size_t *outLen) {
 
 void mlua_free(void *p) { free(p); }
 
-void mlua_pushnil(lua_State *L) { lua_pushnil(L); }
-void mlua_pushboolean(lua_State *L, bool b) { lua_pushboolean(L, b ? 1 : 0); }
-void mlua_pushinteger(lua_State *L, int64_t v) { lua_pushinteger(L, (lua_Integer)v); }
-void mlua_pushnumber(lua_State *L, double v) { lua_pushnumber(L, (lua_Number)v); }
-void mlua_pushlstring(lua_State *L, const char *p, size_t n) { lua_pushlstring(L, p, n); }
-void mlua_pushcstring(lua_State *L, const char *s) { lua_pushstring(L, s); }
-void mlua_pushvalue(lua_State *L, int32_t idx) { lua_pushvalue(L, idx); }
+void mlua_pushnil(lua_State *L) { if (lua_checkstack(L, 1)) lua_pushnil(L); else mlua_ctx(L)->oom = true; }
+void mlua_pushboolean(lua_State *L, bool b) { if (lua_checkstack(L, 1)) lua_pushboolean(L, b ? 1 : 0); else mlua_ctx(L)->oom = true; }
+void mlua_pushinteger(lua_State *L, int64_t v) { if (lua_checkstack(L, 1)) lua_pushinteger(L, (lua_Integer)v); else mlua_ctx(L)->oom = true; }
+void mlua_pushnumber(lua_State *L, double v) { if (lua_checkstack(L, 1)) lua_pushnumber(L, (lua_Number)v); else mlua_ctx(L)->oom = true; }
+void mlua_pushvalue(lua_State *L, int32_t idx) { if (lua_checkstack(L, 1)) lua_pushvalue(L, idx); else mlua_ctx(L)->oom = true; }
 void mlua_pop(lua_State *L, int32_t n) { lua_settop(L, -n - 1); }
 void mlua_settop(lua_State *L, int32_t idx) { lua_settop(L, idx); }
-void mlua_createtable(lua_State *L, int32_t narr, int32_t nrec) { lua_createtable(L, narr, nrec); }
 
-int32_t mlua_rawgeti(lua_State *L, int32_t idx, int64_t n) { return lua_rawgeti(L, idx, (lua_Integer)n); }
-void mlua_rawseti(lua_State *L, int32_t idx, int64_t n) { lua_rawseti(L, idx, (lua_Integer)n); }
+typedef struct { const char *p; size_t n; } MLuaStrArg;
+static int mlua_do_pushlstring(lua_State *L) {
+    MLuaStrArg *a = (MLuaStrArg *)lua_touserdata(L, 1);
+    lua_pushlstring(L, a->p, a->n);
+    return 1;
+}
+void mlua_pushlstring(lua_State *L, const char *p, size_t n) {
+    MLuaStrArg a = { p ? p : "", p ? n : 0 };
+    if (!mlua_safe_call(L, mlua_do_pushlstring, &a, 1)) mlua_push_nil_safe(L);
+}
+void mlua_pushcstring(lua_State *L, const char *s) {
+    const char *p = s ? s : "";
+    mlua_pushlstring(L, p, strlen(p));
+}
 
+typedef struct { int32_t narr; int32_t nrec; } MLuaTblArg;
+static int mlua_do_createtable(lua_State *L) {
+    MLuaTblArg *a = (MLuaTblArg *)lua_touserdata(L, 1);
+    lua_createtable(L, a->narr, a->nrec);
+    return 1;
+}
+void mlua_createtable(lua_State *L, int32_t narr, int32_t nrec) {
+    MLuaTblArg a = { narr, nrec };
+    if (!mlua_safe_call(L, mlua_do_createtable, &a, 1)) mlua_push_nil_safe(L);
+}
+
+int32_t mlua_rawgeti(lua_State *L, int32_t idx, int64_t n) {
+    if (mlua_ctx(L)->oom || lua_type(L, idx) != LUA_TTABLE || !lua_checkstack(L, 1)) {
+        mlua_push_nil_safe(L);
+        return MLUA_TNIL;
+    }
+    return lua_rawgeti(L, idx, (lua_Integer)n);
+}
+
+typedef struct { int tblAbs; int valAbs; int64_t n; } MLuaRawSetIArg;
+static int mlua_do_rawseti(lua_State *L) {
+    MLuaRawSetIArg *a = (MLuaRawSetIArg *)lua_touserdata(L, 1);
+    lua_pushvalue(L, a->valAbs);
+    lua_rawseti(L, a->tblAbs, (lua_Integer)a->n);
+    return 0;
+}
+void mlua_rawseti(lua_State *L, int32_t idx, int64_t n) {
+    int tblAbs = lua_absindex(L, idx);
+    int valAbs = lua_gettop(L);
+    if (!mlua_ctx(L)->oom && lua_type(L, tblAbs) == LUA_TTABLE) {
+        MLuaRawSetIArg a = { tblAbs, valAbs, n };
+        mlua_safe_call(L, mlua_do_rawseti, &a, 0);
+    }
+    lua_pop(L, 1);
+}
+
+typedef struct { int tblAbs; const char *key; } MLuaFieldArg;
+static int mlua_do_getfield_raw(lua_State *L) {
+    MLuaFieldArg *a = (MLuaFieldArg *)lua_touserdata(L, 1);
+    lua_pushstring(L, a->key);
+    lua_rawget(L, a->tblAbs);
+    return 1;
+}
 int32_t mlua_getfield_raw(lua_State *L, int32_t idx, const char *key) {
     int abs = lua_absindex(L, idx);
-    lua_pushstring(L, key);
-    return lua_rawget(L, abs);
+    if (mlua_ctx(L)->oom || lua_type(L, abs) != LUA_TTABLE) {
+        mlua_push_nil_safe(L);
+        return MLUA_TNIL;
+    }
+    MLuaFieldArg a = { abs, key ? key : "" };
+    if (!mlua_safe_call(L, mlua_do_getfield_raw, &a, 1)) {
+        mlua_push_nil_safe(L);
+        return MLUA_TNIL;
+    }
+    return lua_type(L, -1);
 }
 
+typedef struct { int tblAbs; int valAbs; const char *key; } MLuaSetFieldArg;
+static int mlua_do_setfield_raw(lua_State *L) {
+    MLuaSetFieldArg *a = (MLuaSetFieldArg *)lua_touserdata(L, 1);
+    lua_pushstring(L, a->key);
+    lua_pushvalue(L, a->valAbs);
+    lua_rawset(L, a->tblAbs);
+    return 0;
+}
 void mlua_setfield_raw(lua_State *L, int32_t idx, const char *key) {
-    int abs = lua_absindex(L, idx);
-    lua_pushstring(L, key);
-    lua_insert(L, -2);
-    lua_rawset(L, abs);
+    int tblAbs = lua_absindex(L, idx);
+    int valAbs = lua_gettop(L);
+    if (!mlua_ctx(L)->oom && lua_type(L, tblAbs) == LUA_TTABLE) {
+        MLuaSetFieldArg a = { tblAbs, valAbs, key ? key : "" };
+        mlua_safe_call(L, mlua_do_setfield_raw, &a, 0);
+    }
+    lua_pop(L, 1);
 }
 
-int32_t mlua_getglobal_raw(lua_State *L, const char *name) {
+static int mlua_do_getglobal_raw(lua_State *L) {
+    const char *name = (const char *)lua_touserdata(L, 1);
     lua_rawgeti(L, LUA_REGISTRYINDEX, LUA_RIDX_GLOBALS);
     lua_pushstring(L, name);
-    int t = lua_rawget(L, -2);
+    lua_rawget(L, -2);
     lua_remove(L, -2);
-    return t;
+    return 1;
+}
+int32_t mlua_getglobal_raw(lua_State *L, const char *name) {
+    if (!mlua_safe_call(L, mlua_do_getglobal_raw, (void *)(name ? name : ""), 1)) {
+        mlua_push_nil_safe(L);
+        return MLUA_TNIL;
+    }
+    return lua_type(L, -1);
 }
 
-void mlua_setglobal_raw(lua_State *L, const char *name) {
+typedef struct { int valAbs; const char *name; } MLuaSetGlobalArg;
+static int mlua_do_setglobal_raw(lua_State *L) {
+    MLuaSetGlobalArg *a = (MLuaSetGlobalArg *)lua_touserdata(L, 1);
     lua_rawgeti(L, LUA_REGISTRYINDEX, LUA_RIDX_GLOBALS);
-    lua_pushstring(L, name);
-    lua_pushvalue(L, -3);
+    lua_pushstring(L, a->name);
+    lua_pushvalue(L, a->valAbs);
     lua_rawset(L, -3);
-    lua_pop(L, 2);
+    lua_pop(L, 1);
+    return 0;
+}
+void mlua_setglobal_raw(lua_State *L, const char *name) {
+    int valAbs = lua_gettop(L);
+    if (!mlua_ctx(L)->oom) {
+        MLuaSetGlobalArg a = { valAbs, name ? name : "" };
+        mlua_safe_call(L, mlua_do_setglobal_raw, &a, 0);
+    }
+    lua_pop(L, 1);
 }
 
 size_t mlua_read_number_array(lua_State *L, int32_t idx, double *out, size_t count) {
     int abs = lua_absindex(L, idx);
+    if (lua_type(L, abs) != LUA_TTABLE || !lua_checkstack(L, 2)) return 0;
     size_t n = (size_t)lua_rawlen(L, abs);
     if (n > count) n = count;
     for (size_t i = 0; i < n; i++) {
@@ -468,14 +653,21 @@ size_t mlua_read_number_array(lua_State *L, int32_t idx, double *out, size_t cou
     return n;
 }
 
-void mlua_push_flat_table(lua_State *L, const int64_t *vals, size_t count, int64_t length) {
-    lua_createtable(L, (int)count, 1);
-    for (size_t i = 0; i < count; i++) {
-        lua_pushinteger(L, (lua_Integer)vals[i]);
+typedef struct { const int64_t *vals; size_t count; int64_t length; } MLuaFlatArg;
+static int mlua_do_push_flat_table(lua_State *L) {
+    MLuaFlatArg *a = (MLuaFlatArg *)lua_touserdata(L, 1);
+    lua_createtable(L, (int)a->count, 1);
+    for (size_t i = 0; i < a->count; i++) {
+        lua_pushinteger(L, (lua_Integer)a->vals[i]);
         lua_rawseti(L, -2, (lua_Integer)(i + 1));
     }
-    lua_pushinteger(L, (lua_Integer)length);
+    lua_pushinteger(L, (lua_Integer)a->length);
     lua_setfield(L, -2, "Length");
+    return 1;
+}
+void mlua_push_flat_table(lua_State *L, const int64_t *vals, size_t count, int64_t length) {
+    MLuaFlatArg a = { vals, count, length };
+    if (!mlua_safe_call(L, mlua_do_push_flat_table, &a, 1)) mlua_push_nil_safe(L);
 }
 
 // ============================================================
@@ -563,14 +755,21 @@ static void mlua_beat_combine(const int64_t a[3], const int64_t b[3], int sign, 
 void mlua_c_beat_add(const int64_t a[3], const int64_t b[3], int64_t out[3]) { mlua_beat_combine(a, b, 1, out); }
 void mlua_c_beat_minus(const int64_t a[3], const int64_t b[3], int64_t out[3]) { mlua_beat_combine(a, b, -1, out); }
 
-void mlua_push_beat(lua_State *L, int64_t m, int64_t n, int64_t d) {
+typedef struct { int64_t m; int64_t n; int64_t d; } MLuaBeatArg;
+static int mlua_do_push_beat(lua_State *L) {
+    MLuaBeatArg *a = (MLuaBeatArg *)lua_touserdata(L, 1);
     lua_createtable(L, 0, 3);
-    lua_pushinteger(L, (lua_Integer)m);     // 必ず整数で積む (表示が 1.0 にならないように)
+    lua_pushinteger(L, (lua_Integer)a->m);     // 必ず整数で積む (表示が 1.0 にならないように)
     lua_setfield(L, -2, "beat");
-    lua_pushinteger(L, (lua_Integer)n);
+    lua_pushinteger(L, (lua_Integer)a->n);
     lua_setfield(L, -2, "numor");
-    lua_pushinteger(L, (lua_Integer)d);
+    lua_pushinteger(L, (lua_Integer)a->d);
     lua_setfield(L, -2, "denom");
+    return 1;
+}
+void mlua_push_beat(lua_State *L, int64_t m, int64_t n, int64_t d) {
+    MLuaBeatArg a = { m, n, d };
+    if (!mlua_safe_call(L, mlua_do_push_beat, &a, 1)) mlua_push_nil_safe(L);
 }
 
 static double mlua_beat_field(lua_State *L, int tbl, const char *key, double dflt) {
@@ -673,17 +872,28 @@ static int mlua_module_newindex(lua_State *L) {
     return 0;
 }
 
-void mlua_sprite_module_find(lua_State *L, const char *name) {
+static int mlua_do_sprite_find(lua_State *L) {
+    const char *name = (const char *)lua_touserdata(L, 1);
     lua_getfield(L, LUA_REGISTRYINDEX, "MLUA_MODULES");
     lua_pushstring(L, name);
     lua_rawget(L, -2);
     lua_remove(L, -2);
+    return 1;
+}
+void mlua_sprite_module_find(lua_State *L, const char *name) {
+    if (!mlua_safe_call(L, mlua_do_sprite_find, (void *)(name ? name : ""), 1)) mlua_push_nil_safe(L);
 }
 
-void mlua_sprite_module_get(lua_State *L, const char *name) {
-    mlua_sprite_module_find(L, name);
-    if (lua_type(L, -1) == LUA_TTABLE) return;
-    lua_pop(L, 1);
+static int mlua_do_sprite_get(lua_State *L) {
+    const char *name = (const char *)lua_touserdata(L, 1);
+    lua_getfield(L, LUA_REGISTRYINDEX, "MLUA_MODULES");
+    lua_pushstring(L, name);
+    lua_rawget(L, -2);
+    if (lua_type(L, -1) == LUA_TTABLE) {
+        lua_remove(L, -2);
+        return 1;
+    }
+    lua_pop(L, 2);
 
     lua_newtable(L);                       // mod
     lua_newtable(L);                       // meta
@@ -702,12 +912,21 @@ void mlua_sprite_module_get(lua_State *L, const char *name) {
     lua_pushvalue(L, -3);
     lua_rawset(L, -3);
     lua_pop(L, 1);
+    return 1;
+}
+void mlua_sprite_module_get(lua_State *L, const char *name) {
+    if (!mlua_safe_call(L, mlua_do_sprite_get, (void *)(name ? name : ""), 1)) mlua_push_nil_safe(L);
 }
 
-void mlua_sprite_module_remove(lua_State *L, const char *name) {
+static int mlua_do_sprite_remove(lua_State *L) {
+    const char *name = (const char *)lua_touserdata(L, 1);
     lua_getfield(L, LUA_REGISTRYINDEX, "MLUA_MODULES");
     lua_pushstring(L, name);
     lua_pushnil(L);
     lua_rawset(L, -3);
     lua_pop(L, 1);
+    return 0;
+}
+void mlua_sprite_module_remove(lua_State *L, const char *name) {
+    mlua_safe_call(L, mlua_do_sprite_remove, (void *)(name ? name : ""), 0);
 }

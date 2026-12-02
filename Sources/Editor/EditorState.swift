@@ -396,8 +396,10 @@ final class EditorState {
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
-                self?.settings.flushPendingSaves()
-                self?.saveNow()
+                guard let self = self else { return }
+                if self.isPlaying { self.pause() }
+                self.settings.flushPendingSaves()
+                self.saveNow()
             },
             NotificationCenter.default.addObserver(
                 forName: UIApplication.didBecomeActiveNotification,
@@ -906,11 +908,13 @@ final class EditorState {
     func dropLastUndo() { document.dropLastUndo() }
 
     func undo() {
+        guard !pluginRunning else { return }
         tools.modifySegIndex = nil
         _ = document.undo()
     }
 
     func redo() {
+        guard !pluginRunning else { return }
         tools.modifySegIndex = nil
         _ = document.redo()
     }

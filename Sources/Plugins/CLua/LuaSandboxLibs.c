@@ -403,11 +403,20 @@ typedef struct MLuaBlob {
     size_t byteLength;
 } MLuaBlob;
 
-void mlua_push_blob(lua_State *L, uint64_t handleID, size_t byteLength) {
+typedef struct { uint64_t handleID; size_t byteLength; } MLuaBlobPushArg;
+static int mlua_do_push_blob(lua_State *L) {
+    MLuaBlobPushArg *a = (MLuaBlobPushArg *)lua_touserdata(L, 1);
     MLuaBlob *b = (MLuaBlob *)lua_newuserdatauv(L, sizeof(MLuaBlob), 0);
-    b->handleID = handleID;
-    b->byteLength = byteLength;
+    b->handleID = a->handleID;
+    b->byteLength = a->byteLength;
     luaL_setmetatable(L, MLUA_BLOB_META);
+    return 1;
+}
+void mlua_push_blob(lua_State *L, uint64_t handleID, size_t byteLength) {
+    MLuaBlobPushArg a = { handleID, byteLength };
+    if (!mlua_safe_call(L, mlua_do_push_blob, &a, 1)) {
+        if (lua_checkstack(L, 1)) lua_pushnil(L);
+    }
 }
 
 bool mlua_to_blob(lua_State *L, int32_t idx, uint64_t *outHandleID, size_t *outByteLength) {

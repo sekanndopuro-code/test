@@ -239,12 +239,12 @@ final class PluginBridge {
         }
     }
 
-    /// メインスレッドで実行する (すでにメインスレッドならそのまま)。スプライトなど、画面に直結する少数の操作だけが使う
+    /// メインスレッドで実行する (すでにメインスレッドならそのまま、ワーカースレッドからは非同期でデッドロックを防ぐ)
     func onMain(_ body: @escaping () -> Void) {
         if Thread.isMainThread {
             body()
         } else {
-            DispatchQueue.main.sync(execute: body)
+            DispatchQueue.main.async(execute: body)
         }
     }
 

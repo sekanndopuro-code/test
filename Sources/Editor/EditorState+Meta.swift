@@ -264,15 +264,46 @@ extension EditorState {
         return nil
     }
 
-    /// Quit: 再生を止めて、保存して、エディタを閉じる (確認ダイアログなし)
+    /// Quit: 再生とプラグインを止めて、保存して、エディタを閉じる (保存成功および .localOnly は確認ダイアログなし)
     func quitEditor() {
         popup = .none
         if isPlaying { pause() }
+        stopPlugin()
+        stopInteractivePlugin()
         settings.flushPendingSaves()
         saveNow()
-        if diskConflict { return }     // Malody 側が書き換えていて保存を止めたとき: 確認ダイアログの返事を待つ (閉じると、このエディタの編集が消える)
+        if diskConflict { return }     // Malody 側が書き換えていて保存を止めたとき: 確認ダイアログの返事を待つ
+        if saveState == .failed {
+            overlay.showQuitSaveFailedAlert = true
+            return
+        }
         shutdownAudio()
         onClose?()
+    }
+
+    /// 保存失敗時の警告ダイアログから、保存せずに強制終了する
+    func forceQuitEditorWithoutSaving() {
+        overlay.showQuitSaveFailedAlert = false
+        popup = .none
+        if isPlaying { pause() }
+        stopPlugin()
+        stopInteractivePlugin()
+        shutdownAudio()
+        onClose?()
+    }
+
+    /// 保存失敗時の退避エクスポート (.mc を一時ファイルへ書き出して共有シートを出す)
+    func exportEmergencyMC() {
+        do {
+            let data = try chart.serialized()
+            let base = (mcName as NSString).deletingPathExtension
+            let fileName = (base.isEmpty ? "chart" : base) + "_backup.mc"
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
+            try data.write(to: url, options: .atomic)
+            MCZSharer.present(url: url, panelWidth: rightPanelWidth)
+        } catch {
+            showToast("書き出しに失敗しました")
+        }
     }
 }
 

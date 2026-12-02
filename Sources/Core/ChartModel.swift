@@ -188,10 +188,13 @@ struct TimeMap: Sendable {
         spb.reserveCapacity(list.count)
         secs.reserveCapacity(list.count)
         for i in 0..<list.count {
-            let b = list[i].beat.value
+            let rawB = list[i].beat.value
+            let b = rawB.isFinite ? rawB : (i > 0 ? bs[i - 1] : 0.0)
             if i > 0 { t += (b - bs[i - 1]) * spb[i - 1] }
+            let rawBPM = list[i].bpm
+            let safeBPM = rawBPM.isFinite ? min(max(1.0, rawBPM), 1_000_000.0) : 120.0
             bs.append(b)
-            spb.append(60.0 / max(1.0, list[i].bpm))
+            spb.append(60.0 / safeBPM)
             secs.append(t)
         }
     }

@@ -490,3 +490,14 @@ final class MetalContext {
         return tex
     }
 }
+
+extension MetalContext {
+    /// バックグラウンド中の Metal コマンド発行 (gpusReturnNotPermittedKillClient) を防ぐ。
+    /// `.inactive` (コントロールセンター等) では画面が見えているため描画を許可し、`.background` のみ抑止する。
+    static func isForegroundDrawable(for view: UIView) -> Bool {
+        guard view.window != nil else { return false }
+        if UIApplication.shared.applicationState == .background { return false }
+        if let scene = view.window?.windowScene, scene.activationState == .background { return false }
+        return true
+    }
+}
