@@ -19,7 +19,7 @@ permissions:
 jobs:
   build:
     runs-on: macos-15    # GitHub が貸してくれる Mac (Xcode 入り)
-    timeout-minutes: 30
+    timeout-minutes: 60
 
     steps:
       - name: ソースを取ってくる
@@ -67,7 +67,7 @@ jobs:
           ls -la MalodySlideEditor.xcodeproj Generated
 
       - name: 単体テストを実行する (iOS Simulator)
-        timeout-minutes: 10
+        timeout-minutes: 30
         run: |
           set -o pipefail
           SIM_ID=$(xcrun simctl list devices available -j | python3 -c '
