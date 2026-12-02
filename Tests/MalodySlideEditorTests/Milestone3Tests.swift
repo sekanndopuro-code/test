@@ -154,25 +154,35 @@ final class Milestone3Tests: XCTestCase {
         XCTAssertEqual(maxPair.offset, targetBin / 2, "ピーク周波数列が理論ビン (x=50) と一致すること")
         XCTAssertEqual(Double(maxPair.element), 0.0, accuracy: 0.5, "フルスケール正弦波の dB スケールが 0 dB 付近であること")
 
-        // 2) 2 パス computeSpectrogram: タイル生成・RGBA サイズ・ピーク列の輝度確認
+        // 2) 2 パス computeSpectrogram: タイル生成・RG8Unorm サイズ・ピーク列の強度確認
         let job = AudioVisualJob()
         let spec = mono.withUnsafeBufferPointer { p in
             AudioVisualDSP.computeSpectrogram(left: p.baseAddress!, right: p.baseAddress!, frames: frames, sampleRate: sr, job: job)
         }
         let px = try XCTUnwrap(spec)
+        XCTAssertEqual(px.mode, .standard)
         XCTAssertEqual(px.width, AudioVisualDSP.specWidth)
         XCTAssertEqual(px.tiles.count, 1)
         let tile = px.tiles[0]
-        XCTAssertEqual(tile.rgba.count, tile.width * tile.rows * 4)
+        XCTAssertEqual(tile.rg.count, tile.width * tile.rows * 2)
         XCTAssertEqual(tile.t0, 0.0, accuracy: 1e-9)
         XCTAssertEqual(tile.t1, Double(tile.rows) / px.rowsPerSec, accuracy: 1e-9)
 
-        // 中央行のピクセル x=50 のアルファが高輝度、離れた列 x=200 は低輝度であること
+        // 中央行のピクセル x=50 の強度が高輝度、離れた列 x=200 は低輝度であること
         let midRow = tile.rows / 2
-        let peakAlpha = tile.rgba[(midRow * tile.width + (targetBin / 2)) * 4 + 3]
-        let floorAlpha = tile.rgba[(midRow * tile.width + 200) * 4 + 3]
-        XCTAssertGreaterThan(peakAlpha, 200)
-        XCTAssertLessThan(floorAlpha, 50)
+        let peakVal = tile.rg[(midRow * tile.width + (targetBin / 2)) * 2]
+        let floorVal = tile.rg[(midRow * tile.width + 200) * 2]
+        XCTAssertGreaterThan(peakVal, 200)
+        XCTAssertLessThan(floorVal, 50)
+
+        // Canvas フォールバック用 renderRGBA も正しく生成されること
+        let rgba = AudioVisualDSP.renderRGBA(
+            rg: tile.rg, width: tile.width, rows: tile.rows,
+            mode: .standard, opacity: 0.9, contrast: 1.0, strength: 0.0, threshold: 0.0
+        )
+        XCTAssertEqual(rgba.count, tile.width * tile.rows * 4)
+        let peakAlpha = rgba[(midRow * tile.width + (targetBin / 2)) * 4 + 3]
+        XCTAssertGreaterThan(peakAlpha, 180)
 
         // 3) キャンセル済みジョブは即 nil を返すこと
         let cancelled = AudioVisualJob()
@@ -181,6 +191,141 @@ final class Milestone3Tests: XCTestCase {
             AudioVisualDSP.computeSpectrogram(left: p.baseAddress!, right: p.baseAddress!, frames: frames, sampleRate: sr, job: cancelled)
         }
         XCTAssertNil(nilSpec)
+    }
+
+
+    // MARK: - 4b. 倍音集約モード & 2Dエッジ強調モード & 新規設定永続化
+
+    func testHarmonicModeAggregatesFundamentalAndSuppressesOvertones() throws {
+        let sr = 44_100.0
+        let frames = 44_100 // 1.0 秒
+        var mono = [Float](repeating: 0, count: frames)
+        // A4 (440Hz) 基音 + 2倍音 (880Hz) + 3倍音 (1320Hz)
+        for i in 0..<frames {
+            let t = Double(i) / sr
+            mono[i] = Float(
+                0.55 * sin(2.0 * Double.pi * 440.0 * t)
+                + 0.30 * sin(2.0 * Double.pi * 880.0 * t)
+                + 0.15 * sin(2.0 * Double.pi * 1320.0 * t)
+            )
+        }
+        let job = AudioVisualJob()
+        let px = try XCTUnwrap(mono.withUnsafeBufferPointer { p in
+            AudioVisualDSP.computeSpectrogram(
+                left: p.baseAddress!, right: p.baseAddress!,
+                frames: frames, sampleRate: sr, mode: .harmonic, job: job
+            )
+        })
+        XCTAssertEqual(px.mode, .harmonic)
+        XCTAssertEqual(px.width, AudioVisualDSP.harmonicWidth)
+        let tile = try XCTUnwrap(px.tiles.first)
+        XCTAssertEqual(tile.rg.count, tile.width * tile.rows * 2)
+
+        let colA4 = try XCTUnwrap(AudioVisualDSP.harmonicColumn(forFrequency: 440.0))
+        let colA5 = try XCTUnwrap(AudioVisualDSP.harmonicColumn(forFrequency: 880.0))
+        let colE6 = try XCTUnwrap(AudioVisualDSP.harmonicColumn(forFrequency: 1320.0))
+
+        let midRow = tile.rows / 2
+        func maxNearG(_ col: Int) -> UInt8 {
+            var m: UInt8 = 0
+            for dx in -2...2 {
+                let x = min(max(col + dx, 0), tile.width - 1)
+                let g = tile.rg[(midRow * tile.width + x) * 2 + 1]
+                if g > m { m = g }
+            }
+            return m
+        }
+
+        let gFund = maxNearG(colA4)
+        let gHarm2 = maxNearG(colA5)
+        let gHarm3 = maxNearG(colE6)
+        XCTAssertGreaterThan(gFund, 150, "基音 A4 が強く集約されること")
+        XCTAssertGreaterThan(gFund, gHarm2, "基音 A4 が 2 倍音 A5 より強く表示されること")
+        XCTAssertGreaterThan(gFund, gHarm3, "基音 A4 が 3 倍音 E6 より強く表示されること")
+    }
+
+    func testEdge2DModeHighlightsAttackAndSuppressesSustain() throws {
+        let sr = 44_100.0
+        let frames = 44_100 // 1.0 秒
+        var mono = [Float](repeating: 0, count: frames)
+        // 0.0〜0.25秒: 無音、0.25〜0.90秒: 一定振幅の複数帯域和音 (急峻な立ち上がり→定常持続)
+        let onsetSample = Int(0.25 * sr)
+        let endSample = Int(0.90 * sr)
+        for i in onsetSample..<endSample {
+            let t = Double(i) / sr
+            mono[i] = Float(
+                0.35 * sin(2.0 * Double.pi * 110.0 * t)
+                + 0.35 * sin(2.0 * Double.pi * 440.0 * t)
+                + 0.30 * sin(2.0 * Double.pi * 3200.0 * t)
+            )
+        }
+        let job = AudioVisualJob()
+        let px = try XCTUnwrap(mono.withUnsafeBufferPointer { p in
+            AudioVisualDSP.computeSpectrogram(
+                left: p.baseAddress!, right: p.baseAddress!,
+                frames: frames, sampleRate: sr, mode: .edge2D, job: job
+            )
+        })
+        XCTAssertEqual(px.mode, .edge2D)
+        XCTAssertEqual(px.width, AudioVisualDSP.edgeWidth)
+        let tile = try XCTUnwrap(px.tiles.first)
+
+        // 時刻 t (秒) に対応するタイル内行番号 (上が新しい時刻 = rows - 1 - r)
+        func rowMaxG(atSec sec: Double) -> UInt8 {
+            let r = min(max(Int((sec * px.rowsPerSec).rounded()), 0), tile.rows - 1)
+            let imgRow = tile.rows - 1 - r
+            var m: UInt8 = 0
+            for x in 0..<tile.width {
+                let g = tile.rg[(imgRow * tile.width + x) * 2 + 1]
+                if g > m { m = g }
+            }
+            return m
+        }
+
+        // アタック付近 (0.24〜0.28秒) の最大エッジ強度
+        var attackPeak: UInt8 = 0
+        for ms in 240...280 {
+            attackPeak = max(attackPeak, rowMaxG(atSec: Double(ms) / 1000.0))
+        }
+        // 持続区間 (0.55〜0.70秒) の最大エッジ強度
+        var sustainPeak: UInt8 = 0
+        for ms in stride(from: 550, through: 700, by: 10) {
+            sustainPeak = max(sustainPeak, rowMaxG(atSec: Double(ms) / 1000.0))
+        }
+
+        XCTAssertGreaterThan(attackPeak, 140, "発音瞬間の立ち上がりが強く検出されること")
+        XCTAssertLessThan(sustainPeak, 40, "一定持続音の余韻区間は抑えられること")
+    }
+
+    func testAudioVisualSettingsPersistenceAndClamping() throws {
+        let suiteName = "test.audiovisual.settings.\(UUID().uuidString)"
+        let ud = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { ud.removePersistentDomain(forName: suiteName) }
+
+        do {
+            let s = EditorSettings(defaults: ud)
+            s.waveformOpacity = 0.75
+            s.waveformContrast = 1.8
+            s.spectrogramMode = .harmonic
+            s.spectrogramOpacity = 0.65
+            s.spectrogramContrast = 2.2
+            s.harmonicStrength = 0.9
+            s.harmonicThreshold = 0.3
+            s.edgeStrength = 0.7
+            s.edgeThreshold = 0.4
+            s.flushPendingSaves()
+        }
+
+        let reloaded = EditorSettings(defaults: ud)
+        XCTAssertEqual(reloaded.waveformOpacity, 0.75, accuracy: 1e-6)
+        XCTAssertEqual(reloaded.waveformContrast, 1.8, accuracy: 1e-6)
+        XCTAssertEqual(reloaded.spectrogramMode, .harmonic)
+        XCTAssertEqual(reloaded.spectrogramOpacity, 0.65, accuracy: 1e-6)
+        XCTAssertEqual(reloaded.spectrogramContrast, 2.2, accuracy: 1e-6)
+        XCTAssertEqual(reloaded.harmonicStrength, 0.9, accuracy: 1e-6)
+        XCTAssertEqual(reloaded.harmonicThreshold, 0.3, accuracy: 1e-6)
+        XCTAssertEqual(reloaded.edgeStrength, 0.7, accuracy: 1e-6)
+        XCTAssertEqual(reloaded.edgeThreshold, 0.4, accuracy: 1e-6)
     }
 
     // MARK: - 5. AudioVisualCache OFF / メモリ警告での即時解放

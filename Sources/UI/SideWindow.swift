@@ -995,9 +995,84 @@ private struct SettingWindowContent: View {
     /// 波形 / スペクトログラムをレーンの背景に重ねる (保存される。初期値オフ)。オンにした最初の 1 回だけ曲を計算する (AudioVisuals.swift)
     private var audioVisualRows: some View {
         VStack(alignment: .leading, spacing: style.sectionSpacing) {
-            checkRow(title: "波形を表示", isOn: $state.showWaveform)
+            waveformVisualSection
             SideDivider()
+            spectrogramVisualSection
+        }
+    }
+
+    private var waveformVisualSection: some View {
+        VStack(alignment: .leading, spacing: style.isCompact ? 10 : 12) {
+            checkRow(title: "波形を表示", isOn: $state.showWaveform)
+            if state.showWaveform {
+                sliderRow(title: "波形の不透明度", text: percent(state.waveformOpacity),
+                          value: $state.waveformOpacity, range: EditorState.visualOpacityRange, step: 0.05,
+                          onEditingChanged: nil)
+                sliderRow(title: "波形のコントラスト", text: String(format: "%.2f", state.waveformContrast),
+                          value: $state.waveformContrast, range: EditorState.visualContrastRange, step: 0.05,
+                          onEditingChanged: nil)
+            }
+        }
+    }
+
+    private var spectrogramVisualSection: some View {
+        VStack(alignment: .leading, spacing: style.isCompact ? 10 : 12) {
             checkRow(title: "スペクトログラムを表示", isOn: $state.showSpectrogram)
+            if state.showSpectrogram {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("表示モード")
+                        .font(PanelFont.label(style.settingTitleFont))
+                        .foregroundColor(.white)
+                    VStack(spacing: style.isCompact ? 6 : 8) {
+                        HStack(spacing: style.isCompact ? 8 : 10) {
+                            spectrogramModeChoice(.standard)
+                            spectrogramModeChoice(.harmonic)
+                        }
+                        spectrogramModeChoice(.edge2D)
+                    }
+                    note(spectrogramModeNote)
+                }
+
+                sliderRow(title: "スペクトログラムの不透明度", text: percent(state.spectrogramOpacity),
+                          value: $state.spectrogramOpacity, range: EditorState.visualOpacityRange, step: 0.05,
+                          onEditingChanged: nil)
+                sliderRow(title: "スペクトログラムのコントラスト", text: String(format: "%.2f", state.spectrogramContrast),
+                          value: $state.spectrogramContrast, range: EditorState.visualContrastRange, step: 0.05,
+                          onEditingChanged: nil)
+
+                if state.spectrogramMode == .harmonic {
+                    sliderRow(title: "倍音集約の強さ", text: percent(state.harmonicStrength),
+                              value: $state.harmonicStrength, range: EditorState.visualStrengthRange, step: 0.05,
+                              onEditingChanged: nil)
+                    sliderRow(title: "閾値 (ノイズカット)", text: percent(state.harmonicThreshold),
+                              value: $state.harmonicThreshold, range: EditorState.visualThresholdRange, step: 0.02,
+                              onEditingChanged: nil)
+                } else if state.spectrogramMode == .edge2D {
+                    sliderRow(title: "エッジ強調の強さ", text: percent(state.edgeStrength),
+                              value: $state.edgeStrength, range: EditorState.visualStrengthRange, step: 0.05,
+                              onEditingChanged: nil)
+                    sliderRow(title: "閾値 (余韻カット)", text: percent(state.edgeThreshold),
+                              value: $state.edgeThreshold, range: EditorState.visualThresholdRange, step: 0.02,
+                              onEditingChanged: nil)
+                }
+            }
+        }
+    }
+
+    private func spectrogramModeChoice(_ mode: SpectrogramMode) -> some View {
+        SideChoice(title: mode.title, selected: state.spectrogramMode == mode) {
+            state.spectrogramMode = mode
+        }
+    }
+
+    private var spectrogramModeNote: String {
+        switch state.spectrogramMode {
+        case .standard:
+            return "通常: 周波数 (低音→高音) を等間隔に表示します。"
+        case .harmonic:
+            return "倍音集約 (メロディ向け): 横軸を C1〜C7 の対数音階にし、倍音の縞模様を抑えて基音の音程をくっきり表示します。"
+        case .edge2D:
+            return "2Dエッジ強調 (ドラム向け): 余韻やリバーブを抑え、各帯域の発音した瞬間のアタックだけを鋭く浮かび上がらせます。"
         }
     }
 

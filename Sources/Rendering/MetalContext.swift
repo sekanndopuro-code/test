@@ -31,6 +31,17 @@ struct MatrixUniform {
     var matrix: simd_float4x4
 }
 
+struct SpectrogramUniforms {
+    var opacity: Float
+    var contrast: Float
+    var strength: Float
+    var threshold: Float
+    var mode: UInt32
+    var pad0: Float = 0
+    var pad1: Float = 0
+    var pad2: Float = 0
+}
+
 struct BeatRibbonVertex {
     var xNorm: Float
     var halfW: Float
@@ -258,8 +269,10 @@ final class MetalContext {
     let texturedAlphaPipeline: MTLRenderPipelineState
     let texturedPremulPipeline: MTLRenderPipelineState
     let texturedScreenPipeline: MTLRenderPipelineState
+    let spectrogramPipeline: MTLRenderPipelineState
 
     let linearSampler: MTLSamplerState
+    let spectrogramLUTTexture: MTLTexture
     private(set) var digitAtlas: DigitAtlas?
     private(set) var dotTextures: SlideDotTextures?
 
@@ -320,7 +333,8 @@ final class MetalContext {
               let wipe = makePipeline(vertex: "wipeInstanceVertex", fragment: "wipeInstanceFragment", blend: .straightAlpha),
               let texAlpha = makePipeline(vertex: "texturedVertex", fragment: "texturedAlphaFragment", blend: .straightAlpha),
               let texPremul = makePipeline(vertex: "texturedVertex", fragment: "texturedPremulFragment", blend: .premultipliedAlpha),
-              let texScreen = makePipeline(vertex: "texturedVertex", fragment: "texturedPremulFragment", blend: .screen) else {
+              let texScreen = makePipeline(vertex: "texturedVertex", fragment: "texturedPremulFragment", blend: .screen),
+              let specPipe = makePipeline(vertex: "texturedVertex", fragment: "spectrogramFragment", blend: .premultipliedAlpha) else {
             return nil
         }
 
@@ -339,7 +353,28 @@ final class MetalContext {
         self.texturedAlphaPipeline = texAlpha
         self.texturedPremulPipeline = texPremul
         self.texturedScreenPipeline = texScreen
+        self.spectrogramPipeline = specPipe
         self.linearSampler = sampler
+
+        let lutDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba8Unorm,
+            width: 256,
+            height: 1,
+            mipmapped: false
+        )
+        lutDesc.usage = [.shaderRead]
+        guard let lutTex = dev.makeTexture(descriptor: lutDesc) else { return nil }
+        AudioVisualDSP.colorLUT.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                lutTex.replace(
+                    region: MTLRegionMake2D(0, 0, 256, 1),
+                    mipmapLevel: 0,
+                    withBytes: base,
+                    bytesPerRow: 256 * 4
+                )
+            }
+        }
+        self.spectrogramLUTTexture = lutTex
 
         self.digitAtlas = DigitAtlas(context: self)
         self.dotTextures = SlideDotTextures(context: self)
@@ -418,6 +453,31 @@ final class MetalContext {
         desc.usage = [.shaderRead]
         guard let tex = device.makeTexture(descriptor: desc) else { return nil }
         rgbaData.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                tex.replace(
+                    region: MTLRegionMake2D(0, 0, width, height),
+                    mipmapLevel: 0,
+                    withBytes: base,
+                    bytesPerRow: bytesPerRow
+                )
+            }
+        }
+        return tex
+    }
+
+    /// RG8Unorm `Data` (SpectrogramTilePixels.rg) から直接 MTLTexture を生成する
+    func makeRGTexture(rgData: Data, width: Int, height: Int) -> MTLTexture? {
+        let bytesPerRow = width * 2
+        guard width > 0, height > 0, rgData.count >= bytesPerRow * height else { return nil }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rg8Unorm,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        desc.usage = [.shaderRead]
+        guard let tex = device.makeTexture(descriptor: desc) else { return nil }
+        rgData.withUnsafeBytes { raw in
             if let base = raw.baseAddress {
                 tex.replace(
                     region: MTLRegionMake2D(0, 0, width, height),

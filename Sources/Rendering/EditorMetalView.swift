@@ -498,19 +498,41 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
             bgSolidVerts.removeAll(keepingCapacity: true)
 
             // 2) スペクトログラム & 波形 (トラック内にクリップ)
-            let spec = st.showSpectrogram ? st.audioVisuals.spectrogram : nil
+            let specMode = st.spectrogramMode
+            let spec = st.showSpectrogram ? st.audioVisuals.spectrogram(for: specMode) : nil
             let wave = st.showWaveform ? st.audioVisuals.waveform : nil
             if spec != nil || wave != nil {
                 let segs = LaneRenderer.visualSegments(g, st)
                 if !segs.isEmpty {
                     let offSec = Double(st.chart.offsetMs) / 1000.0
                     if let spec = spec, let ts = trackScissor {
+                        let strength: Float
+                        let threshold: Float
+                        switch specMode {
+                        case .standard:
+                            strength = 0
+                            threshold = 0
+                        case .harmonic:
+                            strength = Float(st.harmonicStrength)
+                            threshold = Float(st.harmonicThreshold)
+                        case .edge2D:
+                            strength = Float(st.edgeStrength)
+                            threshold = Float(st.edgeThreshold)
+                        }
+                        var specUniform = SpectrogramUniforms(
+                            opacity: Float(st.spectrogramOpacity),
+                            contrast: Float(st.spectrogramContrast),
+                            strength: strength,
+                            threshold: threshold,
+                            mode: specMode.shaderModeID
+                        )
                         enc.setScissorRect(ts)
-                        drawSpectrogram(enc: enc, ctx: ctx, g: g, ox: ox, spec: spec, segs: segs, offSec: offSec, ortho: &ortho)
+                        drawSpectrogram(enc: enc, ctx: ctx, g: g, ox: ox, spec: spec, segs: segs, offSec: offSec, ortho: &ortho, uniform: &specUniform)
                         enc.setScissorRect(fullScissor)
                     }
                     if let wave = wave {
-                        appendWaveform(into: &bgSolidVerts, g: g, ox: ox, wf: wave, segs: segs, offSec: offSec)
+                        appendWaveform(into: &bgSolidVerts, g: g, ox: ox, wf: wave, segs: segs, offSec: offSec,
+                                       opacity: st.waveformOpacity, contrast: st.waveformContrast)
                     }
                 }
             }
@@ -916,7 +938,8 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
             spec: SpectrogramData,
             segs: [VisualSegment],
             offSec: Double,
-            ortho: inout MatrixUniform
+            ortho: inout MatrixUniform,
+            uniform: inout SpectrogramUniforms
         ) {
             let placements = AudioVisualDSP.spectrogramPlacements(
                 segs: segs,
@@ -927,11 +950,13 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
             if placements.isEmpty { return }
             let x0 = ox + Float(g.trackL)
             let x1 = x0 + Float(g.trackW)
-            let tint = RGBA8(r: 255, g: 255, b: 255, a: 230) // opacity 0.9
+            let tint = RGBA8.white
 
-            enc.setRenderPipelineState(ctx.texturedPremulPipeline)
+            enc.setRenderPipelineState(ctx.spectrogramPipeline)
             enc.setVertexBytes(&ortho, length: MemoryLayout<MatrixUniform>.stride, index: 1)
             enc.setFragmentSamplerState(ctx.linearSampler, index: 0)
+            enc.setFragmentTexture(ctx.spectrogramLUTTexture, index: 1)
+            enc.setFragmentBytes(&uniform, length: MemoryLayout<SpectrogramUniforms>.stride, index: 0)
 
             var verts: [TexturedVertex] = []
             verts.reserveCapacity(6)
@@ -960,7 +985,9 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
             ox: Float,
             wf: WaveformData,
             segs: [VisualSegment],
-            offSec: Double
+            offSec: Double,
+            opacity: Double,
+            contrast: Double
         ) {
             let lines = AudioVisualDSP.waveformLines(segs: segs, offSec: offSec, wf: wf, height: Double(g.H))
             if lines.isEmpty { return }
@@ -968,9 +995,11 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
             let maxHalfW = Float(g.trackW) * 0.48
             let minX = ox + Float(g.trackL)
             let maxX = minX + Float(g.trackW)
-            let col = RGBA8.waveform
+            let alpha8 = UInt8(min(max((opacity * 255.0).rounded(), 0), 255))
+            let col = RGBA8(r: 72, g: 170, b: 214, a: alpha8)
             for l in lines {
-                let hw = Float(l.frac) * maxHalfW
+                let shaped = AudioVisualDSP.applyContrast(l.frac, contrast: contrast)
+                let hw = Float(shaped) * maxHalfW
                 let x0 = max(minX, cx - hw)
                 let x1 = min(maxX, cx + hw)
                 if x1 <= x0 { continue }

@@ -2,7 +2,7 @@ import Foundation
 import CoreGraphics
 import Observation
 
-/// SETTING で変更・永続化される全 24 項目のエディタ設定を管理するストア。
+/// SETTING で変更・永続化されるエディタ設定を管理するストア。
 /// - `UserDefaults` を注入可能 (`init(defaults:)`) にして単体テストを隔離可能にする。
 /// - スライダーで連続変化する設定は 0.25 秒デバウンス書き込みし、バックグラウンド移行や終了時に `flushPendingSaves()` で即時確定する。
 @Observable
@@ -12,6 +12,10 @@ final class EditorSettings {
     static let noteHeightScaleRange = 1.0...2.4
     static let menuScaleRange = 1.0...2.0
     static let advPanelWidthRange = 160.0...520.0
+    static let visualOpacityRange = 0.05...1.0
+    static let visualContrastRange = 0.4...3.0
+    static let visualStrengthRange = 0.0...1.0
+    static let visualThresholdRange = 0.0...0.85
 
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private var isLoading = true
@@ -24,6 +28,7 @@ final class EditorSettings {
     @ObservationIgnored var onNoteSoundChanged: ((NoteSoundKind) -> Void)?
     @ObservationIgnored var onShowWaveformChanged: ((Bool) -> Void)?
     @ObservationIgnored var onShowSpectrogramChanged: ((Bool) -> Void)?
+    @ObservationIgnored var onSpectrogramModeChanged: ((SpectrogramMode) -> Void)?
     @ObservationIgnored var onSharpStretchChanged: (() -> Void)?
     @ObservationIgnored var onClampToSongLengthChanged: ((Bool) -> Void)?
 
@@ -76,11 +81,66 @@ final class EditorSettings {
             onShowWaveformChanged?(showWaveform)
         }
     }
+    var waveformOpacity: Double = 0.36 {
+        didSet {
+            guard !isLoading else { return }
+            schedulePersist(waveformOpacity, forKey: "editor.waveformOpacity")
+        }
+    }
+    var waveformContrast: Double = 1.0 {
+        didSet {
+            guard !isLoading else { return }
+            schedulePersist(waveformContrast, forKey: "editor.waveformContrast")
+        }
+    }
     var showSpectrogram: Bool = false {
         didSet {
             guard !isLoading else { return }
             persistImmediate(showSpectrogram, forKey: "editor.showSpectrogram")
             onShowSpectrogramChanged?(showSpectrogram)
+        }
+    }
+    var spectrogramMode: SpectrogramMode = .standard {
+        didSet {
+            guard !isLoading else { return }
+            persistImmediate(spectrogramMode.rawValue, forKey: "editor.spectrogramMode")
+            onSpectrogramModeChanged?(spectrogramMode)
+        }
+    }
+    var spectrogramOpacity: Double = 0.90 {
+        didSet {
+            guard !isLoading else { return }
+            schedulePersist(spectrogramOpacity, forKey: "editor.spectrogramOpacity")
+        }
+    }
+    var spectrogramContrast: Double = 1.0 {
+        didSet {
+            guard !isLoading else { return }
+            schedulePersist(spectrogramContrast, forKey: "editor.spectrogramContrast")
+        }
+    }
+    var harmonicStrength: Double = 0.80 {
+        didSet {
+            guard !isLoading else { return }
+            schedulePersist(harmonicStrength, forKey: "editor.harmonicStrength")
+        }
+    }
+    var harmonicThreshold: Double = 0.20 {
+        didSet {
+            guard !isLoading else { return }
+            schedulePersist(harmonicThreshold, forKey: "editor.harmonicThreshold")
+        }
+    }
+    var edgeStrength: Double = 0.85 {
+        didSet {
+            guard !isLoading else { return }
+            schedulePersist(edgeStrength, forKey: "editor.edgeStrength")
+        }
+    }
+    var edgeThreshold: Double = 0.22 {
+        didSet {
+            guard !isLoading else { return }
+            schedulePersist(edgeThreshold, forKey: "editor.edgeThreshold")
         }
     }
     var smallTextScale: Double = 1.5 {
@@ -245,7 +305,34 @@ final class EditorSettings {
         }
         if let v = ud.object(forKey: "editor.clipNotesToTrack") as? Bool { clipNotesToTrack = v }
         if let v = ud.object(forKey: "editor.showWaveform") as? Bool { showWaveform = v }
+        if let v = ud.object(forKey: "editor.waveformOpacity") as? Double {
+            waveformOpacity = min(max(v, Self.visualOpacityRange.lowerBound), Self.visualOpacityRange.upperBound)
+        }
+        if let v = ud.object(forKey: "editor.waveformContrast") as? Double {
+            waveformContrast = min(max(v, Self.visualContrastRange.lowerBound), Self.visualContrastRange.upperBound)
+        }
         if let v = ud.object(forKey: "editor.showSpectrogram") as? Bool { showSpectrogram = v }
+        if let s = ud.string(forKey: "editor.spectrogramMode"), let m = SpectrogramMode(rawValue: s) {
+            spectrogramMode = m
+        }
+        if let v = ud.object(forKey: "editor.spectrogramOpacity") as? Double {
+            spectrogramOpacity = min(max(v, Self.visualOpacityRange.lowerBound), Self.visualOpacityRange.upperBound)
+        }
+        if let v = ud.object(forKey: "editor.spectrogramContrast") as? Double {
+            spectrogramContrast = min(max(v, Self.visualContrastRange.lowerBound), Self.visualContrastRange.upperBound)
+        }
+        if let v = ud.object(forKey: "editor.harmonicStrength") as? Double {
+            harmonicStrength = min(max(v, Self.visualStrengthRange.lowerBound), Self.visualStrengthRange.upperBound)
+        }
+        if let v = ud.object(forKey: "editor.harmonicThreshold") as? Double {
+            harmonicThreshold = min(max(v, Self.visualThresholdRange.lowerBound), Self.visualThresholdRange.upperBound)
+        }
+        if let v = ud.object(forKey: "editor.edgeStrength") as? Double {
+            edgeStrength = min(max(v, Self.visualStrengthRange.lowerBound), Self.visualStrengthRange.upperBound)
+        }
+        if let v = ud.object(forKey: "editor.edgeThreshold") as? Double {
+            edgeThreshold = min(max(v, Self.visualThresholdRange.lowerBound), Self.visualThresholdRange.upperBound)
+        }
     }
 
     private func persistImmediate(_ value: Any, forKey key: String) {

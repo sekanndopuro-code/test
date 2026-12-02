@@ -77,7 +77,16 @@ private struct LaneCanvasTrigger: Equatable {
     let clipNotesToTrack: Bool
     let noteHeightScale: Double
     let showWaveform: Bool
+    let waveformOpacity: Double
+    let waveformContrast: Double
     let showSpectrogram: Bool
+    let spectrogramMode: SpectrogramMode
+    let spectrogramOpacity: Double
+    let spectrogramContrast: Double
+    let harmonicStrength: Double
+    let harmonicThreshold: Double
+    let edgeStrength: Double
+    let edgeThreshold: Double
     let clampToSongLength: Bool
 }
 
@@ -131,7 +140,16 @@ struct LaneView: View {
             clipNotesToTrack: st.clipNotesToTrack,
             noteHeightScale: st.noteHeightScale,
             showWaveform: st.showWaveform,
+            waveformOpacity: st.waveformOpacity,
+            waveformContrast: st.waveformContrast,
             showSpectrogram: st.showSpectrogram,
+            spectrogramMode: st.spectrogramMode,
+            spectrogramOpacity: st.spectrogramOpacity,
+            spectrogramContrast: st.spectrogramContrast,
+            harmonicStrength: st.harmonicStrength,
+            harmonicThreshold: st.harmonicThreshold,
+            edgeStrength: st.edgeStrength,
+            edgeThreshold: st.edgeThreshold,
             clampToSongLength: st.clampToSongLength
         )
     }

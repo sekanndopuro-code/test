@@ -160,6 +160,10 @@ final class EditorState {
     static let noteHeightScaleRange = EditorSettings.noteHeightScaleRange
     static let menuScaleRange = EditorSettings.menuScaleRange
     static let advPanelWidthRange = EditorSettings.advPanelWidthRange
+    static let visualOpacityRange = EditorSettings.visualOpacityRange
+    static let visualContrastRange = EditorSettings.visualContrastRange
+    static let visualStrengthRange = EditorSettings.visualStrengthRange
+    static let visualThresholdRange = EditorSettings.visualThresholdRange
 
     // MARK: 5 つの責務別ストア
     let document: ChartDocument
@@ -296,7 +300,16 @@ final class EditorState {
     var holdDeselectSec: Double { get { settings.holdDeselectSec } set { settings.holdDeselectSec = newValue } }
     var touchEffect: Bool { get { settings.touchEffect } set { settings.touchEffect = newValue } }
     var showWaveform: Bool { get { settings.showWaveform } set { settings.showWaveform = newValue } }
+    var waveformOpacity: Double { get { settings.waveformOpacity } set { settings.waveformOpacity = newValue } }
+    var waveformContrast: Double { get { settings.waveformContrast } set { settings.waveformContrast = newValue } }
     var showSpectrogram: Bool { get { settings.showSpectrogram } set { settings.showSpectrogram = newValue } }
+    var spectrogramMode: SpectrogramMode { get { settings.spectrogramMode } set { settings.spectrogramMode = newValue } }
+    var spectrogramOpacity: Double { get { settings.spectrogramOpacity } set { settings.spectrogramOpacity = newValue } }
+    var spectrogramContrast: Double { get { settings.spectrogramContrast } set { settings.spectrogramContrast = newValue } }
+    var harmonicStrength: Double { get { settings.harmonicStrength } set { settings.harmonicStrength = newValue } }
+    var harmonicThreshold: Double { get { settings.harmonicThreshold } set { settings.harmonicThreshold = newValue } }
+    var edgeStrength: Double { get { settings.edgeStrength } set { settings.edgeStrength = newValue } }
+    var edgeThreshold: Double { get { settings.edgeThreshold } set { settings.edgeThreshold = newValue } }
     var smallTextScale: Double { get { settings.smallTextScale } set { settings.smallTextScale = newValue } }
     var smallTextBoost: CGFloat { compactLayout ? CGFloat(settings.smallTextScale) : 1 }
     var noteHeightScale: Double { get { settings.noteHeightScale } set { settings.noteHeightScale = newValue } }
@@ -361,7 +374,7 @@ final class EditorState {
         audioVisuals.onReady = { [weak self] in self?.viewport.audioVisualRevision += 1 }
         audioVisuals.onStatus = { [weak self] s in self?.showToast(s) }
         audioVisuals.ensureWaveform(settings.showWaveform)
-        audioVisuals.ensureSpectrogram(settings.showSpectrogram)
+        audioVisuals.ensureSpectrogram(settings.showSpectrogram, mode: settings.spectrogramMode)
 
         prepareEngineAudio()
         applyVolumes()
@@ -425,7 +438,12 @@ final class EditorState {
             self?.audioVisuals.ensureWaveform(on)
         }
         settings.onShowSpectrogramChanged = { [weak self] on in
-            self?.audioVisuals.ensureSpectrogram(on)
+            guard let self = self else { return }
+            self.audioVisuals.ensureSpectrogram(on, mode: self.settings.spectrogramMode)
+        }
+        settings.onSpectrogramModeChanged = { [weak self] mode in
+            guard let self = self else { return }
+            self.audioVisuals.ensureSpectrogram(self.settings.showSpectrogram, mode: mode)
         }
         settings.onSharpStretchChanged = { [weak self] in
             guard let self = self, self.engineAudio != nil else { return }

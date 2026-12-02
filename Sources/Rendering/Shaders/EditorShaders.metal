@@ -18,6 +18,18 @@ struct MatrixUniform {
     float4x4 matrix;
 };
 
+/// スペクトログラム描画ユニフォーム (32 bytes)
+struct SpectrogramUniforms {
+    float opacity;
+    float contrast;
+    float strength;
+    float threshold;
+    uint  mode;      // 0: standard, 1: harmonic, 2: edge2D
+    float pad0;
+    float pad1;
+    float pad2;
+};
+
 /// Beat 空間 GPU スライドリボン頂点 (20 bytes)
 /// 大きな拍番号・高ズーム (1/32 拍) でも Float32 桁落ちゼロにするため整数部と小数部を分離。
 struct BeatRibbonVertex {
@@ -360,4 +372,34 @@ fragment float4 texturedPremulFragment(
 ) {
     float4 s = tex.sample(samp, in.uv);
     return float4(s.rgb * in.tint.rgb * in.tint.a, s.a * in.tint.a);
+}
+
+// MARK: - 8. スペクトログラム RG8Unorm + 1D カラー LUT リアルタイム調整パイプライン
+
+static inline float applySCurveContrast(float x, float c) {
+    if (x <= 0.0 || x >= 1.0 || fabs(c - 1.0) < 1e-4) {
+        return x;
+    }
+    if (x < 0.5) {
+        return 0.5 * pow(2.0 * x, c);
+    } else {
+        return 1.0 - 0.5 * pow(2.0 * (1.0 - x), c);
+    }
+}
+
+fragment float4 spectrogramFragment(
+    TexturedOut in                  [[stage_in]],
+    texture2d<float> specTex        [[texture(0)]],
+    texture2d<float> lutTex         [[texture(1)]],
+    sampler samp                    [[sampler(0)]],
+    constant SpectrogramUniforms& u [[buffer(0)]]
+) {
+    float2 rg = specTex.sample(samp, in.uv).rg;
+    float val = (u.mode == 0u) ? rg.r : mix(rg.r, rg.g, clamp(u.strength, 0.0, 1.0));
+    float th = clamp(u.threshold, 0.0, 0.92);
+    val = clamp((val - th) / max(1.0 - th, 1e-4), 0.0, 1.0);
+    val = applySCurveContrast(val, max(u.contrast, 0.1));
+    float4 lutCol = lutTex.sample(samp, float2(val, 0.5));
+    float op = clamp(u.opacity, 0.0, 1.0);
+    return float4(lutCol.rgb * op, lutCol.a * op);
 }

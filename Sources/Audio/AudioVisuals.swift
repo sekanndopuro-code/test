@@ -6,56 +6,81 @@ import Metal
 // MARK: - 波形 / スペクトログラムをレーンに重ねて見せる (SETTING の「波形を表示」「スペクトログラムを表示」)
 //
 // 計算 (vDSP FFT・波形の表・描く位置) は AudioVisualDSP.swift。このファイルは、
-//   1) AudioVisualCache: オンにしたときに背景スレッドで計算して保持し、オフ／メモリ警告時に即座に解放する入れ物
-//   2) LaneRenderer.drawAudioVisuals: できあがった表・タイルをレーンの背景として貼る / 引く
+//   1) AudioVisualCache: オンにしたときに背景スレッドで計算してモード別にキャッシュし、オフ／メモリ警告時に即座に解放する入れ物
+//   2) LaneRenderer.drawAudioVisuals: できあがった表・タイルをレーンの背景として貼る / 引く (Canvas フォールバック)
 // を受け持つ。
 
 // MARK: - 計算結果の入れ物
 
-/// スペクトログラムのタイル 1 枚。
-/// Metal 描画時は `rgba` から直接 `MTLTexture` へ 1 回だけ遅延アップロードし、`CGImage` 変換を省く。
+/// スペクトログラムのタイル 1 枚 (RG8Unorm)。
+/// Metal 描画時は `rg` から直接 `.rg8Unorm` `MTLTexture` へ 1 回だけ遅延アップロードし、`CGImage` 変換を省く。
 final class SpectrogramTile {
     let t0: Double
     let t1: Double
     let width: Int
     let rows: Int
-    private var rgba: Data?
+    private var rg: Data?
     private var cachedTexture: MTLTexture?
     private var cachedImage: Image?
+    private var cachedImageKey: FallbackKey?
+
+    private struct FallbackKey: Equatable {
+        let mode: SpectrogramMode
+        let opQ: Int
+        let ctQ: Int
+        let stQ: Int
+        let thQ: Int
+    }
 
     init(pixels: SpectrogramTilePixels) {
         self.t0 = pixels.t0
         self.t1 = pixels.t1
         self.width = pixels.width
         self.rows = pixels.rows
-        self.rgba = pixels.rgba
+        self.rg = pixels.rg
     }
 
-    /// Metal テクスチャを遅延生成して返す (アップロード後は CPU 側の rgba を解放して省メモリ化)
+    /// Metal テクスチャ (`.rg8Unorm`) を遅延生成して返す (アップロード後は CPU 側の rg を解放して省メモリ化)
     func metalTexture(using context: MetalContext) -> MTLTexture? {
         if let tex = cachedTexture { return tex }
-        guard let data = rgba,
-              let tex = context.makePremulTexture(rgbaData: data, width: width, height: rows) else {
+        guard let data = rg,
+              let tex = context.makeRGTexture(rgData: data, width: width, height: rows) else {
             return nil
         }
         cachedTexture = tex
-        rgba = nil
+        rg = nil
         return tex
     }
 
-    /// SwiftUI Canvas フォールバック用の遅延 Image
-    var fallbackImage: Image? {
-        if let img = cachedImage { return img }
-        guard let data = rgba, let cg = makeSpectrogramImage(rgba: data, width: width, rows: rows) else {
+    /// SwiftUI Canvas フォールバック用の遅延 Image (スライダー値に応じて再生成)
+    func fallbackImage(mode: SpectrogramMode, opacity: Double, contrast: Double,
+                       strength: Double, threshold: Double) -> Image? {
+        let key = FallbackKey(
+            mode: mode,
+            opQ: Int((opacity * 100).rounded()),
+            ctQ: Int((contrast * 20).rounded()),
+            stQ: Int((strength * 100).rounded()),
+            thQ: Int((threshold * 100).rounded())
+        )
+        if let img = cachedImage, cachedImageKey == key { return img }
+        guard let data = rg else { return nil }
+        let rgba = AudioVisualDSP.renderRGBA(
+            rg: data, width: width, rows: rows,
+            mode: mode, opacity: opacity, contrast: contrast,
+            strength: strength, threshold: threshold
+        )
+        guard let cg = makeSpectrogramImage(rgba: rgba, width: width, rows: rows) else {
             return nil
         }
         let img = Image(decorative: cg, scale: 1.0)
         cachedImage = img
+        cachedImageKey = key
         return img
     }
 }
 
 struct SpectrogramData {
+    let mode: SpectrogramMode
     let duration: Double
     let tiles: [SpectrogramTile]
     let tileSpans: [(t0: Double, t1: Double)]
@@ -63,14 +88,20 @@ struct SpectrogramData {
 
 /// 曲 (SongPCM) から作った波形・スペクトログラム。EditorState が 1 つ持つ。
 /// メインスレッドから使う。計算は背景スレッド、結果の受け取りはメインスレッド。
-/// OFF にした瞬間やメモリ警告時にはキャッシュを即解放し、再 ON 時に vDSP で高速再生成する。
+/// モード別に RG8Unorm タイルをキャッシュし、OFF にした瞬間やメモリ警告時には即解放する。
 final class AudioVisualCache {
     private let song: SongPCM?
     private var waveformJob: AudioVisualJob?
     private var spectrogramJob: AudioVisualJob?
+    private var spectrogramJobMode: SpectrogramMode?
 
     private(set) var waveform: WaveformData?
-    private(set) var spectrogram: SpectrogramData?
+    private var spectrograms: [SpectrogramMode: SpectrogramData] = [:]
+    private(set) var activeSpectrogramMode: SpectrogramMode = .standard
+
+    /// 現在アクティブなモードのキャッシュ済みスペクトログラム
+    var spectrogram: SpectrogramData? { spectrograms[activeSpectrogramMode] }
+
     private var waveformRequested = false
     private var spectrogramRequested = false
 
@@ -103,9 +134,14 @@ final class AudioVisualCache {
         }
     }
 
+    /// 指定モードのキャッシュ済みスペクトログラムを返す
+    func spectrogram(for mode: SpectrogramMode) -> SpectrogramData? {
+        spectrograms[mode]
+    }
+
     /// メモリ警告時などにキャッシュをすべて解放する
     func evictAll() {
-        let hadAny = (waveform != nil || spectrogram != nil)
+        let hadAny = (waveform != nil || !spectrograms.isEmpty)
         waveformJob?.cancel()
         waveformJob = nil
         waveformRequested = false
@@ -113,10 +149,11 @@ final class AudioVisualCache {
 
         spectrogramJob?.cancel()
         spectrogramJob = nil
+        spectrogramJobMode = nil
         noticeWork?.cancel()
         noticeWork = nil
         spectrogramRequested = false
-        spectrogram = nil
+        spectrograms.removeAll()
 
         if hadAny { onReady?() }
     }
@@ -150,44 +187,71 @@ final class AudioVisualCache {
         }
     }
 
-    /// スペクトログラム表示の ON/OFF に応じて計算または即時解放する
-    func ensureSpectrogram(_ need: Bool) {
+    /// スペクトログラム表示の ON/OFF およびモードに応じて計算・切替または即時解放する
+    func ensureSpectrogram(_ need: Bool, mode: SpectrogramMode = .standard) {
+        activeSpectrogramMode = mode
         if !need {
-            let had = (spectrogram != nil)
+            let had = !spectrograms.isEmpty
             spectrogramJob?.cancel()
             spectrogramJob = nil
+            spectrogramJobMode = nil
             noticeWork?.cancel()
             noticeWork = nil
             spectrogramRequested = false
-            spectrogram = nil
+            spectrograms.removeAll()
             if had { onReady?() }
             return
         }
-        guard let song = song, song.frames > 0, spectrogram == nil, !spectrogramRequested else { return }
+
+        // すでにキャッシュ済みなら再計算せず即座に反映
+        if spectrograms[mode] != nil {
+            if spectrogramJobMode != mode {
+                spectrogramJob?.cancel()
+                spectrogramJob = nil
+                spectrogramJobMode = nil
+                noticeWork?.cancel()
+                noticeWork = nil
+                spectrogramRequested = false
+            }
+            onReady?()
+            return
+        }
+
+        // 別モードの計算が走っていればキャンセルして新モードへ切り替え
+        if spectrogramRequested && spectrogramJobMode == mode { return }
+        spectrogramJob?.cancel()
+        spectrogramJob = nil
+        noticeWork?.cancel()
+        noticeWork = nil
+
+        guard let song = song, song.frames > 0 else { return }
         spectrogramRequested = true
+        spectrogramJobMode = mode
         noticeShown = false
         let job = AudioVisualJob()
         spectrogramJob = job
 
         // すぐ終わるときは何も出さず、少し掛かるときだけ「計算中」を出す
+        let label = mode == .standard ? "スペクトログラム" : "スペクトログラム (\(mode.title))"
         let notice = DispatchWorkItem { [weak self] in
             guard let self = self, self.spectrogramRequested, self.spectrogramJob === job else { return }
             self.noticeShown = true
-            self.onStatus?("スペクトログラムを計算中...")
+            self.onStatus?("\(label)を計算中...")
         }
-        noticeWork?.cancel()
         noticeWork = notice
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: notice)
 
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let px = AudioVisualDSP.computeSpectrogram(left: song.left, right: song.right,
-                                                       frames: song.frames, sampleRate: song.sampleRate, job: job)
+                                                       frames: song.frames, sampleRate: song.sampleRate,
+                                                       mode: mode, job: job)
             DispatchQueue.main.async {
                 guard let self = self, !job.isCancelled, self.spectrogramJob === job else { return }
                 self.noticeWork?.cancel()
                 self.noticeWork = nil
                 self.spectrogramRequested = false
                 self.spectrogramJob = nil
+                self.spectrogramJobMode = nil
                 guard let px = px, !px.tiles.isEmpty else { return }
                 var tiles: [SpectrogramTile] = []
                 var spans: [(t0: Double, t1: Double)] = []
@@ -197,8 +261,8 @@ final class AudioVisualCache {
                     tiles.append(SpectrogramTile(pixels: t))
                     spans.append((t0: t.t0, t1: t.t1))
                 }
-                self.spectrogram = SpectrogramData(duration: px.duration, tiles: tiles, tileSpans: spans)
-                if self.noticeShown { self.onStatus?("スペクトログラムの準備ができました") }
+                self.spectrograms[mode] = SpectrogramData(mode: mode, duration: px.duration, tiles: tiles, tileSpans: spans)
+                if self.noticeShown { self.onStatus?("\(label)の準備ができました") }
                 self.onReady?()
             }
         }
@@ -207,7 +271,7 @@ final class AudioVisualCache {
 
 /// タイルの画素 (RGBA `Data`・乗算済みアルファ) からゼロコピーで CGImage を作る (Canvas フォールバック用)
 private func makeSpectrogramImage(rgba: Data, width: Int, rows: Int) -> CGImage? {
-    guard let provider = CGDataProvider(data: rgba as CFData) else { return nil }
+    guard !rgba.isEmpty, let provider = CGDataProvider(data: rgba as CFData) else { return nil }
     let info = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
     return CGImage(width: width, height: rows,
                    bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4,
@@ -221,7 +285,8 @@ extension LaneRenderer {
     /// 波形・スペクトログラムをレーンの背景として描く (拍の線・ノーツより下)。
     /// どちらもオフ / まだ計算中なら、何もしない (すぐ戻る)。
     static func drawAudioVisuals(_ c: inout GraphicsContext, _ g: LaneGeo, _ state: EditorState) {
-        let spec = state.showSpectrogram ? state.audioVisuals.spectrogram : nil
+        let mode = state.spectrogramMode
+        let spec = state.showSpectrogram ? state.audioVisuals.spectrogram(for: mode) : nil
         let wave = state.showWaveform ? state.audioVisuals.waveform : nil
         if spec == nil && wave == nil { return }
         let segs = visualSegments(g, state)
@@ -230,23 +295,49 @@ extension LaneRenderer {
 
         var lane = c
         lane.clip(to: Path(CGRect(x: g.trackL, y: 0, width: g.trackW, height: g.H)))
-        if let spec = spec { drawSpectrogramTiles(&lane, g, spec, segs, offSec) }
-        if let wave = wave { drawWaveformLines(&lane, g, wave, segs, offSec) }
+        if let spec = spec {
+            let strength: Double
+            let threshold: Double
+            switch mode {
+            case .standard:
+                strength = 0.0
+                threshold = 0.0
+            case .harmonic:
+                strength = state.harmonicStrength
+                threshold = state.harmonicThreshold
+            case .edge2D:
+                strength = state.edgeStrength
+                threshold = state.edgeThreshold
+            }
+            drawSpectrogramTiles(&lane, g, spec, segs, offSec,
+                                 opacity: state.spectrogramOpacity,
+                                 contrast: state.spectrogramContrast,
+                                 strength: strength,
+                                 threshold: threshold)
+        }
+        if let wave = wave {
+            drawWaveformLines(&lane, g, wave, segs, offSec,
+                              opacity: state.waveformOpacity,
+                              contrast: state.waveformContrast)
+        }
     }
 
     /// スペクトログラム: 画面に掛かるタイルを貼る (Canvas フォールバック)
     private static func drawSpectrogramTiles(_ c: inout GraphicsContext, _ g: LaneGeo, _ spec: SpectrogramData,
-                                             _ segs: [VisualSegment], _ offSec: Double) {
+                                             _ segs: [VisualSegment], _ offSec: Double,
+                                             opacity: Double, contrast: Double,
+                                             strength: Double, threshold: Double) {
         let placements = AudioVisualDSP.spectrogramPlacements(segs: segs, offSec: offSec, duration: spec.duration,
                                                               tileSpans: spec.tileSpans)
         if placements.isEmpty { return }
-        var base = c
-        base.opacity = 0.9
         let x = g.trackL
         let w = g.trackW
         for p in placements {
-            guard let img = spec.tiles[p.tileIndex].fallbackImage else { continue }
-            var t = base
+            guard let img = spec.tiles[p.tileIndex].fallbackImage(
+                mode: spec.mode, opacity: opacity, contrast: contrast,
+                strength: strength, threshold: threshold
+            ) else { continue }
+            var t = c
             t.clip(to: Path(CGRect(x: x, y: CGFloat(p.clipTop), width: w, height: CGFloat(p.clipBottom - p.clipTop))))
             let rect = CGRect(x: x, y: CGFloat(p.rectTop), width: w, height: CGFloat(p.rectBottom - p.rectTop))
             if p.flipped {
@@ -259,19 +350,23 @@ extension LaneRenderer {
 
     /// 波形: 中心線 (x = 127.5) を軸に、左右対称の横線を 1.5 ピクセルおきに引く (1 つの Path にして 1 回で stroke)
     private static func drawWaveformLines(_ c: inout GraphicsContext, _ g: LaneGeo, _ wf: WaveformData,
-                                          _ segs: [VisualSegment], _ offSec: Double) {
+                                          _ segs: [VisualSegment], _ offSec: Double,
+                                          opacity: Double, contrast: Double) {
         let lines = AudioVisualDSP.waveformLines(segs: segs, offSec: offSec, wf: wf, height: Double(g.H))
         if lines.isEmpty { return }
         let cx = g.px(127.5)
         let maxHalfW = g.trackW * 0.48
         var path = Path()
         for l in lines {
-            let hw = CGFloat(l.frac) * maxHalfW
+            let shaped = AudioVisualDSP.applyContrast(l.frac, contrast: contrast)
+            let hw = CGFloat(shaped) * maxHalfW
+            if hw < 0.2 { continue }
             let y = CGFloat(l.y)
             path.move(to: CGPoint(x: cx - hw, y: y))
             path.addLine(to: CGPoint(x: cx + hw, y: y))
         }
-        c.stroke(path, with: .color(Color(red: 72.0 / 255.0, green: 170.0 / 255.0, blue: 214.0 / 255.0).opacity(0.36)),
+        let alpha = min(max(opacity, 0.0), 1.0)
+        c.stroke(path, with: .color(Color(red: 72.0 / 255.0, green: 170.0 / 255.0, blue: 214.0 / 255.0).opacity(alpha)),
                  lineWidth: 1)
     }
 
