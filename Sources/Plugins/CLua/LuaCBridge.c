@@ -443,27 +443,43 @@ bool mlua_tohandle(lua_State *L, int32_t idx, int64_t *out) {
     return true;
 }
 
-typedef struct { int absIdx; const char *outPtr; size_t outLen; } MLuaToLStrArg;
 static int mlua_do_tolstring(lua_State *L) {
-    MLuaToLStrArg *a = (MLuaToLStrArg *)lua_touserdata(L, 1);
-    a->outPtr = lua_tolstring(L, a->absIdx, &a->outLen);
-    return 0;
+    size_t n = 0;
+    const char *s = lua_tolstring(L, 1, &n);
+    if (!s) {
+        lua_pushnil(L);
+        return 1;
+    }
+    lua_pushvalue(L, 1);
+    return 1;
 }
 const char *mlua_tolstring(lua_State *L, int32_t idx, size_t *len) {
     if (lua_type(L, idx) == LUA_TSTRING) {
         return lua_tolstring(L, idx, len);
     }
-    if (mlua_ctx(L)->oom) {
+    MLuaContext *ctx = mlua_ctx(L);
+    if (ctx->oom || !lua_checkstack(L, 4)) {
+        if (!ctx->oom) ctx->oom = true;
         if (len) *len = 0;
         return NULL;
     }
-    MLuaToLStrArg a = { lua_absindex(L, idx), NULL, 0 };
-    if (!mlua_safe_call(L, mlua_do_tolstring, &a, 0)) {
+    int abs = lua_absindex(L, idx);
+    lua_pushcfunction(L, mlua_do_tolstring);
+    lua_pushvalue(L, abs);
+    int st = lua_pcall(L, 1, 1, 0);
+    if (st != LUA_OK) {
+        if (st == LUA_ERRMEM) ctx->oom = true;
+        lua_pop(L, 1);
         if (len) *len = 0;
         return NULL;
     }
-    if (len) *len = a.outLen;
-    return a.outPtr;
+    if (lua_type(L, -1) != LUA_TSTRING) {
+        lua_pop(L, 1);
+        if (len) *len = 0;
+        return NULL;
+    }
+    lua_replace(L, abs);
+    return lua_tolstring(L, abs, len);
 }
 
 size_t mlua_rawlen(lua_State *L, int32_t idx) { return (size_t)lua_rawlen(L, idx); }
@@ -546,58 +562,88 @@ int32_t mlua_rawgeti(lua_State *L, int32_t idx, int64_t n) {
     return lua_rawgeti(L, idx, (lua_Integer)n);
 }
 
-typedef struct { int tblAbs; int valAbs; int64_t n; } MLuaRawSetIArg;
 static int mlua_do_rawseti(lua_State *L) {
-    MLuaRawSetIArg *a = (MLuaRawSetIArg *)lua_touserdata(L, 1);
-    lua_pushvalue(L, a->valAbs);
-    lua_rawseti(L, a->tblAbs, (lua_Integer)a->n);
+    // arg 1 = table, arg 2 = value, arg 3 = integer index
+    lua_pushvalue(L, 2);
+    lua_rawseti(L, 1, lua_tointeger(L, 3));
     return 0;
 }
 void mlua_rawseti(lua_State *L, int32_t idx, int64_t n) {
     int tblAbs = lua_absindex(L, idx);
     int valAbs = lua_gettop(L);
-    if (!mlua_ctx(L)->oom && lua_type(L, tblAbs) == LUA_TTABLE) {
-        MLuaRawSetIArg a = { tblAbs, valAbs, n };
-        mlua_safe_call(L, mlua_do_rawseti, &a, 0);
+    MLuaContext *ctx = mlua_ctx(L);
+    if (!ctx->oom && lua_type(L, tblAbs) == LUA_TTABLE) {
+        if (!lua_checkstack(L, 5)) {
+            ctx->oom = true;
+        } else {
+            lua_pushcfunction(L, mlua_do_rawseti);
+            lua_pushvalue(L, tblAbs);
+            lua_pushvalue(L, valAbs);
+            lua_pushinteger(L, (lua_Integer)n);
+            int st = lua_pcall(L, 3, 0, 0);
+            if (st != LUA_OK) {
+                if (st == LUA_ERRMEM) ctx->oom = true;
+                lua_pop(L, 1);
+            }
+        }
     }
     lua_pop(L, 1);
 }
 
-typedef struct { int tblAbs; const char *key; } MLuaFieldArg;
 static int mlua_do_getfield_raw(lua_State *L) {
-    MLuaFieldArg *a = (MLuaFieldArg *)lua_touserdata(L, 1);
-    lua_pushstring(L, a->key);
-    lua_rawget(L, a->tblAbs);
+    // arg 1 = table, arg 2 = key (lightuserdata const char *)
+    const char *key = (const char *)lua_touserdata(L, 2);
+    lua_pushstring(L, key);
+    lua_rawget(L, 1);
     return 1;
 }
 int32_t mlua_getfield_raw(lua_State *L, int32_t idx, const char *key) {
     int abs = lua_absindex(L, idx);
-    if (mlua_ctx(L)->oom || lua_type(L, abs) != LUA_TTABLE) {
+    MLuaContext *ctx = mlua_ctx(L);
+    if (ctx->oom || lua_type(L, abs) != LUA_TTABLE || !lua_checkstack(L, 5)) {
+        if (!ctx->oom && lua_type(L, abs) == LUA_TTABLE) ctx->oom = true;
         mlua_push_nil_safe(L);
         return MLUA_TNIL;
     }
-    MLuaFieldArg a = { abs, key ? key : "" };
-    if (!mlua_safe_call(L, mlua_do_getfield_raw, &a, 1)) {
+    lua_pushcfunction(L, mlua_do_getfield_raw);
+    lua_pushvalue(L, abs);
+    lua_pushlightuserdata(L, (void *)(key ? key : ""));
+    int st = lua_pcall(L, 2, 1, 0);
+    if (st != LUA_OK) {
+        if (st == LUA_ERRMEM) ctx->oom = true;
+        lua_pop(L, 1);
         mlua_push_nil_safe(L);
         return MLUA_TNIL;
     }
     return lua_type(L, -1);
 }
 
-typedef struct { int tblAbs; int valAbs; const char *key; } MLuaSetFieldArg;
 static int mlua_do_setfield_raw(lua_State *L) {
-    MLuaSetFieldArg *a = (MLuaSetFieldArg *)lua_touserdata(L, 1);
-    lua_pushstring(L, a->key);
-    lua_pushvalue(L, a->valAbs);
-    lua_rawset(L, a->tblAbs);
+    // arg 1 = table, arg 2 = value, arg 3 = key (lightuserdata const char *)
+    const char *key = (const char *)lua_touserdata(L, 3);
+    lua_pushstring(L, key);
+    lua_pushvalue(L, 2);
+    lua_rawset(L, 1);
     return 0;
 }
 void mlua_setfield_raw(lua_State *L, int32_t idx, const char *key) {
     int tblAbs = lua_absindex(L, idx);
     int valAbs = lua_gettop(L);
-    if (!mlua_ctx(L)->oom && lua_type(L, tblAbs) == LUA_TTABLE) {
-        MLuaSetFieldArg a = { tblAbs, valAbs, key ? key : "" };
-        mlua_safe_call(L, mlua_do_setfield_raw, &a, 0);
+    MLuaContext *ctx = mlua_ctx(L);
+    if (!ctx->oom && lua_type(L, tblAbs) == LUA_TTABLE) {
+        if (!lua_checkstack(L, 5)) {
+            ctx->oom = true;
+        } else {
+            lua_pushcfunction(L, mlua_do_setfield_raw);
+            lua_pushvalue(L, tblAbs);
+            lua_pushvalue(L, valAbs);
+            lua_pushlightuserdata(L, (void *)(key ? key : ""));
+            int st = lua_pcall(L, 3, 0, 0);
+            if (st != LUA_OK) {
+                if (st == LUA_ERRMEM) ctx->oom = true;
+                lua_pop(L, 1);
+            }
+        }
     }
     lua_pop(L, 1);
 }
@@ -618,21 +664,32 @@ int32_t mlua_getglobal_raw(lua_State *L, const char *name) {
     return lua_type(L, -1);
 }
 
-typedef struct { int valAbs; const char *name; } MLuaSetGlobalArg;
 static int mlua_do_setglobal_raw(lua_State *L) {
-    MLuaSetGlobalArg *a = (MLuaSetGlobalArg *)lua_touserdata(L, 1);
+    // arg 1 = value, arg 2 = name (lightuserdata const char *)
+    const char *name = (const char *)lua_touserdata(L, 2);
     lua_rawgeti(L, LUA_REGISTRYINDEX, LUA_RIDX_GLOBALS);
-    lua_pushstring(L, a->name);
-    lua_pushvalue(L, a->valAbs);
+    lua_pushstring(L, name);
+    lua_pushvalue(L, 1);
     lua_rawset(L, -3);
     lua_pop(L, 1);
     return 0;
 }
 void mlua_setglobal_raw(lua_State *L, const char *name) {
     int valAbs = lua_gettop(L);
-    if (!mlua_ctx(L)->oom) {
-        MLuaSetGlobalArg a = { valAbs, name ? name : "" };
-        mlua_safe_call(L, mlua_do_setglobal_raw, &a, 0);
+    MLuaContext *ctx = mlua_ctx(L);
+    if (!ctx->oom) {
+        if (!lua_checkstack(L, 5)) {
+            ctx->oom = true;
+        } else {
+            lua_pushcfunction(L, mlua_do_setglobal_raw);
+            lua_pushvalue(L, valAbs);
+            lua_pushlightuserdata(L, (void *)(name ? name : ""));
+            int st = lua_pcall(L, 2, 0, 0);
+            if (st != LUA_OK) {
+                if (st == LUA_ERRMEM) ctx->oom = true;
+                lua_pop(L, 1);
+            }
+        }
     }
     lua_pop(L, 1);
 }
