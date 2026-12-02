@@ -369,7 +369,7 @@ final class Lua54EngineTests: XCTestCase {
     }
 
     func testMemoryLimitDuringSwiftBridgePushDoesNotCrash() {
-        let state = makeState(notes: [makeLongSlide(startBeat: 0, x: 100, segCount: 15_000)])
+        let state = makeEditorState(notes: [makeSlide(startBeat: 0, x: 100, segCount: 15_000)])
         let bridge = PluginBridge(state: state, pluginName: "oom_bridge_test")
         bridge.captureSnapshot()
         let vm = LuaVM(bridge: bridge)
