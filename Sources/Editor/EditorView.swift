@@ -1240,7 +1240,7 @@ struct EditorHostView: View {
             .environment(\.notchBand, metrics.notchBand)
         }
         .ignoresSafeArea(.keyboard, edges: .bottom)
-        .defersSystemGestures(on: .bottom)
+        .rhythmGameEdgeProtection()
         // 単一 UIWindow フック: タッチエフェクト + 2 本 / 3 本指 Undo / Redo を 1 つのジェスチャに統合
         .background(
             WindowTouchOverlayInstaller(

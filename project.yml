@@ -81,6 +81,8 @@ targets:
         UIRequiredDeviceCapabilities:
           - arm64
         UILaunchScreen: {}
+        UIRequiresFullScreen: true
+        UIStatusBarHidden: true
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         UISupportedInterfaceOrientations:

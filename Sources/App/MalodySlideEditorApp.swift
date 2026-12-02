@@ -8,10 +8,9 @@ struct MalodySlideEditorApp: App {
             // 選んでいなければ、中身 (RootView) をそのまま出すだけで、何も変わらない
             PhonePreviewHost { RootView() }
                 .preferredColorScheme(.dark)
-                .statusBarHidden(true)
-                // ホームバーは隠さない (隠すと、下端に触れた瞬間に白く出て反応してしまう)。
-                // 下端を「遅延」にすると、バーは半透明のまま残り、はっきり上へ持ち上げるまでホームに戻らない (本家 Malody と同じ)
-                .defersSystemGestures(on: .bottom)
+                // ホームバーは自動非表示にせず半透明の遅延状態 (.all) に保ち、
+                // はっきり上へ持ち上げ直すまでホームへ戻らないようにする (SystemGestureDeferral.swift)
+                .rhythmGameEdgeProtection()
         }
     }
 }
