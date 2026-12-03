@@ -29,10 +29,12 @@ final class EditorSettings {
     static let defaultWaveformContrast: Double = 1.0
     static let defaultShowSpectrogram: Bool = false
     static let defaultSpectrogramMode: SpectrogramMode = .standard
+    static let defaultSpectrogramChannel: SpectrogramChannel = .mid
+    static let defaultSpectrogramSuppressFlutter: Bool = false
     static let defaultSpectrogramOpacity: Double = 0.90
     static let defaultSpectrogramContrast: Double = 1.0
-    static let defaultHarmonicStrength: Double = 0.80
-    static let defaultHarmonicThreshold: Double = 0.20
+    static let defaultMelodyStrength: Double = 0.70
+    static let defaultMelodyThreshold: Double = 0.15
     static let defaultEdgeStrength: Double = 0.85
     static let defaultEdgeThreshold: Double = 0.22
     static let defaultSmallTextScale: Double = 1.5
@@ -63,7 +65,7 @@ final class EditorSettings {
     @ObservationIgnored var onNoteSoundChanged: ((NoteSoundKind) -> Void)?
     @ObservationIgnored var onShowWaveformChanged: ((Bool) -> Void)?
     @ObservationIgnored var onShowSpectrogramChanged: ((Bool) -> Void)?
-    @ObservationIgnored var onSpectrogramModeChanged: ((SpectrogramMode) -> Void)?
+    @ObservationIgnored var onSpectrogramOptionsChanged: ((SpectrogramOptions) -> Void)?
     @ObservationIgnored var onSharpStretchChanged: (() -> Void)?
     @ObservationIgnored var onClampToSongLengthChanged: ((Bool) -> Void)?
 
@@ -139,8 +141,29 @@ final class EditorSettings {
         didSet {
             guard !isLoading else { return }
             persistImmediate(spectrogramMode.rawValue, forKey: "editor.spectrogramMode")
-            onSpectrogramModeChanged?(spectrogramMode)
+            onSpectrogramOptionsChanged?(spectrogramOptions)
         }
+    }
+    var spectrogramChannel: SpectrogramChannel = .mid {
+        didSet {
+            guard !isLoading else { return }
+            persistImmediate(spectrogramChannel.rawValue, forKey: "editor.spectrogramChannel")
+            onSpectrogramOptionsChanged?(spectrogramOptions)
+        }
+    }
+    var spectrogramSuppressFlutter: Bool = false {
+        didSet {
+            guard !isLoading else { return }
+            persistImmediate(spectrogramSuppressFlutter, forKey: "editor.spectrogramSuppressFlutter")
+            onSpectrogramOptionsChanged?(spectrogramOptions)
+        }
+    }
+    var spectrogramOptions: SpectrogramOptions {
+        SpectrogramOptions(
+            mode: spectrogramMode,
+            channel: spectrogramChannel,
+            suppressFlutter: spectrogramSuppressFlutter
+        )
     }
     var spectrogramOpacity: Double = 0.90 {
         didSet {
@@ -154,16 +177,16 @@ final class EditorSettings {
             schedulePersist(spectrogramContrast, forKey: "editor.spectrogramContrast")
         }
     }
-    var harmonicStrength: Double = 0.80 {
+    var melodyStrength: Double = 0.70 {
         didSet {
             guard !isLoading else { return }
-            schedulePersist(harmonicStrength, forKey: "editor.harmonicStrength")
+            schedulePersist(melodyStrength, forKey: "editor.melodyStrength")
         }
     }
-    var harmonicThreshold: Double = 0.20 {
+    var melodyThreshold: Double = 0.15 {
         didSet {
             guard !isLoading else { return }
-            schedulePersist(harmonicThreshold, forKey: "editor.harmonicThreshold")
+            schedulePersist(melodyThreshold, forKey: "editor.melodyThreshold")
         }
     }
     var edgeStrength: Double = 0.85 {
@@ -380,8 +403,14 @@ final class EditorSettings {
             waveformContrast = min(max(v, Self.visualContrastRange.lowerBound), Self.visualContrastRange.upperBound)
         }
         if let v = ud.object(forKey: "editor.showSpectrogram") as? Bool { showSpectrogram = v }
-        if let s = ud.string(forKey: "editor.spectrogramMode"), let m = SpectrogramMode(rawValue: s) {
+        if let s = ud.string(forKey: "editor.spectrogramMode"), let m = SpectrogramMode.fromStoredRawValue(s) {
             spectrogramMode = m
+        }
+        if let s = ud.string(forKey: "editor.spectrogramChannel"), let c = SpectrogramChannel(rawValue: s) {
+            spectrogramChannel = c
+        }
+        if let v = ud.object(forKey: "editor.spectrogramSuppressFlutter") as? Bool {
+            spectrogramSuppressFlutter = v
         }
         if let v = ud.object(forKey: "editor.spectrogramOpacity") as? Double {
             spectrogramOpacity = min(max(v, Self.visualOpacityRange.lowerBound), Self.visualOpacityRange.upperBound)
@@ -389,11 +418,15 @@ final class EditorSettings {
         if let v = ud.object(forKey: "editor.spectrogramContrast") as? Double {
             spectrogramContrast = min(max(v, Self.visualContrastRange.lowerBound), Self.visualContrastRange.upperBound)
         }
-        if let v = ud.object(forKey: "editor.harmonicStrength") as? Double {
-            harmonicStrength = min(max(v, Self.visualStrengthRange.lowerBound), Self.visualStrengthRange.upperBound)
+        if let v = ud.object(forKey: "editor.melodyStrength") as? Double {
+            melodyStrength = min(max(v, Self.visualStrengthRange.lowerBound), Self.visualStrengthRange.upperBound)
+        } else if let v = ud.object(forKey: "editor.harmonicStrength") as? Double {
+            melodyStrength = min(max(v, Self.visualStrengthRange.lowerBound), Self.visualStrengthRange.upperBound)
         }
-        if let v = ud.object(forKey: "editor.harmonicThreshold") as? Double {
-            harmonicThreshold = min(max(v, Self.visualThresholdRange.lowerBound), Self.visualThresholdRange.upperBound)
+        if let v = ud.object(forKey: "editor.melodyThreshold") as? Double {
+            melodyThreshold = min(max(v, Self.visualThresholdRange.lowerBound), Self.visualThresholdRange.upperBound)
+        } else if let v = ud.object(forKey: "editor.harmonicThreshold") as? Double {
+            melodyThreshold = min(max(v, Self.visualThresholdRange.lowerBound), Self.visualThresholdRange.upperBound)
         }
         if let v = ud.object(forKey: "editor.edgeStrength") as? Double {
             edgeStrength = min(max(v, Self.visualStrengthRange.lowerBound), Self.visualStrengthRange.upperBound)

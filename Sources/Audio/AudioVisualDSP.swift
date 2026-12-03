@@ -5,23 +5,25 @@ import Accelerate
 //
 // Apple 純正 `Accelerate` (`vDSP` / `vForce`) を用いたネイティブ SIMD 実装。
 //   ・波形: `vDSP_vasm` + `vDSP_maxmgv` で曲全体を 2000 個/秒のピーク表にし、4 倍ずつ粗くした 4 段 mipmap を構築
-//   ・スペクトログラム (3 モード共通 RG8Unorm 2ch 出力 → Metal シェーダーで LUT・強さ・閾値・コントラスト・不透明度を即時適用):
-//       1) 通常 (.standard): 1024 点 FFT (リニア 256px)
-//       2) 倍音集約 (.harmonic): マルチレゾリューション FFT (4096/2048 点) + 対数音階 (C1〜C7, 288px) + 倍音集約・倍音抑制・局所ピーク強調
-//       3) 2Dエッジ強調 (.edge2D): 512 点高レート FFT (Mel 256px, 160 rows/s) + 余韻除去 (Spectral Flux) + 2D アタックエッジ抽出
+//   ・スペクトログラム (3 モード × M/S チャンネル分離 × 揺らぎ抑制、共通 RG8Unorm 2ch 出力 → Metal シェーダーで即時調整):
+//       1) 通常 (.standard): 1024 点 FFT (リニア 256px) + 揺らぎ抑制時 HPSS 時間中央値フィルタ
+//       2) メロディ (.melody): マルチレゾリューション FFT (4096/2048 点) + 対数音階 (C1〜C7, 288px)
+//          + HPSS 調波抽出 (R) + 調波アタック抽出 (G) + 局所自動ゲイン (AGC)
+//       3) 2Dエッジ強調 (.edge2D): 512 点高レート FFT (Mel 256px, 160 rows/s) + 余韻除去 + 2D アタックエッジ抽出
+//          + 揺らぎ抑制時 (時間平滑化 + 緩やかエンベロープ減衰で星屑ノイズを抑制)
 
 // MARK: データ
 
 /// スペクトログラムの表示モード
 enum SpectrogramMode: String, CaseIterable, Equatable, Hashable, Sendable {
     case standard
-    case harmonic
+    case melody
     case edge2D
 
     var title: String {
         switch self {
         case .standard: return "通常"
-        case .harmonic: return "倍音集約"
+        case .melody:   return "メロディ"
         case .edge2D:   return "2Dエッジ強調"
         }
     }
@@ -29,9 +31,45 @@ enum SpectrogramMode: String, CaseIterable, Equatable, Hashable, Sendable {
     var shaderModeID: UInt32 {
         switch self {
         case .standard: return 0
-        case .harmonic: return 1
+        case .melody:   return 1
         case .edge2D:   return 2
         }
+    }
+
+    /// 旧バージョンの保存値 ("harmonic") を `.melody` へ移行して復元する
+    static func fromStoredRawValue(_ raw: String) -> SpectrogramMode? {
+        if raw == "harmonic" { return .melody }
+        return SpectrogramMode(rawValue: raw)
+    }
+}
+
+/// スペクトログラムのステレオチャンネル分離 (M/S)
+enum SpectrogramChannel: String, CaseIterable, Equatable, Hashable, Sendable {
+    case mid
+    case center
+    case side
+
+    var title: String {
+        switch self {
+        case .mid:    return "標準 (Mid)"
+        case .center: return "センター"
+        case .side:   return "サイド"
+        }
+    }
+}
+
+/// スペクトログラムの計算条件 (キャッシュキーを兼ねる)
+struct SpectrogramOptions: Equatable, Hashable, Sendable {
+    var mode: SpectrogramMode = .standard
+    var channel: SpectrogramChannel = .mid
+    var suppressFlutter: Bool = false
+
+    var displayLabel: String {
+        var parts: [String] = []
+        if mode != .standard { parts.append(mode.title) }
+        if channel != .mid { parts.append(channel.title) }
+        if suppressFlutter { parts.append("揺らぎ抑制") }
+        return parts.isEmpty ? "スペクトログラム" : "スペクトログラム (" + parts.joined(separator: "・") + ")"
     }
 }
 
@@ -58,7 +96,8 @@ struct SpectrogramTilePixels {
 }
 
 struct SpectrogramPixels {
-    let mode: SpectrogramMode
+    let options: SpectrogramOptions
+    var mode: SpectrogramMode { options.mode }
     let duration: Double
     let width: Int
     let rowsPerSec: Double
@@ -119,16 +158,15 @@ enum AudioVisualDSP {
     static let waveBaseRate = 2000.0        // 波形のいちばん細かい表の、1 秒あたりの個数
     static let waveLevelCount = 4           // 波形の表の段数 (2000 → 500 → 125 → 31.25 個/秒)
 
-    // 倍音集約モード定数 (C1〜C7, 72 半音 × 4px = 288px)
-    static let harmonicFFTSizeLow = 4096
-    static let harmonicFFTLog2Low: vDSP_Length = 12
-    static let harmonicFFTSizeHigh = 2048
-    static let harmonicFFTLog2High: vDSP_Length = 11
-    static let harmonicMidiMin = 24.0       // C1 (32.703 Hz)
-    static let harmonicMidiMax = 96.0       // C7 (2093.005 Hz)
-    static let harmonicBinsPerSemitone = 4
-    static let harmonicWidth = 288          // 72 * 4
-    static let harmonicExtWidth = 384       // C1〜C9 (96 * 4): 上位倍音参照用
+    // メロディモード定数 (C1〜C7, 72 半音 × 4px = 288px)
+    static let melodyFFTSizeLow = 4096
+    static let melodyFFTLog2Low: vDSP_Length = 12
+    static let melodyFFTSizeHigh = 2048
+    static let melodyFFTLog2High: vDSP_Length = 11
+    static let melodyMidiMin = 24.0         // C1 (32.703 Hz)
+    static let melodyMidiMax = 96.0         // C7 (2093.005 Hz)
+    static let melodyBinsPerSemitone = 4
+    static let melodyWidth = 288            // 72 * 4
 
     // 2Dエッジ強調モード定数 (512 点高レート Mel スケール 256px)
     static let edgeFFTSize = 512
@@ -155,12 +193,12 @@ enum AudioVisualDSP {
         }
     }
 
-    /// 倍音集約モードにおける周波数 (Hz) → 横方向列インデックス (0..<harmonicWidth)
-    static func harmonicColumn(forFrequency freq: Double) -> Int? {
+    /// メロディモードにおける周波数 (Hz) → 横方向列インデックス (0..<melodyWidth)
+    static func melodyColumn(forFrequency freq: Double) -> Int? {
         guard freq > 0 else { return nil }
         let midi = 69.0 + 12.0 * log2(freq / 440.0)
-        let col = Int(((midi - harmonicMidiMin) * Double(harmonicBinsPerSemitone)).rounded())
-        guard col >= 0 && col < harmonicWidth else { return nil }
+        let col = Int(((midi - melodyMidiMin) * Double(melodyBinsPerSemitone)).rounded())
+        guard col >= 0 && col < melodyWidth else { return nil }
         return col
     }
 
@@ -258,19 +296,33 @@ enum AudioVisualDSP {
 
     // MARK: スペクトログラム (ディスパッチャ)
 
-    /// 指定モードで曲全体を解析し、512 行ずつのタイル (RG8Unorm `Data`) に切って返す。中止されたら nil。
+    /// 指定オプションで曲全体を解析し、512 行ずつのタイル (RG8Unorm `Data`) に切って返す。中止されたら nil。
+    static func computeSpectrogram(left: UnsafePointer<Float>, right: UnsafePointer<Float>,
+                                   frames: Int, sampleRate sr: Double,
+                                   options: SpectrogramOptions,
+                                   job: AudioVisualJob) -> SpectrogramPixels? {
+        switch options.mode {
+        case .standard:
+            return computeStandardSpectrogram(left: left, right: right, frames: frames, sampleRate: sr, options: options, job: job)
+        case .melody:
+            return computeMelodySpectrogram(left: left, right: right, frames: frames, sampleRate: sr, options: options, job: job)
+        case .edge2D:
+            return computeEdge2DSpectrogram(left: left, right: right, frames: frames, sampleRate: sr, options: options, job: job)
+        }
+    }
+
+    /// モードのみ指定する互換オーバーロード
     static func computeSpectrogram(left: UnsafePointer<Float>, right: UnsafePointer<Float>,
                                    frames: Int, sampleRate sr: Double,
                                    mode: SpectrogramMode = .standard,
+                                   channel: SpectrogramChannel = .mid,
+                                   suppressFlutter: Bool = false,
                                    job: AudioVisualJob) -> SpectrogramPixels? {
-        switch mode {
-        case .standard:
-            return computeStandardSpectrogram(left: left, right: right, frames: frames, sampleRate: sr, job: job)
-        case .harmonic:
-            return computeHarmonicSpectrogram(left: left, right: right, frames: frames, sampleRate: sr, job: job)
-        case .edge2D:
-            return computeEdge2DSpectrogram(left: left, right: right, frames: frames, sampleRate: sr, job: job)
-        }
+        computeSpectrogram(
+            left: left, right: right, frames: frames, sampleRate: sr,
+            options: SpectrogramOptions(mode: mode, channel: channel, suppressFlutter: suppressFlutter),
+            job: job
+        )
     }
 
     // MARK: モード 1: 通常スペクトログラム (1024 点実数 FFT / リニア 256px)
@@ -278,6 +330,7 @@ enum AudioVisualDSP {
     private static func computeStandardSpectrogram(
         left: UnsafePointer<Float>, right: UnsafePointer<Float>,
         frames: Int, sampleRate sr: Double,
+        options: SpectrogramOptions,
         job: AudioVisualJob
     ) -> SpectrogramPixels? {
         guard frames > 0, sr > 0 else { return nil }
@@ -289,6 +342,8 @@ enum AudioVisualDSP {
         let rowsPerSec: Double = duration > 600 ? 60 : 100
         let totalRows = max(1, Int((duration * rowsPerSec).rounded(.up)))
         let isMono = (left == right)
+        let channel = options.channel
+        let suppressFlutter = options.suppressFlutter
 
         let histBins = 256
         let histMin: Float = -120
@@ -315,7 +370,7 @@ enum AudioVisualDSP {
                 let row = sIdx * sampleStride
                 let center = Int((((Double(row) + 0.5) / rowsPerSec) * sr).rounded())
                 computeRowDb(
-                    left: left, right: right, isMono: isMono, frames: frames,
+                    left: left, right: right, isMono: isMono, channel: channel, frames: frames,
                     center: center, fftSetup: fftSetup, hann: tables.hann,
                     scratch: scratch
                 )
@@ -342,6 +397,7 @@ enum AudioVisualDSP {
 
         let tileCount = (totalRows + tileRows - 1) / tileRows
         let results = TileResults(count: tileCount)
+        let medHalf = suppressFlutter ? 2 : 0 // 5行中央値フィルタ (50ms窓)
 
         DispatchQueue.concurrentPerform(iterations: tileCount) { ti in
             if job.isCancelled { return }
@@ -350,31 +406,73 @@ enum AudioVisualDSP {
             let rows = min(tileRows, totalRows - rowStart)
             var rg = Data(count: width * rows * 2)
 
-            rg.withUnsafeMutableBytes { rawBuf in
-                guard let px = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
-                for r in 0..<rows {
-                    if (r & 0x1F) == 0, job.isCancelled { return }
-                    let row = rowStart + r
-                    let center = Int((((Double(row) + 0.5) / rowsPerSec) * sr).rounded())
+            if medHalf == 0 {
+                rg.withUnsafeMutableBytes { rawBuf in
+                    guard let px = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
+                    for r in 0..<rows {
+                        if (r & 0x1F) == 0, job.isCancelled { return }
+                        let row = rowStart + r
+                        let center = Int((((Double(row) + 0.5) / rowsPerSec) * sr).rounded())
+                        computeRowDb(
+                            left: left, right: right, isMono: isMono, channel: channel, frames: frames,
+                            center: center, fftSetup: fftSetup, hann: tables.hann,
+                            scratch: scratch
+                        )
+                        let dst = (rows - 1 - r) * width * 2
+                        let dbPtr = scratch.rowDb
+                        for x in 0..<width {
+                            var db = dbPtr[x]
+                            if !db.isFinite { db = histMin }
+                            var norm = (db - refMinDb) * invRange
+                            if norm < 0 { norm = 0 } else if norm > 1 { norm = 1 }
+                            let v = UInt8((norm * 255).rounded())
+                            let p = dst + x * 2
+                            px[p] = v
+                            px[p + 1] = v
+                        }
+                    }
+                }
+            } else {
+                // 揺らぎ抑制 ON: 前後パディング行込みで時間方向中央値フィルタ (HPSS調波寄り)
+                let bufRows = rows + medHalf * 2
+                var dbGrid = [Float](repeating: histMin, count: bufRows * width)
+                for br in 0..<bufRows {
+                    if (br & 0x1F) == 0, job.isCancelled { return }
+                    let globalRow = min(max(rowStart + br - medHalf, 0), totalRows - 1)
+                    let center = Int((((Double(globalRow) + 0.5) / rowsPerSec) * sr).rounded())
                     computeRowDb(
-                        left: left, right: right, isMono: isMono, frames: frames,
+                        left: left, right: right, isMono: isMono, channel: channel, frames: frames,
                         center: center, fftSetup: fftSetup, hann: tables.hann,
                         scratch: scratch
                     )
-                    let dst = (rows - 1 - r) * width * 2
+                    let dstOff = br * width
                     let dbPtr = scratch.rowDb
                     for x in 0..<width {
-                        var db = dbPtr[x]
-                        if !db.isFinite { db = histMin }
-                        var norm = (db - refMinDb) * invRange
-                        if norm < 0 { norm = 0 } else if norm > 1 { norm = 1 }
-                        let v = UInt8((norm * 255).rounded())
-                        let p = dst + x * 2
-                        px[p] = v
-                        px[p + 1] = v
+                        let d = dbPtr[x]
+                        dbGrid[dstOff + x] = d.isFinite ? d : histMin
+                    }
+                }
+                if job.isCancelled { return }
+
+                var winBuf = [Float](repeating: 0, count: medHalf * 2 + 1)
+                rg.withUnsafeMutableBytes { rawBuf in
+                    guard let px = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
+                    for r in 0..<rows {
+                        let centerBr = r + medHalf
+                        let dst = (rows - 1 - r) * width * 2
+                        for x in 0..<width {
+                            let med = medianVertical(dbGrid, width: width, centerRow: centerBr, col: x, halfWin: medHalf, scratch: &winBuf)
+                            var norm = (med - refMinDb) * invRange
+                            if norm < 0 { norm = 0 } else if norm > 1 { norm = 1 }
+                            let v = UInt8((norm * 255).rounded())
+                            let p = dst + x * 2
+                            px[p] = v
+                            px[p + 1] = v
+                        }
                     }
                 }
             }
+
             if job.isCancelled { return }
             results.set(ti, SpectrogramTilePixels(
                 t0: Double(rowStart) / rowsPerSec,
@@ -384,37 +482,39 @@ enum AudioVisualDSP {
         if job.isCancelled { return nil }
 
         guard let tiles = results.collect() else { return nil }
-        return SpectrogramPixels(mode: .standard, duration: duration, width: width, rowsPerSec: rowsPerSec, tiles: tiles)
+        return SpectrogramPixels(options: options, duration: duration, width: width, rowsPerSec: rowsPerSec, tiles: tiles)
     }
 
-    // MARK: モード 2: 倍音集約モード (マルチレゾリューション対数 FFT + 倍音集約・抑制 + 局所ピーク強調)
+    // MARK: モード 2: メロディモード (マルチレゾ対数 FFT + HPSS 調波抽出 + 調波アタック + 局所 AGC)
 
-    private static func computeHarmonicSpectrogram(
+    private static func computeMelodySpectrogram(
         left: UnsafePointer<Float>, right: UnsafePointer<Float>,
         frames: Int, sampleRate sr: Double,
+        options: SpectrogramOptions,
         job: AudioVisualJob
     ) -> SpectrogramPixels? {
         guard frames > 0, sr > 0 else { return nil }
         let tables = SpectrumTables.shared
         guard let fftLow = tables.fftSetup4096, let fftHigh = tables.fftSetup2048 else { return nil }
 
-        let width = harmonicWidth
-        let extWidth = harmonicExtWidth
+        let width = melodyWidth
         let duration = Double(frames) / sr
         let rowsPerSec: Double = duration > 600 ? 60 : 100
         let totalRows = max(1, Int((duration * rowsPerSec).rounded(.up)))
         let isMono = (left == right)
+        let channel = options.channel
+        let suppressFlutter = options.suppressFlutter
 
-        // 各対数ビン (C1〜C9, 384 bins) の FFT ビン位置と低域/高域クロスフェード重みを事前計算
+        // 各対数ビン (C1〜C7, 288 bins) の FFT ビン位置と低域/高域クロスフェード重みを事前計算
         let nyquist = sr * 0.5
-        let binScaleLow = Double(harmonicFFTSizeLow) / sr
-        let binScaleHigh = Double(harmonicFFTSizeHigh) / sr
-        var binPosLow = [Float](repeating: 0, count: extWidth)
-        var binPosHigh = [Float](repeating: 0, count: extWidth)
-        var highMix = [Float](repeating: 0, count: extWidth)
+        let binScaleLow = Double(melodyFFTSizeLow) / sr
+        let binScaleHigh = Double(melodyFFTSizeHigh) / sr
+        var binPosLow = [Float](repeating: 0, count: width)
+        var binPosHigh = [Float](repeating: 0, count: width)
+        var highMix = [Float](repeating: 0, count: width)
 
-        for b in 0..<extWidth {
-            let midi = harmonicMidiMin + Double(b) / Double(harmonicBinsPerSemitone)
+        for b in 0..<width {
+            let midi = melodyMidiMin + Double(b) / Double(melodyBinsPerSemitone)
             let freq = 440.0 * pow(2.0, (midi - 69.0) / 12.0)
             if freq < nyquist - 1.0 {
                 binPosLow[b] = Float(freq * binScaleLow)
@@ -428,30 +528,24 @@ enum AudioVisualDSP {
             highMix[b] = Float(min(max(t, 0.0), 1.0))
         }
 
-        // Pass 1: ベース対数スペクトル (R) と倍音集約スコア (G) の両方をヒストグラム集計
+        // Pass 1: 曲全体の対数スペクトル基準レベル (globalRefMaxDb) をヒストグラム集計
         let histBins = 256
         let dbMin: Float = -120
         let dbMax: Float = 12
         let dbScale = Float(histBins) / (dbMax - dbMin)
 
-        let hMin: Float = 0
-        let hMax: Float = 96
-        let hScale = Float(histBins) / (hMax - hMin)
-
         let sampleStride: Int = totalRows <= 1536 ? 1 : (totalRows <= 18_000 ? 2 : 4)
         let sampledRowCount = (totalRows + sampleStride - 1) / sampleStride
 
         var globalDbHist = [UInt32](repeating: 0, count: histBins)
-        var globalHarmHist = [UInt32](repeating: 0, count: histBins)
         let histLock = NSLock()
         let rowsPerChunk = 48
         let chunkCount = (sampledRowCount + rowsPerChunk - 1) / rowsPerChunk
 
         DispatchQueue.concurrentPerform(iterations: chunkCount) { ci in
             if job.isCancelled { return }
-            let scratch = HarmonicWorkerScratch()
+            let scratch = MelodyWorkerScratch()
             var dbHist = [UInt32](repeating: 0, count: histBins)
-            var harmHist = [UInt32](repeating: 0, count: histBins)
             let sStart = ci * rowsPerChunk
             let sEnd = min(sampledRowCount, sStart + rowsPerChunk)
 
@@ -459,8 +553,8 @@ enum AudioVisualDSP {
                 if (sIdx & 0x0F) == 0, job.isCancelled { return }
                 let row = sIdx * sampleStride
                 let center = Int((((Double(row) + 0.5) / rowsPerSec) * sr).rounded())
-                computeHarmonicRow(
-                    left: left, right: right, isMono: isMono, frames: frames, center: center,
+                computeMelodyLogRow(
+                    left: left, right: right, isMono: isMono, channel: channel, frames: frames, center: center,
                     fftLow: fftLow, hannLow: tables.hann4096,
                     fftHigh: fftHigh, hannHigh: tables.hann2048,
                     binPosLow: binPosLow, binPosHigh: binPosHigh, highMix: highMix,
@@ -472,69 +566,135 @@ enum AudioVisualDSP {
                     var hi = Int((db - dbMin) * dbScale)
                     if hi < 0 { hi = 0 } else if hi >= histBins { hi = histBins - 1 }
                     dbHist[hi] += 1
-
-                    let hv = scratch.harmScore[x]
-                    if hv > 0.01 {
-                        var h2 = Int((hv - hMin) * hScale)
-                        if h2 < 0 { h2 = 0 } else if h2 >= histBins { h2 = histBins - 1 }
-                        harmHist[h2] += 1
-                    }
                 }
             }
             histLock.lock()
-            for h in 0..<histBins {
-                globalDbHist[h] += dbHist[h]
-                globalHarmHist[h] += harmHist[h]
-            }
+            for h in 0..<histBins { globalDbHist[h] += dbHist[h] }
             histLock.unlock()
         }
         if job.isCancelled { return nil }
 
         let p998Db = histogramPercentile(globalDbHist, totalCount: sampledRowCount * width,
                                          percentile: 0.9985, minVal: dbMin, maxVal: dbMax, fallback: -12)
-        let refMaxDb = max(-28, min(6, p998Db + 2))
-        let refMinDb = refMaxDb - 72
-        let invDbRange = 1.0 / (refMaxDb - refMinDb)
+        let globalRefMaxDb = max(-28, min(6, p998Db + 1.5))
 
-        let activeHarmCount = globalHarmHist.reduce(0) { $0 + Int($1) }
-        let p995Harm = histogramPercentile(globalHarmHist, totalCount: max(1, activeHarmCount),
-                                           percentile: 0.995, minVal: hMin, maxVal: hMax, fallback: 28)
-        let refMaxHarm = max(12.0, min(90.0, p995Harm * 1.05))
-        let invHarmRange = 1.0 / refMaxHarm
-
-        // Pass 2: タイル単位で RG8Unorm Data を生成
+        // Pass 2: タイル単位で HPSS 調波抽出 (R) + 調波アタック差分 (G) + 局所 AGC を計算
         let tileCount = (totalRows + tileRows - 1) / tileRows
         let results = TileResults(count: tileCount)
 
+        // 時間方向中央値フィルタの半幅: 通常 ±3行 (70ms)、揺らぎ抑制 ON で ±6行 (130ms)
+        let timeHalf = suppressFlutter ? 6 : 3
+        // 周波数方向中央値フィルタの半幅: ±6px (±1.5半音) で打楽器横線・広帯域の壁を推定
+        let freqHalf = 6
+        // 調波アタック差分計算用の事前パディング (過去3行)
+        let onsetLookback = 3
+        let padBefore = timeHalf + onsetLookback
+        let padAfter = timeHalf
+
         DispatchQueue.concurrentPerform(iterations: tileCount) { ti in
             if job.isCancelled { return }
-            let scratch = HarmonicWorkerScratch()
+            let scratch = MelodyWorkerScratch()
             let rowStart = ti * tileRows
             let rows = min(tileRows, totalRows - rowStart)
             var rg = Data(count: width * rows * 2)
 
+            let bufRows = rows + padBefore + padAfter
+            var logGrid = [Float](repeating: dbMin, count: bufRows * width)
+
+            for br in 0..<bufRows {
+                if (br & 0x0F) == 0, job.isCancelled { return }
+                let globalRow = min(max(rowStart + br - padBefore, 0), totalRows - 1)
+                let center = Int((((Double(globalRow) + 0.5) / rowsPerSec) * sr).rounded())
+                computeMelodyLogRow(
+                    left: left, right: right, isMono: isMono, channel: channel, frames: frames, center: center,
+                    fftLow: fftLow, hannLow: tables.hann4096,
+                    fftHigh: fftHigh, hannHigh: tables.hann2048,
+                    binPosLow: binPosLow, binPosHigh: binPosHigh, highMix: highMix,
+                    scratch: scratch
+                )
+                let dstOff = br * width
+                for x in 0..<width {
+                    let d = scratch.logDb[x]
+                    logGrid[dstOff + x] = d.isFinite ? d : dbMin
+                }
+            }
+            if job.isCancelled { return }
+
+            // HPSS 調波スペクトル harmGrid (rows + onsetLookback 行分) を構築
+            let harmRows = rows + onsetLookback
+            var harmGrid = [Float](repeating: dbMin, count: harmRows * width)
+            var rowPeakDb = [Float](repeating: dbMin, count: harmRows)
+            var tWin = [Float](repeating: 0, count: timeHalf * 2 + 1)
+            var fWin = [Float](repeating: 0, count: freqHalf * 2 + 1)
+
+            for hr in 0..<harmRows {
+                if (hr & 0x1F) == 0, job.isCancelled { return }
+                let br = hr + timeHalf
+                let rowOff = br * width
+                let hOff = hr * width
+                var localPeak: Float = dbMin
+
+                for x in 0..<width {
+                    let hMed = medianVertical(logGrid, width: width, centerRow: br, col: x, halfWin: timeHalf, scratch: &tWin)
+                    let pMed = medianHorizontal(logGrid, rowOffset: rowOff, width: width, col: x, halfWin: freqHalf, scratch: &fWin)
+
+                    // HPSS ソフトマスク: 時間方向に安定した音程 (hMed > pMed) を残し、
+                    // 打楽器の横線や広帯域の壁 (pMed >= hMed) を滑らかに減衰させる (倍音引き算なし)
+                    let diff = hMed - pMed
+                    let harmonicity = min(max((diff + 4.0) / 14.0, 0.0), 1.0)
+                    // 元の音程ピーク (hMed) を基調に、非調波成分を最大 22dB 抑制
+                    let harmDb = hMed - (1.0 - harmonicity) * 22.0
+                    harmGrid[hOff + x] = harmDb
+                    if harmDb > localPeak { localPeak = harmDb }
+                }
+                rowPeakDb[hr] = localPeak
+            }
+            if job.isCancelled { return }
+
+            // 局所自動ゲイン (AGC): ±64行 (約 ±0.64秒) の移動最大値で静かなピアノ区間も視認性を確保
+            let agcHalf = 64
+            let agcFloor = globalRefMaxDb - 26.0
+            let dynRange: Float = 54.0
+            let invDynRange: Float = 1.0 / dynRange
+
+            // 調波アタック (G): harmGrid の時間方向の立ち上がり差分 (打鍵・弓返しの瞬間)
+            let onsetScale: Float = 1.0 / 16.0
+
             rg.withUnsafeMutableBytes { rawBuf in
                 guard let px = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
                 for r in 0..<rows {
-                    if (r & 0x0F) == 0, job.isCancelled { return }
-                    let row = rowStart + r
-                    let center = Int((((Double(row) + 0.5) / rowsPerSec) * sr).rounded())
-                    computeHarmonicRow(
-                        left: left, right: right, isMono: isMono, frames: frames, center: center,
-                        fftLow: fftLow, hannLow: tables.hann4096,
-                        fftHigh: fftHigh, hannHigh: tables.hann2048,
-                        binPosLow: binPosLow, binPosHigh: binPosHigh, highMix: highMix,
-                        scratch: scratch
-                    )
+                    let hr = r + onsetLookback
+                    // 移動窓内のピーク dB
+                    let lo = max(0, hr - agcHalf)
+                    let hi = min(harmRows - 1, hr + agcHalf)
+                    var winMax: Float = agcFloor
+                    var k = lo
+                    while k <= hi {
+                        if rowPeakDb[k] > winMax { winMax = rowPeakDb[k] }
+                        k += 1
+                    }
+                    // 局所ピーク 65% + 全曲基準 35% でブレンドし、不自然なノイズ持ち上げを防ぐ
+                    let effMaxDb = max(agcFloor, 0.65 * winMax + 0.35 * globalRefMaxDb)
+                    let effMinDb = effMaxDb - dynRange
+
+                    let curOff = hr * width
+                    let prev2Off = (hr - 2) * width
+                    let prev3Off = (hr - 3) * width
                     let dst = (rows - 1 - r) * width * 2
+
                     for x in 0..<width {
-                        var db = scratch.logDb[x]
-                        if !db.isFinite { db = dbMin }
-                        var nR = (db - refMinDb) * invDbRange
+                        let curDb = harmGrid[curOff + x]
+                        var nR = (curDb - effMinDb) * invDynRange
                         if nR < 0 { nR = 0 } else if nR > 1 { nR = 1 }
 
-                        var nG = scratch.harmScore[x] * invHarmRange
-                        if nG < 0 { nG = 0 } else if nG > 1 { nG = 1 }
+                        // 調波立ち上がり: 2〜3行前からの正の増加量 × 現在レベルのゲート
+                        let prevRef = min(harmGrid[prev2Off + x], harmGrid[prev3Off + x])
+                        let flux = max(0, curDb - prevRef)
+                        let onsetNorm = min(1.0, flux * onsetScale) * min(1.0, nR * 2.2)
+                        // G チャンネルは「音程の伸び (薄め) + 打鍵アタック (強調)」にすることで
+                        // strength スライダーで音程線とアタック強調を自然にブレンド可能にする
+                        var nG = 0.35 * nR + 0.85 * onsetNorm
+                        if nG > 1 { nG = 1 }
 
                         let p = dst + x * 2
                         px[p]     = UInt8((nR * 255).rounded())
@@ -542,6 +702,7 @@ enum AudioVisualDSP {
                     }
                 }
             }
+
             if job.isCancelled { return }
             results.set(ti, SpectrogramTilePixels(
                 t0: Double(rowStart) / rowsPerSec,
@@ -551,41 +712,39 @@ enum AudioVisualDSP {
         if job.isCancelled { return nil }
 
         guard let tiles = results.collect() else { return nil }
-        return SpectrogramPixels(mode: .harmonic, duration: duration, width: width, rowsPerSec: rowsPerSec, tiles: tiles)
+        return SpectrogramPixels(options: options, duration: duration, width: width, rowsPerSec: rowsPerSec, tiles: tiles)
     }
 
-    /// 1 行ぶんのマルチレゾリューション対数スペクトル (`logDb`) と倍音集約・抑制スコア (`harmScore`) を計算
-    private static func computeHarmonicRow(
-        left: UnsafePointer<Float>, right: UnsafePointer<Float>, isMono: Bool, frames: Int, center: Int,
+    /// 1 行ぶんのマルチレゾリューション対数スペクトル (`logDb`) を計算
+    private static func computeMelodyLogRow(
+        left: UnsafePointer<Float>, right: UnsafePointer<Float>, isMono: Bool, channel: SpectrogramChannel,
+        frames: Int, center: Int,
         fftLow: FFTSetup, hannLow: UnsafePointer<Float>,
         fftHigh: FFTSetup, hannHigh: UnsafePointer<Float>,
         binPosLow: [Float], binPosHigh: [Float], highMix: [Float],
-        scratch: HarmonicWorkerScratch
+        scratch: MelodyWorkerScratch
     ) {
-        // 1) 低域 4096 点 FFT の dB スペクトル (2048 bins)
         computeGenericFFTDb(
-            left: left, right: right, isMono: isMono, frames: frames, center: center,
-            fftSize: harmonicFFTSizeLow, fftLog2: harmonicFFTLog2Low,
+            left: left, right: right, isMono: isMono, channel: channel, frames: frames, center: center,
+            fftSize: melodyFFTSizeLow, fftLog2: melodyFFTLog2Low,
             fftSetup: fftLow, hann: hannLow,
             windowed: scratch.winLow, splitRe: scratch.reLow, splitIm: scratch.imLow,
-            outDb: scratch.dbLow
+            auxMag: scratch.auxLow, outDb: scratch.dbLow
         )
-        // 2) 中高域 2048 点 FFT の dB スペクトル (1024 bins)
         computeGenericFFTDb(
-            left: left, right: right, isMono: isMono, frames: frames, center: center,
-            fftSize: harmonicFFTSizeHigh, fftLog2: harmonicFFTLog2High,
+            left: left, right: right, isMono: isMono, channel: channel, frames: frames, center: center,
+            fftSize: melodyFFTSizeHigh, fftLog2: melodyFFTLog2High,
             fftSetup: fftHigh, hann: hannHigh,
             windowed: scratch.winHigh, splitRe: scratch.reHigh, splitIm: scratch.imHigh,
-            outDb: scratch.dbHigh
+            auxMag: scratch.auxHigh, outDb: scratch.dbHigh
         )
 
-        let extW = harmonicExtWidth
-        let halfLow = harmonicFFTSizeLow / 2
-        let halfHigh = harmonicFFTSizeHigh / 2
+        let w = melodyWidth
+        let halfLow = melodyFFTSizeLow / 2
+        let halfHigh = melodyFFTSizeHigh / 2
         let logDb = scratch.logDb
 
-        // 3) 対数音階ビン (C1〜C9) へ線形補間＋低/高域クロスフェード写像
-        for b in 0..<extW {
+        for b in 0..<w {
             let pL = binPosLow[b]
             let pH = binPosHigh[b]
             if pL < 1.0 || pH < 1.0 {
@@ -597,90 +756,6 @@ enum AudioVisualDSP {
             let m = highMix[b]
             logDb[b] = dL + (dH - dL) * m
         }
-
-        // 4) 周波数方向の局所ベースライン (移動平均 ±16px = ±4半音) を差し引き、正の狭帯域ピーク P[b] を抽出
-        //    これによりパーカッション等の広帯域ノイズを抑え、音程ピークだけを際立たせる
-        let peak = scratch.peak
-        var prefix = [Float](repeating: 0, count: extW + 1)
-        for b in 0..<extW {
-            prefix[b + 1] = prefix[b] + max(-110, logDb[b])
-        }
-        let halfWin = 16
-        for b in 0..<extW {
-            let lo = max(0, b - halfWin)
-            let hi = min(extW, b + halfWin + 1)
-            let localMean = (prefix[hi] - prefix[lo]) / Float(hi - lo)
-            // フレーム内ノイズフロア (-82 dB 未満の極小音) も同時に抑制
-            let baseline = max(localMean + 1.5, -82.0)
-            let excess = logDb[b] - baseline
-            peak[b] = excess > 0 ? excess : 0
-        }
-
-        // 5) 倍音集約 (Harmonic Summation with Fundamental Gate)
-        //    倍音オフセット (px): 2倍=+48, 3倍=+76, 4倍=+96, 5倍=+111 (4px/半音)
-        let offsets: (Int, Int, Int, Int) = (48, 76, 96, 111)
-        let weights: (Float, Float, Float, Float) = (0.55, 0.35, 0.22, 0.14)
-        let w = harmonicWidth
-        let rawHarm = scratch.rawHarm
-
-        for b in 0..<w {
-            let p0 = peak[b]
-            if p0 <= 0.2 {
-                rawHarm[b] = 0
-                continue
-            }
-            // 基音ゲート: 基音自体が弱い位置への偽のオクターブ下反応を防ぐ
-            let gate = min(1.0, p0 / 6.0)
-            let cap = p0 * 1.45
-
-            func hVal(_ off: Int) -> Float {
-                let idx = b + off
-                guard idx + 1 < extW else { return 0 }
-                let m = max(peak[idx - 1], max(peak[idx], peak[idx + 1]))
-                return min(cap, m)
-            }
-
-            let sumH = weights.0 * hVal(offsets.0)
-                     + weights.1 * hVal(offsets.1)
-                     + weights.2 * hVal(offsets.2)
-                     + weights.3 * hVal(offsets.3)
-            rawHarm[b] = p0 + gate * sumH
-        }
-
-        // 6) 上位倍音の抑制 (Harmonic Cancellation):
-        //    低域側から確定した基音の 2〜5 倍音位置の残存ピークを減算して縞模様を消す
-        let clean = scratch.cleanHarm
-        for b in 0..<w {
-            var v = rawHarm[b]
-            if v > 0 {
-                func subHarm(_ off: Int, _ alpha: Float) {
-                    let src = b - off
-                    if src >= 1 {
-                        let fund = max(clean[src - 1], max(clean[src], src + 1 < b ? clean[src + 1] : 0))
-                        v -= alpha * fund
-                    }
-                }
-                subHarm(offsets.0, 0.58)
-                subHarm(offsets.1, 0.42)
-                subHarm(offsets.2, 0.30)
-                subHarm(offsets.3, 0.20)
-            }
-            clean[b] = v > 0 ? v : 0
-        }
-
-        // 7) 周波数方向の局所シャープニング (滲み抑止・半音ピークの細線化)
-        let out = scratch.harmScore
-        for b in 0..<w {
-            let c = clean[b]
-            if c <= 0 {
-                out[b] = 0
-                continue
-            }
-            let l2 = b >= 2 ? clean[b - 2] : 0
-            let r2 = b + 2 < w ? clean[b + 2] : 0
-            let sharp = c - 0.32 * (l2 + r2) * 0.5
-            out[b] = sharp > 0 ? sharp : 0
-        }
     }
 
     // MARK: モード 3: 2Dエッジ強調モード (512 点高レート Mel FFT + 余韻除去 + 2D アタック抽出)
@@ -688,6 +763,7 @@ enum AudioVisualDSP {
     private static func computeEdge2DSpectrogram(
         left: UnsafePointer<Float>, right: UnsafePointer<Float>,
         frames: Int, sampleRate sr: Double,
+        options: SpectrogramOptions,
         job: AudioVisualJob
     ) -> SpectrogramPixels? {
         guard frames > 0, sr > 0 else { return nil }
@@ -699,6 +775,14 @@ enum AudioVisualDSP {
         let rowsPerSec: Double = duration > 600 ? 100 : 160
         let totalRows = max(1, Int((duration * rowsPerSec).rounded(.up)))
         let isMono = (left == right)
+        let channel = options.channel
+        let suppressFlutter = options.suppressFlutter
+
+        // 揺らぎ抑制 ON 時: エンベロープ減衰を緩めて LFO/デチューンの細かい波打ちによる星屑を抑制
+        let envDecay: Float = suppressFlutter ? 0.50 : 1.60
+        let fluxEnvWeight: Float = suppressFlutter ? 0.80 : 0.65
+        let fluxStepWeight: Float = 1.0 - fluxEnvWeight
+        let freqSharpWeight: Float = suppressFlutter ? 0.10 : 0.25
 
         // Mel スケール (35 Hz 〜 min(16000 Hz, sr/2)) → 512 点 FFT ビン対応表
         let fMin = edgeMinFreq
@@ -725,9 +809,8 @@ enum AudioVisualDSP {
         let eMax: Float = 64
         let eScale = Float(histBins) / (eMax - eMin)
 
-        // ブロック単位 (連続 32 行) でサンプリングすることで、余韻除去エンベロープを正確に模擬する
         let blockLen = 32
-        let warmup = 6
+        let warmup = suppressFlutter ? 12 : 6
         let blockStride: Int = totalRows <= 2048 ? 1 : (totalRows <= 16_000 ? 3 : 6)
         let totalBlocks = (totalRows + blockLen - 1) / blockLen
         let sampledBlocks = (totalBlocks + blockStride - 1) / blockStride
@@ -751,32 +834,34 @@ enum AudioVisualDSP {
 
             var env = [Float](repeating: -100, count: width)
             var prevDb = [Float](repeating: -100, count: width)
+            var prev2Db = [Float](repeating: -100, count: width)
             var curOnset = [Float](repeating: 0, count: width)
             var prevOnset = [Float](repeating: 0, count: width)
 
             let firstRow = max(0, rStart - warmup)
-            let lastRow = min(totalRows - 1, rEnd) // 次フレーム参照用に +1 行
+            let lastRow = min(totalRows - 1, rEnd)
             var localRows = 0
 
             for row in firstRow...lastRow {
                 if job.isCancelled { return }
                 let center = Int((((Double(row) + 0.5) / rowsPerSec) * sr).rounded())
                 computeEdgeMelRow(
-                    left: left, right: right, isMono: isMono, frames: frames, center: center,
+                    left: left, right: right, isMono: isMono, channel: channel, frames: frames, center: center,
                     fftSetup: fft512, hann: tables.hann512, melBinPos: melBinPos, scratch: scratch
                 )
                 let dbPtr = scratch.melDb
                 for x in 0..<width {
-                    let db = dbPtr[x]
+                    let rawDb = dbPtr[x]
+                    // 揺らぎ抑制 ON 時は3点中央値で高周波のぶるぶる干渉を抑える
+                    let db: Float = suppressFlutter ? median3(prev2Db[x], prevDb[x], rawDb) : rawDb
                     let fluxEnv = max(0, db - env[x])
                     let fluxStep = max(0, db - prevDb[x])
-                    curOnset[x] = 0.65 * fluxEnv + 0.35 * fluxStep
-                    // アタック即時追従・減衰は緩やか (decay = 0.88) にして余韻・リバーブを確実にマスク
-                    env[x] = max(db, env[x] - 1.6)
-                    prevDb[x] = db
+                    curOnset[x] = fluxEnvWeight * fluxEnv + fluxStepWeight * fluxStep
+                    env[x] = max(db, env[x] - envDecay)
+                    prev2Db[x] = prevDb[x]
+                    prevDb[x] = rawDb
                 }
 
-                // 1 行遅延で「次フレームより弱い立ち上がり」を抑制し、時間幅 1〜2px の鋭いエッジにする
                 let evalRow = row - 1
                 if evalRow >= rStart && evalRow < rEnd {
                     localRows += 1
@@ -787,7 +872,7 @@ enum AudioVisualDSP {
                         if hi < 0 { hi = 0 } else if hi >= histBins { hi = histBins - 1 }
                         dbHist[hi] += 1
 
-                        let eVal = sharpenEdge2D(prevOnset: prevOnset, nextOnset: curOnset, x: x, width: width)
+                        let eVal = sharpenEdge2D(prevOnset: prevOnset, nextOnset: curOnset, x: x, width: width, freqSharpWeight: freqSharpWeight)
                         if eVal > 0.1 {
                             var ei = Int((eVal - eMin) * eScale)
                             if ei < 0 { ei = 0 } else if ei >= histBins { ei = histBins - 1 }
@@ -823,7 +908,7 @@ enum AudioVisualDSP {
         // Pass 2: タイル単位で余韻除去＋2D エッジ抽出 → RG8Unorm Data を生成
         let tileCount = (totalRows + tileRows - 1) / tileRows
         let results = TileResults(count: tileCount)
-        let tileWarmup = 8
+        let tileWarmup = suppressFlutter ? 16 : 8
 
         DispatchQueue.concurrentPerform(iterations: tileCount) { ti in
             if job.isCancelled { return }
@@ -834,12 +919,13 @@ enum AudioVisualDSP {
 
             var env = [Float](repeating: -100, count: width)
             var prevDb = [Float](repeating: -100, count: width)
+            var prev2Db = [Float](repeating: -100, count: width)
             var prevRowDb = [Float](repeating: -120, count: width)
             var curOnset = [Float](repeating: 0, count: width)
             var prevOnset = [Float](repeating: 0, count: width)
 
             let firstRow = max(0, rowStart - tileWarmup)
-            let lastRow = rowStart + rows // 最後の行の次フレームまで読む
+            let lastRow = rowStart + rows
 
             rg.withUnsafeMutableBytes { rawBuf in
                 guard let px = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
@@ -848,18 +934,20 @@ enum AudioVisualDSP {
                     if row < totalRows {
                         let center = Int((((Double(row) + 0.5) / rowsPerSec) * sr).rounded())
                         computeEdgeMelRow(
-                            left: left, right: right, isMono: isMono, frames: frames, center: center,
+                            left: left, right: right, isMono: isMono, channel: channel, frames: frames, center: center,
                             fftSetup: fft512, hann: tables.hann512, melBinPos: melBinPos, scratch: scratch
                         )
                         let dbPtr = scratch.melDb
                         for x in 0..<width {
-                            let db = dbPtr[x]
+                            let rawDb = dbPtr[x]
+                            let db: Float = suppressFlutter ? median3(prev2Db[x], prevDb[x], rawDb) : rawDb
                             let fluxEnv = max(0, db - env[x])
                             let fluxStep = max(0, db - prevDb[x])
-                            curOnset[x] = 0.65 * fluxEnv + 0.35 * fluxStep
-                            env[x] = max(db, env[x] - 1.6)
+                            curOnset[x] = fluxEnvWeight * fluxEnv + fluxStepWeight * fluxStep
+                            env[x] = max(db, env[x] - envDecay)
                             prevRowDb[x] = prevDb[x]
-                            prevDb[x] = db
+                            prev2Db[x] = prevDb[x]
+                            prevDb[x] = rawDb
                         }
                     } else {
                         for x in 0..<width {
@@ -878,7 +966,7 @@ enum AudioVisualDSP {
                             var nR = (db - refMinDb) * invDbRange
                             if nR < 0 { nR = 0 } else if nR > 1 { nR = 1 }
 
-                            let eVal = sharpenEdge2D(prevOnset: prevOnset, nextOnset: curOnset, x: x, width: width)
+                            let eVal = sharpenEdge2D(prevOnset: prevOnset, nextOnset: curOnset, x: x, width: width, freqSharpWeight: freqSharpWeight)
                             var nG = eVal * invEdgeRange
                             if nG < 0 { nG = 0 } else if nG > 1 { nG = 1 }
 
@@ -899,21 +987,22 @@ enum AudioVisualDSP {
         if job.isCancelled { return nil }
 
         guard let tiles = results.collect() else { return nil }
-        return SpectrogramPixels(mode: .edge2D, duration: duration, width: width, rowsPerSec: rowsPerSec, tiles: tiles)
+        return SpectrogramPixels(options: options, duration: duration, width: width, rowsPerSec: rowsPerSec, tiles: tiles)
     }
 
     /// 1 行ぶんの 512 点 FFT → Mel 256 ビン dB 変換
     private static func computeEdgeMelRow(
-        left: UnsafePointer<Float>, right: UnsafePointer<Float>, isMono: Bool, frames: Int, center: Int,
+        left: UnsafePointer<Float>, right: UnsafePointer<Float>, isMono: Bool, channel: SpectrogramChannel,
+        frames: Int, center: Int,
         fftSetup: FFTSetup, hann: UnsafePointer<Float>, melBinPos: [Float],
         scratch: EdgeWorkerScratch
     ) {
         computeGenericFFTDb(
-            left: left, right: right, isMono: isMono, frames: frames, center: center,
+            left: left, right: right, isMono: isMono, channel: channel, frames: frames, center: center,
             fftSize: edgeFFTSize, fftLog2: edgeFFTLog2,
             fftSetup: fftSetup, hann: hann,
             windowed: scratch.windowed, splitRe: scratch.splitRe, splitIm: scratch.splitIm,
-            outDb: scratch.fftDb
+            auxMag: scratch.auxMag, outDb: scratch.fftDb
         )
         let melDb = scratch.melDb
         for x in 0..<edgeWidth {
@@ -923,36 +1012,104 @@ enum AudioVisualDSP {
 
     /// 時間方向の非最大抑制 (次フレームの方が急峻なら抑制) + 周波数方向の 2D シャープ化
     @inline(__always)
-    private static func sharpenEdge2D(prevOnset: [Float], nextOnset: [Float], x: Int, width: Int) -> Float {
+    private static func sharpenEdge2D(
+        prevOnset: [Float], nextOnset: [Float], x: Int, width: Int, freqSharpWeight: Float
+    ) -> Float {
         let c = prevOnset[x]
         if c <= 0 { return 0 }
-        // 時間方向: 次フレームにさらに大きい立ち上がりがある場合は滲みを抑える
         let tSuppress: Float = nextOnset[x] > c * 1.15 ? 0.35 : 1.0
-        // 周波数方向: 局所 2D コントラスト強調 (左右 ±2px の平均を少し引く)
         let l2 = x >= 2 ? prevOnset[x - 2] : 0
         let r2 = x + 2 < width ? prevOnset[x + 2] : 0
-        let fSharp = c - 0.25 * (l2 + r2) * 0.5
+        let fSharp = c - freqSharpWeight * (l2 + r2) * 0.5
         return max(0, fSharp) * tSuppress
     }
 
-    // MARK: 共通 FFT ヘルパー
+    // MARK: メディアンフィルタヘルパー
 
-    /// 任意サイズ (2 のべき乗) の実数 FFT を行い、halfFFT 本の dB 配列を出力する
-    private static func computeGenericFFTDb(
-        left: UnsafePointer<Float>, right: UnsafePointer<Float>, isMono: Bool, frames: Int, center: Int,
-        fftSize n: Int, fftLog2 log2n: vDSP_Length,
-        fftSetup: FFTSetup, hann: UnsafePointer<Float>,
-        windowed: UnsafeMutablePointer<Float>,
-        splitRe: UnsafeMutablePointer<Float>,
-        splitIm: UnsafeMutablePointer<Float>,
-        outDb: UnsafeMutablePointer<Float>
+    @inline(__always)
+    private static func median3(_ a: Float, _ b: Float, _ c: Float) -> Float {
+        if a <= b {
+            if b <= c { return b }
+            return a <= c ? c : a
+        } else {
+            if a <= c { return a }
+            return b <= c ? c : b
+        }
+    }
+
+    @inline(__always)
+    private static func insertionSortMedian(_ buf: inout [Float], count: Int) -> Float {
+        var i = 1
+        while i < count {
+            let key = buf[i]
+            var j = i - 1
+            while j >= 0 && buf[j] > key {
+                buf[j + 1] = buf[j]
+                j -= 1
+            }
+            buf[j + 1] = key
+            i += 1
+        }
+        return buf[count >> 1]
+    }
+
+    @inline(__always)
+    private static func medianVertical(
+        _ grid: [Float], width: Int, centerRow: Int, col: Int, halfWin: Int, scratch: inout [Float]
+    ) -> Float {
+        let count = halfWin * 2 + 1
+        var idx = 0
+        var r = centerRow - halfWin
+        let rEnd = centerRow + halfWin
+        while r <= rEnd {
+            scratch[idx] = grid[r * width + col]
+            idx += 1
+            r += 1
+        }
+        return insertionSortMedian(&scratch, count: count)
+    }
+
+    @inline(__always)
+    private static func medianHorizontal(
+        _ grid: [Float], rowOffset: Int, width: Int, col: Int, halfWin: Int, scratch: inout [Float]
+    ) -> Float {
+        let lo = max(0, col - halfWin)
+        let hi = min(width - 1, col + halfWin)
+        var idx = 0
+        var c = lo
+        while c <= hi {
+            scratch[idx] = grid[rowOffset + c]
+            idx += 1
+            c += 1
+        }
+        return insertionSortMedian(&scratch, count: idx)
+    }
+
+    // MARK: 共通 FFT ヘルパー (M/S チャンネル分離対応)
+
+    /// 指定チャンネル (Mid または Side) の窓掛けサンプルを `windowed` に書き込む
+    private static func fillWindowedChannel(
+        left: UnsafePointer<Float>, right: UnsafePointer<Float>, isMono: Bool, useSide: Bool,
+        frames: Int, center: Int, fftSize n: Int,
+        hann: UnsafePointer<Float>, windowed: UnsafeMutablePointer<Float>
     ) {
         let half = n / 2
         let start = center - half
         let end = start + n
 
+        if useSide && isMono {
+            memset(windowed, 0, n * MemoryLayout<Float>.size)
+            return
+        }
+
         if start >= 0 && end <= frames {
-            if isMono {
+            if useSide {
+                var halfScalar: Float = 0.5
+                // vDSP_vsub(B, ..., A, ..., C) computes C = A - B → left - right
+                vDSP_vsub(right + start, 1, left + start, 1, windowed, 1, vDSP_Length(n))
+                vDSP_vsmul(windowed, 1, &halfScalar, windowed, 1, vDSP_Length(n))
+                vDSP_vmul(windowed, 1, hann, 1, windowed, 1, vDSP_Length(n))
+            } else if isMono {
                 vDSP_vmul(left + start, 1, hann, 1, windowed, 1, vDSP_Length(n))
             } else {
                 var halfScalar: Float = 0.5
@@ -966,7 +1123,12 @@ enum AudioVisualDSP {
             let validCount = validHi - validLo
             if validCount > 0 {
                 let dstOff = validLo - start
-                if isMono {
+                if useSide {
+                    var halfScalar: Float = 0.5
+                    vDSP_vsub(right + validLo, 1, left + validLo, 1, windowed + dstOff, 1, vDSP_Length(validCount))
+                    vDSP_vsmul(windowed + dstOff, 1, &halfScalar, windowed + dstOff, 1, vDSP_Length(validCount))
+                    vDSP_vmul(windowed + dstOff, 1, hann + dstOff, 1, windowed + dstOff, 1, vDSP_Length(validCount))
+                } else if isMono {
                     vDSP_vmul(left + validLo, 1, hann + dstOff, 1, windowed + dstOff, 1, vDSP_Length(validCount))
                 } else {
                     var halfScalar: Float = 0.5
@@ -975,17 +1137,70 @@ enum AudioVisualDSP {
                 }
             }
         }
+    }
 
+    /// 窓掛け済み実数配列 `windowed` を FFT し、線形振幅 `outMag[0..<n/2]` を計算する
+    private static func computeFFTMagnitude(
+        windowed: UnsafeMutablePointer<Float>,
+        fftSize n: Int, fftLog2 log2n: vDSP_Length, fftSetup: FFTSetup,
+        splitRe: UnsafeMutablePointer<Float>, splitIm: UnsafeMutablePointer<Float>,
+        outMag: UnsafeMutablePointer<Float>
+    ) {
+        let half = n / 2
         var split = DSPSplitComplex(realp: splitRe, imagp: splitIm)
         windowed.withMemoryRebound(to: DSPComplex.self, capacity: half) { complexPtr in
             vDSP_ctoz(complexPtr, 2, &split, 1, vDSP_Length(half))
         }
         vDSP_fft_zrip(fftSetup, &split, 1, log2n, FFTDirection(kFFTDirection_Forward))
-        vDSP_zvmags(&split, 1, outDb, 1, vDSP_Length(half))
-        outDb[0] = outDb[1]
+        vDSP_zvmags(&split, 1, outMag, 1, vDSP_Length(half))
+        outMag[0] = outMag[1]
+        var countI32 = Int32(half)
+        vvsqrtf(outMag, outMag, &countI32)
+    }
+
+    /// 任意サイズ (2 のべき乗) の実数 FFT を行い、チャンネル分離 (Mid / Center / Side) 済みの dB 配列を出力する
+    private static func computeGenericFFTDb(
+        left: UnsafePointer<Float>, right: UnsafePointer<Float>, isMono: Bool, channel: SpectrogramChannel,
+        frames: Int, center: Int,
+        fftSize n: Int, fftLog2 log2n: vDSP_Length,
+        fftSetup: FFTSetup, hann: UnsafePointer<Float>,
+        windowed: UnsafeMutablePointer<Float>,
+        splitRe: UnsafeMutablePointer<Float>,
+        splitIm: UnsafeMutablePointer<Float>,
+        auxMag: UnsafeMutablePointer<Float>,
+        outDb: UnsafeMutablePointer<Float>
+    ) {
+        let half = n / 2
+        switch channel {
+        case .mid:
+            fillWindowedChannel(left: left, right: right, isMono: isMono, useSide: false,
+                                frames: frames, center: center, fftSize: n, hann: hann, windowed: windowed)
+            computeFFTMagnitude(windowed: windowed, fftSize: n, fftLog2: log2n, fftSetup: fftSetup,
+                                splitRe: splitRe, splitIm: splitIm, outMag: outDb)
+        case .side:
+            fillWindowedChannel(left: left, right: right, isMono: isMono, useSide: true,
+                                frames: frames, center: center, fftSize: n, hann: hann, windowed: windowed)
+            computeFFTMagnitude(windowed: windowed, fftSize: n, fftLog2: log2n, fftSetup: fftSetup,
+                                splitRe: splitRe, splitIm: splitIm, outMag: outDb)
+        case .center:
+            fillWindowedChannel(left: left, right: right, isMono: isMono, useSide: false,
+                                frames: frames, center: center, fftSize: n, hann: hann, windowed: windowed)
+            computeFFTMagnitude(windowed: windowed, fftSize: n, fftLog2: log2n, fftSetup: fftSetup,
+                                splitRe: splitRe, splitIm: splitIm, outMag: outDb)
+            if !isMono {
+                fillWindowedChannel(left: left, right: right, isMono: false, useSide: true,
+                                    frames: frames, center: center, fftSize: n, hann: hann, windowed: windowed)
+                computeFFTMagnitude(windowed: windowed, fftSize: n, fftLog2: log2n, fftSetup: fftSetup,
+                                    splitRe: splitRe, splitIm: splitIm, outMag: auxMag)
+                // スペクトル領域で |M| - |S| を計算し、左右に広がるステレオ壁・リバーブを除去
+                for k in 0..<half {
+                    let diff = outDb[k] - auxMag[k]
+                    outDb[k] = diff > 0 ? diff : 0
+                }
+            }
+        }
 
         var countI32 = Int32(half)
-        vvsqrtf(outDb, outDb, &countI32)
         var normFactor: Float = 1.0 / (Float(n) * 0.5)
         var eps: Float = 1e-7
         vDSP_vsmsa(outDb, 1, &normFactor, &eps, outDb, 1, vDSP_Length(half))
@@ -1021,23 +1236,24 @@ enum AudioVisualDSP {
 
     /// 1 行ぶん (中心サンプル `center`) の 256 周波数ビン dB 配列を返す (単体テスト用エントリポイント)。
     static func singleRowDb(left: UnsafePointer<Float>, right: UnsafePointer<Float>,
-                            frames: Int, center: Int) -> [Float] {
+                            frames: Int, center: Int,
+                            channel: SpectrogramChannel = .mid) -> [Float] {
         let tables = SpectrumTables.shared
         guard let setup = tables.fftSetup else { return [Float](repeating: -120, count: specWidth) }
         let scratch = FFTWorkerScratch()
         computeRowDb(
-            left: left, right: right, isMono: left == right, frames: frames,
+            left: left, right: right, isMono: left == right, channel: channel, frames: frames,
             center: center, fftSetup: setup, hann: tables.hann, scratch: scratch
         )
         return Array(UnsafeBufferPointer(start: scratch.rowDb, count: specWidth))
     }
 
-    /// 1 行ぶん (1024 サンプル) にハン窓 → 実数 FFT (`vDSP_fft_zrip`) → 256 列ペア最大値 → ベクトル化 dB 変換を適用する。
-    /// 結果は `scratch.rowDb[0..<256]` へ書き込まれる。
+    /// 1 行ぶん (1024 サンプル) に M/S チャンネル分離 + ハン窓 → 実数 FFT → 256 列ペア最大値 → dB 変換を適用する。
     private static func computeRowDb(
         left: UnsafePointer<Float>,
         right: UnsafePointer<Float>,
         isMono: Bool,
+        channel: SpectrogramChannel,
         frames: Int,
         center: Int,
         fftSetup: FFTSetup,
@@ -1045,64 +1261,21 @@ enum AudioVisualDSP {
         scratch: FFTWorkerScratch
     ) {
         let n = fftSize
-        let half = halfFFT
         let width = specWidth
-        let start = center - half
-        let end = start + n
-        let windowed = scratch.windowed
-
-        if start >= 0 && end <= frames {
-            if isMono {
-                vDSP_vmul(left + start, 1, hann, 1, windowed, 1, vDSP_Length(n))
-            } else {
-                var halfScalar: Float = 0.5
-                vDSP_vasm(left + start, 1, right + start, 1, &halfScalar, windowed, 1, vDSP_Length(n))
-                vDSP_vmul(windowed, 1, hann, 1, windowed, 1, vDSP_Length(n))
-            }
-        } else {
-            memset(windowed, 0, n * MemoryLayout<Float>.size)
-            let validLo = max(0, start)
-            let validHi = min(frames, end)
-            let validCount = validHi - validLo
-            if validCount > 0 {
-                let dstOff = validLo - start
-                if isMono {
-                    vDSP_vmul(left + validLo, 1, hann + dstOff, 1, windowed + dstOff, 1, vDSP_Length(validCount))
-                } else {
-                    var halfScalar: Float = 0.5
-                    vDSP_vasm(left + validLo, 1, right + validLo, 1, &halfScalar, windowed + dstOff, 1, vDSP_Length(validCount))
-                    vDSP_vmul(windowed + dstOff, 1, hann + dstOff, 1, windowed + dstOff, 1, vDSP_Length(validCount))
-                }
-            }
-        }
-
-        var split = DSPSplitComplex(realp: scratch.splitRe, imagp: scratch.splitIm)
-        windowed.withMemoryRebound(to: DSPComplex.self, capacity: half) { complexPtr in
-            vDSP_ctoz(complexPtr, 2, &split, 1, vDSP_Length(half))
-        }
-        vDSP_fft_zrip(fftSetup, &split, 1, fftLog2, FFTDirection(kFFTDirection_Forward))
-
-        let magsSq = scratch.magsSq
-        vDSP_zvmags(&split, 1, magsSq, 1, vDSP_Length(half))
-
-        let rowMaxSq = scratch.rowMaxSq
-        rowMaxSq[0] = magsSq[1]
-        for x in 1..<width {
-            let p0 = magsSq[x * 2]
-            let p1 = magsSq[x * 2 + 1]
-            rowMaxSq[x] = p0 > p1 ? p0 : p1
-        }
-
-        var count256 = Int32(width)
-        let rowMag = scratch.rowMag
+        computeGenericFFTDb(
+            left: left, right: right, isMono: isMono, channel: channel, frames: frames, center: center,
+            fftSize: n, fftLog2: fftLog2, fftSetup: fftSetup, hann: hann,
+            windowed: scratch.windowed, splitRe: scratch.splitRe, splitIm: scratch.splitIm,
+            auxMag: scratch.auxMag, outDb: scratch.fftDb
+        )
+        let fftDb = scratch.fftDb
         let rowDb = scratch.rowDb
-        vvsqrtf(rowMag, rowMaxSq, &count256)
-        var normFactor: Float = 1.0 / (Float(n) * 0.5)
-        var eps: Float = 1e-7
-        vDSP_vsmsa(rowMag, 1, &normFactor, &eps, rowMag, 1, vDSP_Length(width))
-        vvlog10f(rowDb, rowMag, &count256)
-        var twenty: Float = 20.0
-        vDSP_vsmul(rowDb, 1, &twenty, rowDb, 1, vDSP_Length(width))
+        rowDb[0] = fftDb[1]
+        for x in 1..<width {
+            let p0 = fftDb[x * 2]
+            let p1 = fftDb[x * 2 + 1]
+            rowDb[x] = p0 > p1 ? p0 : p1
+        }
     }
 
     // MARK: 描く位置の計算 (画面に出す AudioVisuals.swift が使う。毎フレーム呼ばれるので軽くしてある)
@@ -1221,18 +1394,16 @@ private final class FFTWorkerScratch {
     let windowed: UnsafeMutablePointer<Float>
     let splitRe: UnsafeMutablePointer<Float>
     let splitIm: UnsafeMutablePointer<Float>
-    let magsSq: UnsafeMutablePointer<Float>
-    let rowMaxSq: UnsafeMutablePointer<Float>
-    let rowMag: UnsafeMutablePointer<Float>
+    let auxMag: UnsafeMutablePointer<Float>
+    let fftDb: UnsafeMutablePointer<Float>
     let rowDb: UnsafeMutablePointer<Float>
 
     init() {
         windowed = UnsafeMutablePointer<Float>.allocate(capacity: AudioVisualDSP.fftSize)
         splitRe = UnsafeMutablePointer<Float>.allocate(capacity: AudioVisualDSP.halfFFT)
         splitIm = UnsafeMutablePointer<Float>.allocate(capacity: AudioVisualDSP.halfFFT)
-        magsSq = UnsafeMutablePointer<Float>.allocate(capacity: AudioVisualDSP.halfFFT)
-        rowMaxSq = UnsafeMutablePointer<Float>.allocate(capacity: AudioVisualDSP.specWidth)
-        rowMag = UnsafeMutablePointer<Float>.allocate(capacity: AudioVisualDSP.specWidth)
+        auxMag = UnsafeMutablePointer<Float>.allocate(capacity: AudioVisualDSP.halfFFT)
+        fftDb = UnsafeMutablePointer<Float>.allocate(capacity: AudioVisualDSP.halfFFT)
         rowDb = UnsafeMutablePointer<Float>.allocate(capacity: AudioVisualDSP.specWidth)
     }
 
@@ -1240,66 +1411,59 @@ private final class FFTWorkerScratch {
         windowed.deallocate()
         splitRe.deallocate()
         splitIm.deallocate()
-        magsSq.deallocate()
-        rowMaxSq.deallocate()
-        rowMag.deallocate()
+        auxMag.deallocate()
+        fftDb.deallocate()
         rowDb.deallocate()
     }
 }
 
-private final class HarmonicWorkerScratch {
+private final class MelodyWorkerScratch {
     let winLow: UnsafeMutablePointer<Float>
     let reLow: UnsafeMutablePointer<Float>
     let imLow: UnsafeMutablePointer<Float>
+    let auxLow: UnsafeMutablePointer<Float>
     let dbLow: UnsafeMutablePointer<Float>
 
     let winHigh: UnsafeMutablePointer<Float>
     let reHigh: UnsafeMutablePointer<Float>
     let imHigh: UnsafeMutablePointer<Float>
+    let auxHigh: UnsafeMutablePointer<Float>
     let dbHigh: UnsafeMutablePointer<Float>
 
     let logDb: UnsafeMutablePointer<Float>
-    let peak: UnsafeMutablePointer<Float>
-    let rawHarm: UnsafeMutablePointer<Float>
-    let cleanHarm: UnsafeMutablePointer<Float>
-    let harmScore: UnsafeMutablePointer<Float>
 
     init() {
-        let nL = AudioVisualDSP.harmonicFFTSizeLow
+        let nL = AudioVisualDSP.melodyFFTSizeLow
         let hL = nL / 2
         winLow = .allocate(capacity: nL)
         reLow = .allocate(capacity: hL)
         imLow = .allocate(capacity: hL)
+        auxLow = .allocate(capacity: hL)
         dbLow = .allocate(capacity: hL)
 
-        let nH = AudioVisualDSP.harmonicFFTSizeHigh
+        let nH = AudioVisualDSP.melodyFFTSizeHigh
         let hH = nH / 2
         winHigh = .allocate(capacity: nH)
         reHigh = .allocate(capacity: hH)
         imHigh = .allocate(capacity: hH)
+        auxHigh = .allocate(capacity: hH)
         dbHigh = .allocate(capacity: hH)
 
-        logDb = .allocate(capacity: AudioVisualDSP.harmonicExtWidth)
-        peak = .allocate(capacity: AudioVisualDSP.harmonicExtWidth)
-        rawHarm = .allocate(capacity: AudioVisualDSP.harmonicWidth)
-        cleanHarm = .allocate(capacity: AudioVisualDSP.harmonicWidth)
-        harmScore = .allocate(capacity: AudioVisualDSP.harmonicWidth)
+        logDb = .allocate(capacity: AudioVisualDSP.melodyWidth)
     }
 
     deinit {
         winLow.deallocate()
         reLow.deallocate()
         imLow.deallocate()
+        auxLow.deallocate()
         dbLow.deallocate()
         winHigh.deallocate()
         reHigh.deallocate()
         imHigh.deallocate()
+        auxHigh.deallocate()
         dbHigh.deallocate()
         logDb.deallocate()
-        peak.deallocate()
-        rawHarm.deallocate()
-        cleanHarm.deallocate()
-        harmScore.deallocate()
     }
 }
 
@@ -1307,6 +1471,7 @@ private final class EdgeWorkerScratch {
     let windowed: UnsafeMutablePointer<Float>
     let splitRe: UnsafeMutablePointer<Float>
     let splitIm: UnsafeMutablePointer<Float>
+    let auxMag: UnsafeMutablePointer<Float>
     let fftDb: UnsafeMutablePointer<Float>
     let melDb: UnsafeMutablePointer<Float>
 
@@ -1314,6 +1479,7 @@ private final class EdgeWorkerScratch {
         windowed = .allocate(capacity: AudioVisualDSP.edgeFFTSize)
         splitRe = .allocate(capacity: AudioVisualDSP.edgeHalfFFT)
         splitIm = .allocate(capacity: AudioVisualDSP.edgeHalfFFT)
+        auxMag = .allocate(capacity: AudioVisualDSP.edgeHalfFFT)
         fftDb = .allocate(capacity: AudioVisualDSP.edgeHalfFFT)
         melDb = .allocate(capacity: AudioVisualDSP.edgeWidth)
     }
@@ -1322,6 +1488,7 @@ private final class EdgeWorkerScratch {
         windowed.deallocate()
         splitRe.deallocate()
         splitIm.deallocate()
+        auxMag.deallocate()
         fftDb.deallocate()
         melDb.deallocate()
     }
@@ -1348,13 +1515,13 @@ private final class SpectrumTables: @unchecked Sendable {
     private init() {
         fftSetup     = vDSP_create_fftsetup(AudioVisualDSP.fftLog2, FFTRadix(kFFTRadix2))
         fftSetup512  = vDSP_create_fftsetup(AudioVisualDSP.edgeFFTLog2, FFTRadix(kFFTRadix2))
-        fftSetup2048 = vDSP_create_fftsetup(AudioVisualDSP.harmonicFFTLog2High, FFTRadix(kFFTRadix2))
-        fftSetup4096 = vDSP_create_fftsetup(AudioVisualDSP.harmonicFFTLog2Low, FFTRadix(kFFTRadix2))
+        fftSetup2048 = vDSP_create_fftsetup(AudioVisualDSP.melodyFFTLog2High, FFTRadix(kFFTRadix2))
+        fftSetup4096 = vDSP_create_fftsetup(AudioVisualDSP.melodyFFTLog2Low, FFTRadix(kFFTRadix2))
 
         hann     = Self.makeHann(AudioVisualDSP.fftSize)
         hann512  = Self.makeHann(AudioVisualDSP.edgeFFTSize)
-        hann2048 = Self.makeHann(AudioVisualDSP.harmonicFFTSizeHigh)
-        hann4096 = Self.makeHann(AudioVisualDSP.harmonicFFTSizeLow)
+        hann2048 = Self.makeHann(AudioVisualDSP.melodyFFTSizeHigh)
+        hann4096 = Self.makeHann(AudioVisualDSP.melodyFFTSizeLow)
 
         lut = SpectrumTables.makeLUT()
     }

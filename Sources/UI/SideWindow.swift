@@ -918,7 +918,7 @@ enum SettingItemID: String, CaseIterable, Identifiable {
         case .touchEffect:
             return "オンにすると、画面に触れた所に白い輪が広がって消え、触れている間は赤い半透明の丸が指についてきます (テストプレイと同じ見た目)。レーン・左の帯・シークバー・右のボタンなど、エディタのどこを触っても出ます。操作の邪魔はしません。テストプレイ中は、これまでどおりテストプレイ側の表示です。"
         case .spectrogram:
-            return "通常: 周波数 (低音→高音) を等間隔に表示します。\n倍音集約 (メロディ向け): 横軸を C1〜C7 の対数音階にし、倍音の縞模様を抑えて基音の音程をくっきり表示します。\n2Dエッジ強調 (ドラム向け): 余韻やリバーブを抑え、各帯域の発音した瞬間のアタックだけを鋭く浮かび上がらせます。"
+            return "通常: 周波数 (低音→高音) を等間隔に表示します。\nメロディ (ピアノ・弦楽器向け): 横軸を C1〜C7 の対数音階にし、調波フィルタで打楽器やノイズを抑えて音程と打鍵アタックを浮かび上がらせます。\n2Dエッジ強調 (ドラム向け): 余韻やリバーブを抑え、発音した瞬間のアタックだけを鋭く表示します。\nチャンネル分離 (M/S): センター抽出で左右に広がるシンセやリバーブを抑え、サイドで中央のキック・ベースを消して左右の音を分離できます。\n揺らぎ抑制: 細かい震えによる星屑ノイズを抑えます。"
         case .smallTextScale:
             return "SETTING の説明文や Adv. メニューの文字など、小さく書かれた文字の拡大率です (iPhone 表示のときだけ効きます)。100% 〜 300% まで変えられます。"
         case .menuScale:
@@ -956,7 +956,7 @@ enum SettingItemID: String, CaseIterable, Identifiable {
         case .bgDim: return ["背景", "画像", "暗さ", "dim"]
         case .touchEffect: return ["タッチ", "エフェクト", "指", "輪", "赤い丸"]
         case .waveform: return ["波形", "waveform", "不透明度", "コントラスト"]
-        case .spectrogram: return ["スペクトログラム", "spectrogram", "倍音", "エッジ", "周波数", "メロディ", "ドラム"]
+        case .spectrogram: return ["スペクトログラム", "spectrogram", "メロディ", "ピアノ", "エッジ", "周波数", "ドラム", "センター", "サイド", "揺らぎ", "星屑"]
         case .smallTextScale: return ["文字", "サイズ", "説明文", "拡大", "iphone"]
         case .menuScale: return ["メニュー", "文字", "lfb", "more", "拡大"]
         case .noteHeightScale: return ["ノーツ", "縦幅", "太さ", "当たり判定", "タップ", "ウィップ"]
@@ -1351,10 +1351,12 @@ private struct SettingWindowContent: View {
         case .spectrogram:
             return state.showSpectrogram != EditorSettings.defaultShowSpectrogram
                 || state.spectrogramMode != EditorSettings.defaultSpectrogramMode
+                || state.spectrogramChannel != EditorSettings.defaultSpectrogramChannel
+                || state.spectrogramSuppressFlutter != EditorSettings.defaultSpectrogramSuppressFlutter
                 || abs(state.spectrogramOpacity - EditorSettings.defaultSpectrogramOpacity) > eps
                 || abs(state.spectrogramContrast - EditorSettings.defaultSpectrogramContrast) > eps
-                || abs(state.harmonicStrength - EditorSettings.defaultHarmonicStrength) > eps
-                || abs(state.harmonicThreshold - EditorSettings.defaultHarmonicThreshold) > eps
+                || abs(state.melodyStrength - EditorSettings.defaultMelodyStrength) > eps
+                || abs(state.melodyThreshold - EditorSettings.defaultMelodyThreshold) > eps
                 || abs(state.edgeStrength - EditorSettings.defaultEdgeStrength) > eps
                 || abs(state.edgeThreshold - EditorSettings.defaultEdgeThreshold) > eps
         case .smallTextScale:
@@ -1696,22 +1698,60 @@ private struct SettingWindowContent: View {
                         VStack(spacing: style.isCompact ? 6 : 8) {
                             HStack(spacing: style.isCompact ? 8 : 10) {
                                 spectrogramModeChoice(.standard)
-                                spectrogramModeChoice(.harmonic)
+                                spectrogramModeChoice(.melody)
                             }
                             spectrogramModeChoice(.edge2D)
                         }
                     }
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("チャンネル分離 (M/S)")
+                            .font(PanelFont.label(style.isCompact ? 13 : 17))
+                            .foregroundColor(Color.white.opacity(0.9))
+                        VStack(spacing: style.isCompact ? 6 : 8) {
+                            spectrogramChannelChoice(.mid)
+                            HStack(spacing: style.isCompact ? 8 : 10) {
+                                spectrogramChannelChoice(.center)
+                                spectrogramChannelChoice(.side)
+                            }
+                        }
+                    }
+
+                    Button {
+                        state.spectrogramSuppressFlutter.toggle()
+                    } label: {
+                        HStack(spacing: style.isCompact ? 8 : 10) {
+                            ZStack {
+                                Rectangle()
+                                    .stroke(state.spectrogramSuppressFlutter ? Color.panelBlue : Color.white,
+                                            lineWidth: style.isCompact ? 1.5 : 2)
+                                if state.spectrogramSuppressFlutter {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: style.isCompact ? 11 : 13, weight: .bold))
+                                        .foregroundColor(Color.panelBlue)
+                                }
+                            }
+                            .frame(width: style.isCompact ? 18 : 22, height: style.isCompact ? 18 : 22)
+                            Text("揺らぎ抑制 (星屑カット)")
+                                .font(PanelFont.label(style.isCompact ? 13 : 16))
+                                .foregroundColor(.white)
+                            Spacer(minLength: 0)
+                        }
+                        .frame(minHeight: style.isCompact ? 26 : 30)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
 
                     subSliderRow(title: "スペクトログラムの不透明度", text: percent(state.spectrogramOpacity),
                                  value: $state.spectrogramOpacity, range: EditorState.visualOpacityRange, step: 0.05)
                     subSliderRow(title: "スペクトログラムのコントラスト", text: String(format: "%.2f", state.spectrogramContrast),
                                  value: $state.spectrogramContrast, range: EditorState.visualContrastRange, step: 0.05)
 
-                    if state.spectrogramMode == .harmonic {
-                        subSliderRow(title: "倍音集約の強さ", text: percent(state.harmonicStrength),
-                                     value: $state.harmonicStrength, range: EditorState.visualStrengthRange, step: 0.05)
-                        subSliderRow(title: "閾値 (ノイズカット)", text: percent(state.harmonicThreshold),
-                                     value: $state.harmonicThreshold, range: EditorState.visualThresholdRange, step: 0.02)
+                    if state.spectrogramMode == .melody {
+                        subSliderRow(title: "アタック強調", text: percent(state.melodyStrength),
+                                     value: $state.melodyStrength, range: EditorState.visualStrengthRange, step: 0.05)
+                        subSliderRow(title: "閾値 (ノイズカット)", text: percent(state.melodyThreshold),
+                                     value: $state.melodyThreshold, range: EditorState.visualThresholdRange, step: 0.02)
                     } else if state.spectrogramMode == .edge2D {
                         subSliderRow(title: "エッジ強調の強さ", text: percent(state.edgeStrength),
                                      value: $state.edgeStrength, range: EditorState.visualStrengthRange, step: 0.05)
@@ -1726,6 +1766,12 @@ private struct SettingWindowContent: View {
     private func spectrogramModeChoice(_ mode: SpectrogramMode) -> some View {
         SideChoice(title: mode.title, selected: state.spectrogramMode == mode) {
             state.spectrogramMode = mode
+        }
+    }
+
+    private func spectrogramChannelChoice(_ channel: SpectrogramChannel) -> some View {
+        SideChoice(title: channel.title, selected: state.spectrogramChannel == channel) {
+            state.spectrogramChannel = channel
         }
     }
 

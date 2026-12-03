@@ -24,7 +24,7 @@ struct SpectrogramUniforms {
     float contrast;
     float strength;
     float threshold;
-    uint  mode;      // 0: standard, 1: harmonic, 2: edge2D
+    uint  mode;      // 0: standard, 1: melody, 2: edge2D
     float pad0;
     float pad1;
     float pad2;

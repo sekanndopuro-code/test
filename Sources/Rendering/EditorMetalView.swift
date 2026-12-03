@@ -406,10 +406,12 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
                 _ = s.waveformContrast
                 _ = s.showSpectrogram
                 _ = s.spectrogramMode
+                _ = s.spectrogramChannel
+                _ = s.spectrogramSuppressFlutter
                 _ = s.spectrogramOpacity
                 _ = s.spectrogramContrast
-                _ = s.harmonicStrength
-                _ = s.harmonicThreshold
+                _ = s.melodyStrength
+                _ = s.melodyThreshold
                 _ = s.edgeStrength
                 _ = s.edgeThreshold
                 _ = s.clampToSongLength
@@ -598,8 +600,9 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
             bgSolidVerts.removeAll(keepingCapacity: true)
 
             // 2) スペクトログラム & 波形 (トラック内にクリップ)
-            let specMode = st.spectrogramMode
-            let spec = st.showSpectrogram ? st.audioVisuals.spectrogram(for: specMode) : nil
+            let specOptions = st.spectrogramOptions
+            let specMode = specOptions.mode
+            let spec = st.showSpectrogram ? st.audioVisuals.spectrogram(for: specOptions) : nil
             let wave = st.showWaveform ? st.audioVisuals.waveform : nil
             if spec != nil || wave != nil {
                 let segs = LaneRenderer.visualSegments(g, st)
@@ -612,9 +615,9 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
                         case .standard:
                             strength = 0
                             threshold = 0
-                        case .harmonic:
-                            strength = Float(st.harmonicStrength)
-                            threshold = Float(st.harmonicThreshold)
+                        case .melody:
+                            strength = Float(st.melodyStrength)
+                            threshold = Float(st.melodyThreshold)
                         case .edge2D:
                             strength = Float(st.edgeStrength)
                             threshold = Float(st.edgeThreshold)

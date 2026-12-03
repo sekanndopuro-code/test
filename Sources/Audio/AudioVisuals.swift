@@ -6,7 +6,7 @@ import Metal
 // MARK: - 波形 / スペクトログラムをレーンに重ねて見せる (SETTING の「波形を表示」「スペクトログラムを表示」)
 //
 // 計算 (vDSP FFT・波形の表・描く位置) は AudioVisualDSP.swift。このファイルは、
-//   1) AudioVisualCache: オンにしたときに背景スレッドで計算してモード別にキャッシュし、オフ／メモリ警告時に即座に解放する入れ物
+//   1) AudioVisualCache: オンにしたときに背景スレッドで計算してオプション別にキャッシュ (LRU 上限 3) し、オフ／メモリ警告時に即座に解放する入れ物
 //   2) LaneRenderer.visualSegments: Metal 描画用の可視区間分割ヘルパー
 // を受け持つ。
 
@@ -44,7 +44,8 @@ final class SpectrogramTile {
 }
 
 struct SpectrogramData {
-    let mode: SpectrogramMode
+    let options: SpectrogramOptions
+    var mode: SpectrogramMode { options.mode }
     let duration: Double
     let tiles: [SpectrogramTile]
     let tileSpans: [(t0: Double, t1: Double)]
@@ -52,19 +53,23 @@ struct SpectrogramData {
 
 /// 曲 (SongPCM) から作った波形・スペクトログラム。EditorState が 1 つ持つ。
 /// メインスレッドから使う。計算は背景スレッド、結果の受け取りはメインスレッド。
-/// モード別に RG8Unorm タイルをキャッシュし、OFF にした瞬間やメモリ警告時には即解放する。
+/// オプション (モード × M/S × 揺らぎ抑制) 別に RG8Unorm タイルを直近 3 パターンまでキャッシュし、OFF やメモリ警告時に即解放する。
 final class AudioVisualCache {
+    static let maxCachedSpectrograms = 3
+
     private let song: SongPCM?
     private var waveformJob: AudioVisualJob?
     private var spectrogramJob: AudioVisualJob?
-    private var spectrogramJobMode: SpectrogramMode?
+    private var spectrogramJobOptions: SpectrogramOptions?
 
     private(set) var waveform: WaveformData?
-    private var spectrograms: [SpectrogramMode: SpectrogramData] = [:]
-    private(set) var activeSpectrogramMode: SpectrogramMode = .standard
+    private var spectrograms: [SpectrogramOptions: SpectrogramData] = [:]
+    private var spectrogramAccessOrder: [SpectrogramOptions] = []
+    private(set) var activeSpectrogramOptions = SpectrogramOptions()
 
-    /// 現在アクティブなモードのキャッシュ済みスペクトログラム
-    var spectrogram: SpectrogramData? { spectrograms[activeSpectrogramMode] }
+    /// 現在アクティブな設定のキャッシュ済みスペクトログラム
+    var spectrogram: SpectrogramData? { spectrograms[activeSpectrogramOptions] }
+    var cachedSpectrogramCount: Int { spectrograms.count }
 
     private var waveformRequested = false
     private var spectrogramRequested = false
@@ -98,9 +103,30 @@ final class AudioVisualCache {
         }
     }
 
-    /// 指定モードのキャッシュ済みスペクトログラムを返す
+    /// 指定オプションのキャッシュ済みスペクトログラムを返す
+    func spectrogram(for options: SpectrogramOptions) -> SpectrogramData? {
+        spectrograms[options]
+    }
+
+    /// 互換ヘルパー: モードのみで参照 (channel = .mid, suppressFlutter = false)
     func spectrogram(for mode: SpectrogramMode) -> SpectrogramData? {
-        spectrograms[mode]
+        spectrograms[SpectrogramOptions(mode: mode)]
+    }
+
+    private func touchAccessOrder(_ options: SpectrogramOptions) {
+        if let idx = spectrogramAccessOrder.firstIndex(of: options) {
+            spectrogramAccessOrder.remove(at: idx)
+        }
+        spectrogramAccessOrder.append(options)
+        while spectrograms.count > Self.maxCachedSpectrograms, let oldest = spectrogramAccessOrder.first {
+            spectrogramAccessOrder.removeFirst()
+            if oldest != activeSpectrogramOptions {
+                spectrograms.removeValue(forKey: oldest)
+            } else {
+                spectrogramAccessOrder.append(oldest)
+                break
+            }
+        }
     }
 
     /// メモリ警告時などにキャッシュをすべて解放する
@@ -113,11 +139,12 @@ final class AudioVisualCache {
 
         spectrogramJob?.cancel()
         spectrogramJob = nil
-        spectrogramJobMode = nil
+        spectrogramJobOptions = nil
         noticeWork?.cancel()
         noticeWork = nil
         spectrogramRequested = false
         spectrograms.removeAll()
+        spectrogramAccessOrder.removeAll()
 
         if hadAny { onReady?() }
     }
@@ -151,28 +178,30 @@ final class AudioVisualCache {
         }
     }
 
-    /// スペクトログラム表示の ON/OFF およびモードに応じて計算・切替または即時解放する
-    func ensureSpectrogram(_ need: Bool, mode: SpectrogramMode = .standard) {
-        activeSpectrogramMode = mode
+    /// スペクトログラム表示の ON/OFF およびオプションに応じて計算・切替または即時解放する
+    func ensureSpectrogram(_ need: Bool, options: SpectrogramOptions) {
+        activeSpectrogramOptions = options
         if !need {
             let had = !spectrograms.isEmpty
             spectrogramJob?.cancel()
             spectrogramJob = nil
-            spectrogramJobMode = nil
+            spectrogramJobOptions = nil
             noticeWork?.cancel()
             noticeWork = nil
             spectrogramRequested = false
             spectrograms.removeAll()
+            spectrogramAccessOrder.removeAll()
             if had { onReady?() }
             return
         }
 
         // すでにキャッシュ済みなら再計算せず即座に反映
-        if spectrograms[mode] != nil {
-            if spectrogramJobMode != mode {
+        if spectrograms[options] != nil {
+            touchAccessOrder(options)
+            if spectrogramJobOptions != options {
                 spectrogramJob?.cancel()
                 spectrogramJob = nil
-                spectrogramJobMode = nil
+                spectrogramJobOptions = nil
                 noticeWork?.cancel()
                 noticeWork = nil
                 spectrogramRequested = false
@@ -181,8 +210,8 @@ final class AudioVisualCache {
             return
         }
 
-        // 別モードの計算が走っていればキャンセルして新モードへ切り替え
-        if spectrogramRequested && spectrogramJobMode == mode { return }
+        // 別条件の計算が走っていればキャンセルして新条件へ切り替え
+        if spectrogramRequested && spectrogramJobOptions == options { return }
         spectrogramJob?.cancel()
         spectrogramJob = nil
         noticeWork?.cancel()
@@ -190,13 +219,13 @@ final class AudioVisualCache {
 
         guard let song = song, song.frames > 0 else { return }
         spectrogramRequested = true
-        spectrogramJobMode = mode
+        spectrogramJobOptions = options
         noticeShown = false
         let job = AudioVisualJob()
         spectrogramJob = job
 
         // すぐ終わるときは何も出さず、少し掛かるときだけ「計算中」を出す
-        let label = mode == .standard ? "スペクトログラム" : "スペクトログラム (\(mode.title))"
+        let label = options.displayLabel
         let notice = DispatchWorkItem { [weak self] in
             guard let self = self, self.spectrogramRequested, self.spectrogramJob === job else { return }
             self.noticeShown = true
@@ -208,14 +237,14 @@ final class AudioVisualCache {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let px = AudioVisualDSP.computeSpectrogram(left: song.left, right: song.right,
                                                        frames: song.frames, sampleRate: song.sampleRate,
-                                                       mode: mode, job: job)
+                                                       options: options, job: job)
             DispatchQueue.main.async {
                 guard let self = self, !job.isCancelled, self.spectrogramJob === job else { return }
                 self.noticeWork?.cancel()
                 self.noticeWork = nil
                 self.spectrogramRequested = false
                 self.spectrogramJob = nil
-                self.spectrogramJobMode = nil
+                self.spectrogramJobOptions = nil
                 guard let px = px, !px.tiles.isEmpty else { return }
                 var tiles: [SpectrogramTile] = []
                 var spans: [(t0: Double, t1: Double)] = []
@@ -225,11 +254,17 @@ final class AudioVisualCache {
                     tiles.append(SpectrogramTile(pixels: t))
                     spans.append((t0: t.t0, t1: t.t1))
                 }
-                self.spectrograms[mode] = SpectrogramData(mode: mode, duration: px.duration, tiles: tiles, tileSpans: spans)
+                self.spectrograms[options] = SpectrogramData(options: options, duration: px.duration, tiles: tiles, tileSpans: spans)
+                self.touchAccessOrder(options)
                 if self.noticeShown { self.onStatus?("\(label)の準備ができました") }
                 self.onReady?()
             }
         }
+    }
+
+    /// 互換オーバーロード: モードのみで指定
+    func ensureSpectrogram(_ need: Bool, mode: SpectrogramMode = .standard) {
+        ensureSpectrogram(need, options: SpectrogramOptions(mode: mode))
     }
 }
 

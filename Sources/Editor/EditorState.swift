@@ -312,10 +312,13 @@ final class EditorState {
     var waveformContrast: Double { get { settings.waveformContrast } set { settings.waveformContrast = newValue } }
     var showSpectrogram: Bool { get { settings.showSpectrogram } set { settings.showSpectrogram = newValue } }
     var spectrogramMode: SpectrogramMode { get { settings.spectrogramMode } set { settings.spectrogramMode = newValue } }
+    var spectrogramChannel: SpectrogramChannel { get { settings.spectrogramChannel } set { settings.spectrogramChannel = newValue } }
+    var spectrogramSuppressFlutter: Bool { get { settings.spectrogramSuppressFlutter } set { settings.spectrogramSuppressFlutter = newValue } }
+    var spectrogramOptions: SpectrogramOptions { settings.spectrogramOptions }
     var spectrogramOpacity: Double { get { settings.spectrogramOpacity } set { settings.spectrogramOpacity = newValue } }
     var spectrogramContrast: Double { get { settings.spectrogramContrast } set { settings.spectrogramContrast = newValue } }
-    var harmonicStrength: Double { get { settings.harmonicStrength } set { settings.harmonicStrength = newValue } }
-    var harmonicThreshold: Double { get { settings.harmonicThreshold } set { settings.harmonicThreshold = newValue } }
+    var melodyStrength: Double { get { settings.melodyStrength } set { settings.melodyStrength = newValue } }
+    var melodyThreshold: Double { get { settings.melodyThreshold } set { settings.melodyThreshold = newValue } }
     var edgeStrength: Double { get { settings.edgeStrength } set { settings.edgeStrength = newValue } }
     var edgeThreshold: Double { get { settings.edgeThreshold } set { settings.edgeThreshold = newValue } }
     var smallTextScale: Double { get { settings.smallTextScale } set { settings.smallTextScale = newValue } }
@@ -387,7 +390,7 @@ final class EditorState {
         audioVisuals.onReady = { [weak self] in self?.viewport.audioVisualRevision += 1 }
         audioVisuals.onStatus = { [weak self] s in self?.showToast(s) }
         audioVisuals.ensureWaveform(settings.showWaveform)
-        audioVisuals.ensureSpectrogram(settings.showSpectrogram, mode: settings.spectrogramMode)
+        audioVisuals.ensureSpectrogram(settings.showSpectrogram, options: settings.spectrogramOptions)
 
         prepareEngineAudio()
         applyVolumes()
@@ -458,11 +461,11 @@ final class EditorState {
         }
         settings.onShowSpectrogramChanged = { [weak self] on in
             guard let self = self else { return }
-            self.audioVisuals.ensureSpectrogram(on, mode: self.settings.spectrogramMode)
+            self.audioVisuals.ensureSpectrogram(on, options: self.settings.spectrogramOptions)
         }
-        settings.onSpectrogramModeChanged = { [weak self] mode in
+        settings.onSpectrogramOptionsChanged = { [weak self] options in
             guard let self = self else { return }
-            self.audioVisuals.ensureSpectrogram(self.settings.showSpectrogram, mode: mode)
+            self.audioVisuals.ensureSpectrogram(self.settings.showSpectrogram, options: options)
         }
         settings.onSharpStretchChanged = { [weak self] in
             guard let self = self, self.engineAudio != nil else { return }
