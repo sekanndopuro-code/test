@@ -51,442 +51,15 @@ private func smallestPrime(_ d: Int) -> Int {
     return d
 }
 
-/// 拍の分割線の色 (reduced分母で色分け: 1=拍 / 2=シアン / 4=マゼンタ ...)。濃さは本家のスクリーンショットの実測に合わせている
-private func lineStyle(rem: Int, den: Int) -> (Color, CGFloat) {
-    if rem == 0 { return (Color.white.opacity(0.80), 1.4) }
-    let g = gcdInt(rem, den)
-    let rd = den / g
-    switch rd {
-    case 2: return (Color.laneCyan.opacity(0.70), 1.1)
-    case 4: return (Color(red: 0.85, green: 0.3, blue: 0.85).opacity(0.60), 1.0)
-    case 3, 6, 12: return (Color(red: 0.4, green: 0.85, blue: 0.5).opacity(0.50), 1.0)
-    case 8: return (Color.white.opacity(0.30), 0.8)
-    default: return (Color.white.opacity(0.18), 0.7)
-    }
-}
-
+/// レーン描画と当たり判定で共有するレイアウト定数・座標計算ヘルパー。
+/// (レーン本体の描画は Metal パイプライン `EditorMetalView` に一本化済み)
 enum LaneRenderer {
-    static func draw(ctx: GraphicsContext, size: CGSize, state: EditorState) {
-        let g = state.geo(size)
-        // FX 表示 (擬似テストプレイ): scroll / jump を反映して、seg の丸なしで描く (drawFX)
-        if g.fx != nil {
-            drawFX(ctx: ctx, g: g, state: state)
-            return
-        }
-        var c = ctx
-        // 背景は塗らない (EditorBackground の背景画像を透かす)
-        // 左の番号欄だけは、時刻表示から続く明るいパネルを敷く (本家と同じ)
-        c.fill(Path(CGRect(x: 0, y: 0, width: g.trackL, height: g.H)), with: .color(Color.timePanel))
-        // 波形 / スペクトログラム (SETTING でオンのとき。拍の線・ノーツより下の層。AudioVisuals.swift)
-        drawAudioVisuals(&c, g, state)
-        drawVLines(&c, g, lines: state.gridLines)
-        drawHLines(&c, g, den: state.snapDen)
-        drawBPM(&c, g, state)
-        drawEffects(&c, g, state)
-        drawRange(&c, g, state)
-        // 全ノーツを毎フレーム調べるのをやめて、いま画面に掛かっているノーツだけを (元の並びのまま) 描く。
-        // (描き方は同じ。画面の外のノーツは、もともと何も描かれていなかった)
-        let allNotes = state.chart.notes
-        let visible = state.visibleNoteIndices(g)
-        let drawList = visible.count == allNotes.count ? allNotes : visible.map { allNotes[$0] }
-        if state.clipNotesToTrack {
-            // SETTING の確認用: ノーツだけをレーンの枠 (x: 0...255) で切り取って描く (データは変えない)
-            var nc = c
-            nc.clip(to: Path(CGRect(x: g.trackL, y: 0, width: g.trackW, height: g.H)))
-            drawNotes(&nc, g, drawList, selected: state.selectedIDs)
-        } else {
-            drawNotes(&c, g, drawList, selected: state.selectedIDs)
-        }
-        drawOrder(&c, g, state)
-        drawSprites(&c, g, state)
-        drawSlideModify(&c, g, state)
-        drawSlideDraft(&c, g, state)
-        drawLasso(&c, state)
-        drawPlayline(&c, g)
-        // コンパクト表示 (iPhone) ではレーン左端の拍番号も大きくする (Canvas は Environment を読めないので state 経由)
-        drawLabels(&c, g, size: state.compactLayout ? 28 : 20.5)
-    }
-
-    static func drawVLines(_ c: inout GraphicsContext, _ g: LaneGeo, lines: Int) {
-        let n = max(1, lines)
-        for k in 0...n {
-            let x = g.px(255.0 * Double(k) / Double(n))
-            var p = Path()
-            p.move(to: CGPoint(x: x, y: 0))
-            p.addLine(to: CGPoint(x: x, y: g.H))
-            let edge = (k == 0 || k == n)
-            // 本家の縦線は、細くてもはっきり白い (実測: 背景に対して約 60% の白)
-            c.stroke(p, with: .color(Color.white.opacity(edge ? 0.80 : 0.62)), lineWidth: edge ? 1.2 : 0.8)
-        }
-        // x=127 の中心線 (薄い赤)
-        let cx = g.px(127.5)
-        var p = Path()
-        p.move(to: CGPoint(x: cx, y: 0))
-        p.addLine(to: CGPoint(x: cx, y: g.H))
-        c.stroke(p, with: .color(Color.red.opacity(0.28)), lineWidth: 1)
-    }
-
-    static func drawHLines(_ c: inout GraphicsContext, _ g: LaneGeo, den: Int) {
-        drawHLines(&c, g, den: den, from: g.beatOf(g.H), to: g.beatOf(0), pxPerBeat: g.ppb)
-    }
-
-    /// 拍 b0...b1 の分割線。pxPerBeat = その範囲の 1 拍の画面の高さ (線の細かさを決める。FX 表示では範囲ごとに違う)
-    /// within = true のときは、b0...b1 の中にある線だけを描く (FX 表示で、隣り合う範囲が同じ線を二重に描かないため)
-    static func drawHLines(_ c: inout GraphicsContext, _ g: LaneGeo, den: Int, from b0: Double, to b1: Double, pxPerBeat: Double,
-                           within: Bool = false) {
-        var d = max(1, den)
-        while d > 1 && pxPerBeat / Double(d) < 6 { d = d / smallestPrime(d) }
-        let t0 = Int(floor(b0 * Double(d)))
-        let t1 = Int(ceil(b1 * Double(d)))
-        if t1 < t0 || t1 - t0 > 800 { return }
-        for t in t0...t1 {
-            if t < 0 && !g.showNegativeBeats { continue }       // マイナスの拍は、範囲の制限がオフのときだけ描く
-            let b = Double(t) / Double(d)
-            if within && (b < b0 || b > b1) { continue }
-            let y = g.py(b)
-            let rem = ((t % d) + d) % d
-            let st = lineStyle(rem: rem, den: d)
-            var p = Path()
-            p.move(to: CGPoint(x: g.trackL, y: y))
-            p.addLine(to: CGPoint(x: g.trackL + g.trackW, y: y))
-            c.stroke(p, with: .color(st.0), lineWidth: st.1)
-        }
-    }
-
-    static func drawLabels(_ c: inout GraphicsContext, _ g: LaneGeo, size: CGFloat = 20.5) {
-        drawLabels(&c, g, from: g.beatOf(g.H), to: g.beatOf(0), pxPerBeat: g.ppb, size: size)
-    }
-
-    /// 拍 lo...hi の番号。pxPerBeat = その範囲の 1 拍の画面の高さ。
-    /// mid を渡すと、番号の位置 (N 拍目と N+1 拍目の真ん中) がその範囲に入るものだけを描く
-    /// (FX 表示で、隣り合う範囲が同じ番号を二重に描かないため)
-    static func drawLabels(_ c: inout GraphicsContext, _ g: LaneGeo, from lo: Double, to hi: Double, pxPerBeat: Double,
-                           mid: ClosedRange<Double>? = nil, size: CGFloat = 20.5) {
-        // 0拍始まり (mcファイルの値と同じ)
-        // 番号 N は、N 拍目と N+1 拍目の線の真ん中に置く (本家と同じ)。下の端に半分見えている番号も出すため、1つ手前から数える
-        let b0 = g.showNegativeBeats ? Int(floor(lo)) - 1 : max(0, Int(floor(lo)) - 1)
-        let b1 = Int(ceil(hi))
-        if b1 < b0 || b1 - b0 > 200 { return }
-        var step = 1
-        while pxPerBeat * Double(step) < size * 0.88 { step *= 2 }
-        for b in b0...b1 where b % step == 0 {
-            let m = Double(b) + Double(step) / 2.0
-            if let r = mid, !r.contains(m) { continue }
-            let y = g.py(m)
-            if y < -12 || y > g.H + 12 { continue }
-            // 本家の番号は細くて縦長 (数字の高さ 約14.5pt、3桁で幅 約24pt)。レーンの左端の線に少し掛かる
-            drawNumber(c, "\(b)", at: CGPoint(x: 6.5, y: y), anchor: .leading, size: size, scaleX: 0.77, alpha: 0.75)
-        }
-    }
-
-    static func drawBPM(_ c: inout GraphicsContext, _ g: LaneGeo, _ s: EditorState) {
-        for tp in s.chart.times where tp.beat.value > 0 {
-            let y = g.py(tp.beat.value)
-            if y < -20 || y > g.H + 20 { continue }
-            var p = Path()
-            p.move(to: CGPoint(x: g.trackL, y: y))
-            p.addLine(to: CGPoint(x: g.trackL + g.trackW, y: y))
-            c.stroke(p, with: .color(Color.yellow.opacity(0.35)), style: StrokeStyle(lineWidth: 1, dash: [6, 4]))
-            let fs: CGFloat = s.compactLayout ? 16 : 11
-            let t = Text(String(format: "BPM %.2f", tp.bpm)).font(.system(size: fs, design: .monospaced)).foregroundColor(Color.yellow.opacity(0.8))
-            c.draw(t, at: CGPoint(x: g.trackL + g.trackW - 4, y: y - (s.compactLayout ? 13 : 9)), anchor: .trailing)
-        }
-    }
-
-    /// effect (scroll / jump) がある拍に、青い点線と値を出す。
-    /// BPM (黄色の点線、値はレーンの右側) と同じ拍に重なっても読めるように、値はレーンの左側に出す。
-    /// 同じ拍に scroll と jump があるときは、線は 1 本、値は「scroll 2 jump 1000」のように 1 行に並べる
-    static func drawEffects(_ c: inout GraphicsContext, _ g: LaneGeo, _ s: EditorState) {
-        if s.chart.effects.isEmpty { return }
-        // 画面に見えている effect だけを拾う (effect が多い譜面でも、毎フレームの負担を小さくする)
-        var rows: [(beat: Double, items: [EffectPoint])] = []
-        for e in s.chart.effects {
-            let b = e.beat.value
-            let y = g.py(b)
-            if y < -20 || y > g.H + 20 { continue }
-            if let k = rows.firstIndex(where: { abs($0.beat - b) < 1e-9 }) {
-                rows[k].items.append(e)
-            } else {
-                rows.append((beat: b, items: [e]))
-            }
-        }
-        let blue = Color(red: 0.35, green: 0.65, blue: 1.0)
-        for row in rows {
-            let y = g.py(row.beat)
-            var p = Path()
-            p.move(to: CGPoint(x: g.trackL, y: y))
-            p.addLine(to: CGPoint(x: g.trackL + g.trackW, y: y))
-            // 点線の位相を BPM の黄色の点線とずらして、同じ拍に重なっても両方の色が見えるようにする
-            c.stroke(p, with: .color(blue.opacity(0.6)), style: StrokeStyle(lineWidth: 1, dash: [6, 4], dashPhase: 5))
-            // scroll を先に、jump を後に並べる (同じ時刻では scroll を変えてから、その値で jump するため)
-            let items = row.items.sorted { $0.kind == .scroll && $1.kind != .scroll }
-            let text = items.map { "\($0.kind.label) \($0.valueText)" }.joined(separator: " ")
-            let fs: CGFloat = s.compactLayout ? 16 : 11
-            let t = Text(text).font(.system(size: fs, design: .monospaced)).foregroundColor(blue.opacity(0.95))
-            c.draw(t, at: CGPoint(x: g.trackL + 4, y: y - (s.compactLayout ? 13 : 9)), anchor: .leading)
-        }
-    }
-
-    static func drawRange(_ c: inout GraphicsContext, _ g: LaneGeo, _ s: EditorState) {
-        guard let lo = s.rangeStart else { return }
-        let hiB = s.rangeEnd ?? lo
-        let yLo = g.py(lo.value)
-        let yHi = g.py(hiB.value)
-        let rect = CGRect(x: g.trackL, y: min(yLo, yHi), width: g.trackW, height: max(2, abs(yLo - yHi)))
-        c.fill(Path(rect), with: .color(Color.orange.opacity(0.14)))
-        for y in [yLo, yHi] {
-            var p = Path()
-            p.move(to: CGPoint(x: g.trackL, y: y))
-            p.addLine(to: CGPoint(x: g.trackL + g.trackW, y: y))
-            c.stroke(p, with: .color(Color.orange.opacity(0.9)), lineWidth: 2)
-        }
-    }
-
-    /// LASSO でなぞっている途中の線。お絵描きソフトの投げ縄のように、点線 + うす白の塗りで「囲む範囲」を見せる。
-    /// 終点から始点へは細い点線で結ぶ (指を離すとその直線で閉じて、中のノーツを選択する)
-    /// 「順番に選択」で選んだスライドに、色 (1番目 = 赤 / 以降 = 水色) と、始点の番号を重ねる
-    static func drawOrder(_ c: inout GraphicsContext, _ g: LaneGeo, _ state: EditorState) {
-        guard state.editing, !state.orderIDs.isEmpty else { return }
-        var rank: [NoteID: Int] = [:]
-        for (k, id) in state.orderIDs.enumerated() { rank[id] = k }
-        let lo = g.beatOf(g.H) - 0.05
-        let hi = g.beatOf(0) + 0.05
-        let allNotes = state.chart.notes
-        for ni in state.visibleNoteIndices(g) {
-            let n = allNotes[ni]
-            guard n.isSlide, let k = rank[n.id] else { continue }
-            let fill = k == 0 ? Color(red: 1.0, green: 0.24, blue: 0.24) : Color(red: 0.35, green: 0.78, blue: 1.0)
-            let hw = CGFloat(n.w) / 255.0 * g.trackW / 2.0
-            let sb = n.beat.value
-            var prevB = sb
-            var prevX = Double(n.x)
-            // 表示範囲に掛かっている区間だけを塗る (drawNotes のリボンと同じ切り詰め)
-            for s in n.segs {
-                let curB = sb + s.beat.value
-                let curX = Double(n.x + s.x)
-                if max(prevB, curB) >= lo && min(prevB, curB) <= hi {
-                    var ta = 0.0
-                    var tb = 1.0
-                    let db = curB - prevB
-                    if db != 0 {
-                        let t1 = (lo - prevB) / db
-                        let t2 = (hi - prevB) / db
-                        ta = max(0.0, min(t1, t2))
-                        tb = min(1.0, max(t1, t2))
-                    }
-                    if tb >= ta {
-                        let pa = CGPoint(x: g.px(prevX + (curX - prevX) * ta), y: g.py(prevB + db * ta))
-                        let pb = CGPoint(x: g.px(prevX + (curX - prevX) * tb), y: g.py(prevB + db * tb))
-                        var q = Path()
-                        q.move(to: CGPoint(x: pa.x - hw, y: pa.y))
-                        q.addLine(to: CGPoint(x: pa.x + hw, y: pa.y))
-                        q.addLine(to: CGPoint(x: pb.x + hw, y: pb.y))
-                        q.addLine(to: CGPoint(x: pb.x - hw, y: pb.y))
-                        q.closeSubpath()
-                        c.fill(q, with: .color(fill.opacity(0.42)))
-                    }
-                }
-                prevB = curB
-                prevX = curX
-            }
-            let y0 = g.py(sb)
-            if y0 > -20 && y0 < g.H + 20 {
-                let cx = g.px(Double(n.x))
-                let bar = CGRect(x: cx - hw, y: y0 - 4, width: hw * 2, height: 8)
-                c.fill(Path(roundedRect: bar, cornerRadius: 3), with: .color(fill.opacity(0.9)))
-                let badge = Path(ellipseIn: CGRect(x: cx - 12, y: y0 - 12, width: 24, height: 24))
-                c.fill(badge, with: .color(Color.black.opacity(0.75)))
-                c.stroke(badge, with: .color(fill), lineWidth: 2)
-                let label = Text("\(k + 1)")
-                    .font(.system(size: state.compactLayout ? 18 : 13, weight: .bold))
-                    .foregroundColor(.white)
-                c.draw(label, at: CGPoint(x: cx, y: y0), anchor: .center)
-            }
-        }
-    }
-
-    /// プラグインが AddSprite で出した画像 (操作型プラグインのつまみなど) を、レーンの上に描く。
-    /// 横の位置 X と幅 Width は、レーン幅 (ノーツが並ぶ幅) に対する %。縦の位置は Beat。高さは画像の縦横比のまま。
-    /// EndBeat があるときは、画像を Beat から EndBeat まで縦に引き伸ばす (選択範囲の表示用。Beat と EndBeat はどちらが大きくてもよい)
-    static func drawSprites(_ c: inout GraphicsContext, _ g: LaneGeo, _ state: EditorState) {
-        guard state.editing, !state.pluginSprites.isEmpty else { return }
-        for sp in state.pluginSprites where sp.visible {
-            guard let ui = PluginImageCache.shared.image(dir: sp.dir, name: sp.image) else { continue }
-            let w = g.trackW * CGFloat(sp.width / 100.0)
-            if let eb = sp.endBeat {
-                let ya = g.py(sp.beat)
-                let yb = g.py(eb)
-                var top = min(ya, yb)
-                var bottom = max(ya, yb)
-                if bottom < 0 || top > g.H { continue }
-                // とても長い範囲でも、画面の上下 1 画面ぶんより外は描かない (描く矩形が巨大にならないように)
-                if bottom - top > g.H * 6 {
-                    top = max(top, -g.H * 2)
-                    bottom = min(bottom, g.H * 3)
-                }
-                let rx = g.trackL + g.trackW * CGFloat(sp.x / 100.0) - w / 2.0
-                c.draw(Image(uiImage: ui), in: CGRect(x: rx, y: top, width: w, height: max(bottom - top, 1)))
-                continue
-            }
-            let aspect: CGFloat = ui.size.width > 0 ? ui.size.height / ui.size.width : 1.0
-            let h = w * aspect
-            let cx = g.trackL + g.trackW * CGFloat(sp.x / 100.0)
-            let cy = g.py(sp.beat)
-            if cy < -h || cy > g.H + h { continue }
-            let rect = CGRect(x: cx - w / 2.0, y: cy - h / 2.0, width: w, height: h)
-            c.draw(Image(uiImage: ui), in: rect)
-        }
-    }
-
-    static func drawLasso(_ c: inout GraphicsContext, _ state: EditorState) {
-        let pts = state.lassoPoints
-        guard state.tool == .lasso, pts.count >= 2 else { return }
-        var line = Path()
-        line.move(to: pts[0])
-        for q in pts.dropFirst() { line.addLine(to: q) }
-        var area = line
-        area.closeSubpath()
-        c.fill(area, with: .color(Color.white.opacity(0.10)))
-        var closing = Path()
-        closing.move(to: pts[pts.count - 1])
-        closing.addLine(to: pts[0])
-        c.stroke(closing, with: .color(Color.white.opacity(0.55)), style: StrokeStyle(lineWidth: 1.2, dash: [3, 4]))
-        // 暗い下線を敷いてから白の点線を重ねる (明るい背景でも暗いノーツの上でも見えるように)
-        c.stroke(line, with: .color(Color.black.opacity(0.55)), style: StrokeStyle(lineWidth: 4, lineCap: .round, lineJoin: .round))
-        c.stroke(line, with: .color(Color.white), style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round, dash: [7, 5]))
-    }
-
-    static func drawPlayline(_ c: inout GraphicsContext, _ g: LaneGeo) {
-        var p = Path()
-        p.move(to: CGPoint(x: g.trackL, y: g.playY))
-        p.addLine(to: CGPoint(x: g.trackL + g.trackW, y: g.playY))
-        c.stroke(p, with: .color(Color.laneCyan), lineWidth: 2.5)
-    }
-
-    /// Slide modify で選択中のスライド: 動かせる点 (seg) にシアンの輪を付ける (drawSegRings が false なら付けない)。
-    /// 掴んでいる点 (ドラッグ中) は白い太い輪にする
-    static func drawSlideModify(_ c: inout GraphicsContext, _ g: LaneGeo, _ state: EditorState) {
-        guard state.tool == .slideModify, let id = state.modifySlideID,
-              let ni = state.indexOfNote(id: id) else { return }
-        let n = state.chart.notes[ni]
-        for j in n.segs.indices {
-            let grabbed = (j == state.modifySegIndex)
-            if !grabbed && !drawSegRings { continue }
-            let s = n.segs[j]
-            let pt = CGPoint(x: g.px(Double(n.x + s.x)), y: g.py(n.beat.value + s.beat.value))
-            if pt.y < -20 || pt.y > g.H + 20 { continue }
-            let ring = Path(ellipseIn: CGRect(x: pt.x - 15, y: pt.y - 15, width: 30, height: 30))
-            if grabbed {
-                c.stroke(ring, with: .color(Color.white), lineWidth: 3)
-            } else {
-                c.stroke(ring, with: .color(Color.laneCyan), lineWidth: 2)
-            }
-        }
-    }
-
-    /// 作成中のスライド: まだ譜面に入っていない始点を描き、「いちばん最後に置いた点」に目印 (シアンの輪) をつける
-    static func drawSlideDraft(_ c: inout GraphicsContext, _ g: LaneGeo, _ state: EditorState) {
-        guard let d = state.slideDraft, let last = state.slideDraftLastPoint() else { return }
-        if state.indexOfNote(id: d.noteID) == nil {
-            var c2 = c
-            c2.opacity = 0.8
-            drawNotes(&c2, g, [Note(beat: d.beat, x: d.x, w: d.w)])
-        }
-        let pt = CGPoint(x: g.px(Double(last.x)), y: g.py(last.beat.value))
-        let ring = Path(ellipseIn: CGRect(x: pt.x - 14, y: pt.y - 14, width: 28, height: 28))
-        c.stroke(ring, with: .color(Color.laneCyan), lineWidth: 2)
-    }
-
-    // ── ノーツの描き方 (本家 Malody に合わせた値。変えたいときはここを触る) ──
-
-    /// タップ / ウィップの棒を、拍の線より上へ持ち上げる量 (pt)。本家は棒の下端が拍の線のすぐ上に乗る (実測: 8pt)。
-    /// 0 にすると、棒の真ん中が拍の線に重なる (これまでの描き方)
+    /// タップ・ウィップの棒は、拍の線より少し上に描く (本家と同じ。拍の線が棒の下端のすぐ下に見える)
     static let barLift: CGFloat = 8
-    /// スライドの始点にも棒を描くか。本家はリボンと点だけで、棒は描かない
-    static let drawSlideHeadBar = false
-    /// Slide modify で選択中のスライドの seg に、動かせる目印のシアンの輪を付けるか。本家には無いので、false にすると輪は出ない (掴んでいる点の白い輪だけ残る)
+    /// Slide modify 中に非掴みの seg へシアンの輪を描くか
     static let drawSegRings = true
 
-    static func drawNotes(_ c: inout GraphicsContext, _ g: LaneGeo, _ notes: [Note], selected: Set<NoteID> = []) {
-        let lo = g.beatOf(g.H) - 0.05
-        let hi = g.beatOf(0) + 0.05
-        // 画面に出る点 (スライドの始点と seg)。リボンを全部描いてから最後に重ねる (本家と同じく、点はいつもリボンの手前に見える)
-        var dots: [CGPoint] = []
-        var selDots: [CGPoint] = []
-        // 1) スライドのリボン
-        // seg が何万個ある譜面でも、画面に掛かっている区間だけを描く。
-        // (以前は見えている slide の全 seg ぶんの図形を毎フレーム作っていたため、大量 seg の譜面で再生が重くなった)
-        // さらに各区間は表示範囲に切り詰めるので、壊れた値(何億拍も先)の seg があっても描画は画面内だけで済む。
-        for n in notes where n.isSlide {
-            let isSel = !selected.isEmpty && selected.contains(n.id)
-            let hw = CGFloat(n.w) / 255.0 * g.trackW / 2.0
-            let sb = n.beat.value
-            var prevB = sb
-            var prevX = Double(n.x)
-            let y0 = g.py(sb)
-            if y0 > -24 && y0 < g.H + 24 {
-                let p0 = CGPoint(x: g.px(prevX), y: y0)
-                if isSel { selDots.append(p0) } else { dots.append(p0) }
-            }
-            for s in n.segs {
-                let curB = sb + s.beat.value
-                let curX = Double(n.x + s.x)
-                if max(prevB, curB) >= lo && min(prevB, curB) <= hi {
-                    var ta = 0.0
-                    var tb = 1.0
-                    let db = curB - prevB
-                    if db != 0 {
-                        let t1 = (lo - prevB) / db
-                        let t2 = (hi - prevB) / db
-                        ta = max(0.0, min(t1, t2))
-                        tb = min(1.0, max(t1, t2))
-                    }
-                    if tb >= ta {
-                        let pa = CGPoint(x: g.px(prevX + (curX - prevX) * ta), y: g.py(prevB + db * ta))
-                        let pb = CGPoint(x: g.px(prevX + (curX - prevX) * tb), y: g.py(prevB + db * tb))
-                        var q = Path()
-                        q.move(to: CGPoint(x: pa.x - hw, y: pa.y))
-                        q.addLine(to: CGPoint(x: pa.x + hw, y: pa.y))
-                        q.addLine(to: CGPoint(x: pb.x + hw, y: pb.y))
-                        q.addLine(to: CGPoint(x: pb.x - hw, y: pb.y))
-                        q.closeSubpath()
-                        c.fill(q, with: .color(isSel ? Color.selRibbon : Color.ribbonFill))
-                    }
-                }
-                let cy = g.py(curB)
-                if cy > -24 && cy < g.H + 24 {
-                    let pt = CGPoint(x: g.px(curX), y: cy)
-                    dots.append(pt) // seg の点は、選択中でも通常の色のまま (本家は、赤くなるのは始点とリボンだけ)
-                }
-                prevB = curB
-                prevX = curX
-            }
-        }
-        // 2) タップ / ウィップの棒 (スライドの始点は、drawSlideHeadBar が true のときだけ)
-        //    縦幅は SETTING の「ノーツの縦幅」(g.noteScale、100% 〜 240%)。棒の下端は拍の線の上に乗せたまま、上へ伸びる
-        let sc = g.noteScale
-        for n in notes {
-            if n.isSlide && !drawSlideHeadBar { continue }
-            let y = barCenterY(lineY: g.py(n.beat.value), isWipe: n.isWipe, scale: sc)
-            if y < -24 || y > g.H + 24 { continue }
-            let hw = CGFloat(n.w) / 255.0 * g.trackW / 2.0
-            let cx = g.px(Double(n.x))
-            let isSel = !selected.isEmpty && selected.contains(n.id)
-            if n.isWipe {
-                drawWipe(&c, xL: cx - hw, xR: cx + hw, yMid: y, selected: isSel, scale: sc)
-            } else {
-                let h = tapH * sc
-                let rect = CGRect(x: cx - hw, y: y - h / 2, width: hw * 2, height: h)
-                drawTap(&c, rect: rect, selected: isSel)
-            }
-        }
-        // 3) スライドの点 (白 → 水色の輪 → 白)。選択中のスライドで赤くなるのは、始点の点だけ (seg の点は通常の色)
-        // 点は画像にしてあるので、1個あたり「画像を1枚貼る」だけで済む。ほぼ同じ位置に重なる点は 1 個だけ貼る (stampDots)
-        stampDots(&c, dots, dotImages.normal)
-        stampDots(&c, selDots, dotImages.selected)
-    }
-
-    /// タップの棒の高さ (pt)。本家の実測 約 12pt (縁 1.5 + 帯 1.5 + 芯 5 + 帯 1.5 + 縁 1.5 のぶん)。100% (倍率 1.0) のときの値
+    /// タップの棒の高さ (pt)。本家の実測 約 12pt。100% (倍率 1.0) のときの値
     static let tapH: CGFloat = 11.5
     /// ウィップの棒の高さの半分 (pt)。100% のときの値 (棒の高さ 12pt)
     static let wipeHalfH: CGFloat = 6.0
@@ -498,7 +71,7 @@ enum LaneRenderer {
 
     /// タップ / ウィップの棒の真ん中の y。lineY = そのノーツの拍の線の y、scale = 「ノーツの縦幅」の倍率 (1.0 〜 2.4)。
     /// 100% のときは lineY − barLift。倍率を上げても棒の下端 (拍の線のすぐ上) は動かさず、上へ伸ばす。
-    /// 見た目 (drawNotes / drawFXNotes) と、当たり判定 (EditorState.noteHit)・投げ縄の選択は、必ずこれで棒の位置をそろえる
+    /// 見た目 (`EditorMetalView`) と、当たり判定 (`EditorState.noteHit`)・投げ縄の選択は、必ずこれで棒の位置をそろえる
     static func barCenterY(lineY: CGFloat, isWipe: Bool, scale: CGFloat) -> CGFloat {
         lineY - barLift - barHalfHeight(isWipe: isWipe) * (scale - 1)
     }
@@ -507,141 +80,87 @@ enum LaneRenderer {
     static func barTopReach(scale: CGFloat) -> CGFloat {
         barLift + wipeHalfH * (2 * scale - 1) + 2
     }
+}
 
-    /// タップ: 明るい水色の縁 → 濃い青緑の帯 → 白に近い水色の芯 (角は丸い)。外側に弱い水色のにじみ
-    static func drawTap(_ c: inout GraphicsContext, rect: CGRect, selected: Bool) {
-        let outer = selected ? Color.selTapOuter : Color.tapOuter
-        let mid = selected ? Color.selTapMid : Color.tapMid
-        let core = selected ? Color.selTapCore : Color.tapCore
-        let glow = selected ? Color.selTapGlow : Color.tapGlow
-        let body = Path(roundedRect: rect, cornerRadius: 3.2)
-        c.stroke(body, with: .color(glow.opacity(0.22)), lineWidth: 4)
-        c.fill(body, with: .color(outer))
-        if rect.width > 8 {
-            c.fill(Path(roundedRect: rect.insetBy(dx: 1.5, dy: 1.5), cornerRadius: 1.8), with: .color(mid))
-            c.fill(Path(roundedRect: rect.insetBy(dx: 3.0, dy: 3.0), cornerRadius: 0.8), with: .color(core))
-        }
+// MARK: - 左帯の拍番号グリフキャッシュ (120Hz 毎フレームの SwiftUI.Text 動的生成を排除)
+
+/// 数字 `'0'...'9'` と `'-'` を 1 回だけビットマップ化 (`Image`) して再利用する軽量キャッシュ。
+private final class StripDigitAtlas {
+    struct Glyph {
+        let image: Image
+        let size: CGSize
     }
 
-    /// ウィップ: 左右の端がとがった六角形の棒 (黄色の縁 → オリーブ色の帯 → 淡い黄色の芯) の、さらに外側に「<」「>」の矢印
-    /// scale = 「ノーツの縦幅」の倍率 (1.0 = 従来どおり)。高さと「<」「>」の矢印の縦だけが伸びる (幅・端のとがりの深さは変えない)
-    static func drawWipe(_ c: inout GraphicsContext, xL: CGFloat, xR: CGFloat, yMid: CGFloat, selected: Bool,
-                         scale: CGFloat = 1) {
-        let outer = selected ? Color.selWipeOuter : Color.wipeOuter
-        let mid = selected ? Color.selWipeMid : Color.wipeMid
-        let core = selected ? Color.selWipeCore : Color.wipeCore
-        let glow = selected ? Color.selWipeGlow : Color.wipeGlow
-        let h = wipeHalfH * scale   // 棒の高さの半分 (100% で 6pt = 高さ 12pt)
-        let arrowH = 4.5 * scale    // 矢印の縦の半分
-        let cap: CGFloat = 4.0 // 外側の矢印ぶん (ノーツの端 = 矢印の先)
-        let bx0 = xL + cap
-        let bx1 = xR - cap
-        let width = bx1 - bx0
-        if width < 6 {
-            // ごく細いときは、ただの角丸の棒で描く
-            let r = CGRect(x: xL, y: yMid - h, width: max(2, xR - xL), height: h * 2)
-            c.fill(Path(roundedRect: r, cornerRadius: 2), with: .color(outer))
-            return
-        }
-        let t = min(CGFloat(3.4), width / 2 - 1.5) // 端のとがりの深さ
-        let shape = wipePath(xL: bx0, xR: bx1, yMid: yMid, h: h, t: t, delta: 0)
-        c.stroke(shape, with: .color(glow.opacity(0.22)), lineWidth: 4)
-        c.fill(shape, with: .color(outer))
-        c.fill(wipePath(xL: bx0, xR: bx1, yMid: yMid, h: h, t: t, delta: 2.0), with: .color(mid))
-        c.fill(wipePath(xL: bx0, xR: bx1, yMid: yMid, h: h, t: t, delta: 3.5), with: .color(core))
-        var left = Path()
-        left.move(to: CGPoint(x: xL + 3.2, y: yMid - arrowH))
-        left.addLine(to: CGPoint(x: xL + 0.8, y: yMid))
-        left.addLine(to: CGPoint(x: xL + 3.2, y: yMid + arrowH))
-        var right = Path()
-        right.move(to: CGPoint(x: xR - 3.2, y: yMid - arrowH))
-        right.addLine(to: CGPoint(x: xR - 0.8, y: yMid))
-        right.addLine(to: CGPoint(x: xR - 3.2, y: yMid + arrowH))
-        let style = StrokeStyle(lineWidth: 1.6, lineCap: .butt, lineJoin: .miter)
-        c.stroke(left, with: .color(outer), style: style)
-        c.stroke(right, with: .color(outer), style: style)
-    }
+    static let shared = StripDigitAtlas()
+    private var cache: [Int: [UInt8: Glyph]] = [:]
 
-    /// ウィップ本体の六角形。delta だけ内側へ縮めた相似でない縁取り (縁・帯・芯の重ね描き用) も作れる。
-    /// h = 高さの半分、t = 端のとがりの深さ (先端から角までの横幅)
-    private static func wipePath(xL: CGFloat, xR: CGFloat, yMid: CGFloat, h: CGFloat, t: CGFloat, delta: CGFloat) -> Path {
-        let len = (h * h + t * t).squareRoot()
-        let tipDX = delta * len / h
-        let cornerDX = t + delta * (len - t) / h
-        let top = yMid - h + delta
-        let bottom = yMid + h - delta
-        var p = Path()
-        p.move(to: CGPoint(x: xL + tipDX, y: yMid))
-        p.addLine(to: CGPoint(x: xL + cornerDX, y: top))
-        p.addLine(to: CGPoint(x: xR - cornerDX, y: top))
-        p.addLine(to: CGPoint(x: xR - tipDX, y: yMid))
-        p.addLine(to: CGPoint(x: xR - cornerDX, y: bottom))
-        p.addLine(to: CGPoint(x: xL + cornerDX, y: bottom))
-        p.closeSubpath()
-        return p
-    }
+    private init() {}
 
-    // ── スライドの点 (seg の丸) ──
-    // 点は、外側の白い輪 (半径 11.4pt) → 水色の輪 (〜7.8pt) → 中心の白 (〜4.5pt) (本家の実測)。
-    // 以前は点 1 個ごとに 3 回の塗りを毎フレームやっていたため、seg が多い所 (何千個も入る画面) で重くなっていた。
-    // 今は同じ絵を最初に 1 回だけ画像にしておき (dotImages)、点の位置に貼るだけにする (stampDots)。
-    // 見た目は同じ (輪ごとの透け具合も、画像の中で今までと同じ塗り方をしている)
+    func glyphs(fontSize: CGFloat, scaleX: CGFloat, alpha: Double) -> [UInt8: Glyph] {
+        // 0.5pt 刻みで量子化してキャッシュキーにする (帯幅や compact 切替時のみ再生成)
+        let key = Int((fontSize * 2.0).rounded())
+        if let hit = cache[key] { return hit }
+        if cache.count > 8 { cache.removeAll(keepingCapacity: true) }
 
-    /// 点の画像の半径 (pt)
-    private static let dotRadius: CGFloat = 11.4
+        let scale = max(UIScreen.main.scale, 2.0)
+        let font = UIFont.systemFont(ofSize: fontSize, weight: .regular)
+        let color = UIColor(white: 1.0, alpha: CGFloat(alpha))
+        let attrs: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color]
+        let chars: [UInt8] = Array("0123456789-".utf8)
+        var table: [UInt8: Glyph] = [:]
+        table.reserveCapacity(chars.count)
 
-    /// 点の画像 (通常 / 選択中)。最初に使うときに 1 回だけ作る。画面の 3 倍の細かさで作るので、貼ってもにじまない
-    private static let dotImages: (normal: Image, selected: Image) = {
-        func make(selected: Bool) -> Image {
-            let r = dotRadius
-            let fmt = UIGraphicsImageRendererFormat.default()
-            fmt.scale = 3
-            let ui = UIGraphicsImageRenderer(size: CGSize(width: r * 2, height: r * 2), format: fmt).image { _ in
-                // 輪 (外側の円 − 内側の円) を、半透明のまま重ねずに塗り分ける
-                func band(_ outer: CGFloat, _ inner: CGFloat, _ col: Color) {
-                    let p = UIBezierPath(ovalIn: CGRect(x: r - outer, y: r - outer, width: outer * 2, height: outer * 2))
-                    p.append(UIBezierPath(ovalIn: CGRect(x: r - inner, y: r - inner, width: inner * 2, height: inner * 2)))
-                    p.usesEvenOddFillRule = true
-                    UIColor(col).setFill()
-                    p.fill()
-                }
-                band(11.4, 7.8, selected ? Color.selDotOuter : Color.dotOuter)
-                band(7.8, 4.5, selected ? Color.selDotRing : Color.dotRing)
-                band(4.5, 0, selected ? Color.selDotCenter : Color.dotCenter)
+        for byte in chars {
+            let s = String(UnicodeScalar(byte)) as NSString
+            let raw = s.size(withAttributes: attrs)
+            let wPt = max(1, ceil(raw.width * scaleX))
+            let hPt = max(1, ceil(raw.height))
+            let pxW = max(1, Int(ceil(wPt * scale)))
+            let pxH = max(1, Int(ceil(hPt * scale)))
+            let cs = CGColorSpaceCreateDeviceRGB()
+            guard let cgCtx = CGContext(
+                data: nil,
+                width: pxW,
+                height: pxH,
+                bitsPerComponent: 8,
+                bytesPerRow: pxW * 4,
+                space: cs,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { continue }
+            cgCtx.translateBy(x: 0, y: CGFloat(pxH))
+            cgCtx.scaleBy(x: scale * scaleX, y: -scale)
+            UIGraphicsPushContext(cgCtx)
+            s.draw(at: .zero, withAttributes: attrs)
+            UIGraphicsPopContext()
+            if let cgImg = cgCtx.makeImage() {
+                table[byte] = Glyph(image: Image(decorative: cgImg, scale: scale), size: CGSize(width: wPt, height: hPt))
             }
-            return Image(uiImage: ui)
         }
-        return (normal: make(selected: false), selected: make(selected: true))
-    }()
-
-    /// 点の画像を、points の位置に貼る。
-    /// ほぼ同じ位置 (3pt の格子で同じマス) に重なる点は 1 個だけ貼る (縮小表示で何百個も重なるときの無駄を省く)
-    private static func stampDots(_ c: inout GraphicsContext, _ points: [CGPoint], _ image: Image) {
-        if points.isEmpty { return }
-        let img = c.resolve(image)
-        let r = dotRadius
-        var seen = Set<Int>()
-        seen.reserveCapacity(points.count)
-        for p in points {
-            let gx = Int((p.x / 3).rounded(.down))
-            let gy = Int((p.y / 3).rounded(.down))
-            if !seen.insert(gx &* 4096 &+ gy).inserted { continue }
-            c.draw(img, in: CGRect(x: p.x - r, y: p.y - r, width: r * 2, height: r * 2))
-        }
+        cache[key] = table
+        return table
     }
 }
 
-// MARK: - 本家の拍番号 (細くて縦長の数字)
-
-/// 標準の書体を横に潰して、本家の細長い拍番号に近づける。
-/// size = 書体の大きさ (数字の高さ ≒ size × 0.705) / scaleX = 横の潰し具合 (本家の実測で 約 0.77)
-private func drawNumber(_ c: GraphicsContext, _ s: String, at p: CGPoint, anchor: UnitPoint,
-                        size: CGFloat, scaleX: CGFloat, alpha: Double) {
-    var cc = c
-    cc.translateBy(x: p.x, y: p.y)
-    cc.scaleBy(x: scaleX, y: 1)
-    let t = Text(s).font(.system(size: size, weight: .regular)).foregroundColor(Color.white.opacity(alpha))
-    cc.draw(t, at: .zero, anchor: anchor)
+private func drawCachedNumber(_ c: GraphicsContext, _ value: Int, at p: CGPoint,
+                              size: CGFloat, scaleX: CGFloat, alpha: Double) {
+    let table = StripDigitAtlas.shared.glyphs(fontSize: size, scaleX: scaleX, alpha: alpha)
+    let str = String(value)
+    var totalW: CGFloat = 0
+    var maxH: CGFloat = 0
+    for b in str.utf8 {
+        if let g = table[b] {
+            totalW += g.size.width
+            if g.size.height > maxH { maxH = g.size.height }
+        }
+    }
+    var x = p.x - totalW * 0.5
+    let y = p.y - maxH * 0.5
+    for b in str.utf8 {
+        if let g = table[b] {
+            c.draw(g.image, in: CGRect(x: x, y: y, width: g.size.width, height: g.size.height))
+            x += g.size.width
+        }
+    }
 }
 
 // MARK: - 左の縦長タイムライン
@@ -730,8 +249,8 @@ enum StripRenderer {
         let lb1 = Int(ceil(b1))
         if lb1 >= lb0 && lb1 - lb0 < 2000 {
             for b in lb0...lb1 where b % step == 0 {
-                drawNumber(inner, "\(b)", at: CGPoint(x: faceW * 0.53, y: y(Double(b) + Double(step) / 2.0)),
-                           anchor: .center, size: (state.compactLayout ? 42 : 34.7) * k, scaleX: 0.78, alpha: 0.78)
+                drawCachedNumber(inner, b, at: CGPoint(x: faceW * 0.53, y: y(Double(b) + Double(step) / 2.0)),
+                                 size: (state.compactLayout ? 42 : 34.7) * k, scaleX: 0.78, alpha: 0.78)
             }
         }
         // 帯の枠 (本家の実測: 上下と左は明るい線、右は暗い線。右の外側の側面は SeekRenderer が描く)

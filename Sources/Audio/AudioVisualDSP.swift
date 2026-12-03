@@ -164,51 +164,6 @@ enum AudioVisualDSP {
         return col
     }
 
-    /// RG8Unorm タイルから SwiftUI Canvas フォールバック用の乗算済み RGBA8 Data を生成する
-    static func renderRGBA(
-        rg: Data,
-        width: Int,
-        rows: Int,
-        mode: SpectrogramMode,
-        opacity: Double,
-        contrast: Double,
-        strength: Double,
-        threshold: Double
-    ) -> Data {
-        let count = width * rows
-        guard count > 0, rg.count >= count * 2 else { return Data() }
-        var out = Data(count: count * 4)
-        let lut = SpectrumTables.shared.lut
-        let isStd = (mode == .standard)
-        let str = min(max(strength, 0.0), 1.0)
-        let th = min(max(threshold, 0.0), 0.92)
-        let invTh = 1.0 / max(1.0 - th, 1e-4)
-        let op = min(max(opacity, 0.0), 1.0)
-
-        rg.withUnsafeBytes { srcRaw in
-            out.withUnsafeMutableBytes { dstRaw in
-                guard let s = srcRaw.bindMemory(to: UInt8.self).baseAddress,
-                      let d = dstRaw.bindMemory(to: UInt8.self).baseAddress else { return }
-                lut.withUnsafeBufferPointer { l in
-                    for i in 0..<count {
-                        let rVal = Double(s[i * 2]) / 255.0
-                        let gVal = Double(s[i * 2 + 1]) / 255.0
-                        var val = isStd ? rVal : (rVal + (gVal - rVal) * str)
-                        val = min(max((val - th) * invTh, 0.0), 1.0)
-                        val = applyContrast(val, contrast: contrast)
-                        let li = Int((val * 255.0).rounded()) * 4
-                        let p = i * 4
-                        d[p]     = UInt8((Double(l[li]) * op).rounded())
-                        d[p + 1] = UInt8((Double(l[li + 1]) * op).rounded())
-                        d[p + 2] = UInt8((Double(l[li + 2]) * op).rounded())
-                        d[p + 3] = UInt8((Double(l[li + 3]) * op).rounded())
-                    }
-                }
-            }
-        }
-        return out
-    }
-
     // MARK: 波形 (Accelerate vDSP)
 
     /// 曲全体の「山の高さ」の表 (mipmap) を作る。左右は平均 (モノラル時は `left == right` で加算を省略)。

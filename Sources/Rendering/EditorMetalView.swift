@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import Observation
 import Metal
 import MetalKit
 import QuartzCore
@@ -223,12 +224,11 @@ final class EditorLaneMTKView: MTKView {
 
 // MARK: - SwiftUI Representable
 
-struct EditorLaneMetalView<Trigger: Equatable>: UIViewRepresentable {
+struct EditorLaneMetalView: UIViewRepresentable {
     let state: EditorState
     let laneSize: CGSize
     let spillL: CGFloat
     let spillR: CGFloat
-    let trigger: Trigger
 
     func makeCoordinator() -> EditorLaneMetalCoordinator {
         EditorLaneMetalCoordinator(state: state)
@@ -277,6 +277,7 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
         private weak var mtkView: MTKView?
         private var labelOverlay: EditorLabelOverlay?
         private var displayObserverID: Int?
+        private var observingState = false
         private var memoryObserver: NSObjectProtocol?
         private var activeObserver: NSObjectProtocol?
         private var pendingRedrawOnForeground = false
@@ -342,9 +343,11 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
             self.mtkView = view
             self.labelOverlay = EditorLabelOverlay(host: view.layer)
             registerDisplayHook()
+            startObservingState()
         }
 
         func detach() {
+            observingState = false
             if let id = displayObserverID {
                 state?.removeFrameObserver(id)
                 displayObserverID = nil
@@ -359,6 +362,65 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
             }
         }
 
+        /// SwiftUI の body 再評価を介さず `@Observable` ストアの変更を直接監視し、
+        /// 変化があったフレームだけ MTKView へ再描画を依頼する。
+        private func startObservingState() {
+            guard !observingState else { return }
+            observingState = true
+            observeStateOnce()
+        }
+
+        private func observeStateOnce() {
+            guard observingState, let st = state else { return }
+            withObservationTracking {
+                let vp = st.viewport
+                let doc = st.document
+                let t = st.tools
+                let ov = st.overlay
+                let s = st.settings
+                _ = vp.viewBeat
+                _ = vp.zoomLevel
+                _ = vp.snapDen
+                _ = vp.fxMode
+                _ = vp.compactLayout
+                _ = vp.audioVisualRevision
+                _ = doc.revision
+                _ = doc.chart.notesRevision
+                _ = t.editing
+                _ = t.tool
+                _ = t.selectedIDs
+                _ = t.orderIDs
+                _ = t.slideDraft
+                _ = t.modifySlideID
+                _ = t.modifySegIndex
+                _ = t.gridLines
+                _ = t.lassoPoints
+                _ = t.rangeStart
+                _ = t.rangeEnd
+                _ = ov.pluginSprites
+                _ = s.clipNotesToTrack
+                _ = s.noteHeightScale
+                _ = s.showWaveform
+                _ = s.waveformOpacity
+                _ = s.waveformContrast
+                _ = s.showSpectrogram
+                _ = s.spectrogramMode
+                _ = s.spectrogramOpacity
+                _ = s.spectrogramContrast
+                _ = s.harmonicStrength
+                _ = s.harmonicThreshold
+                _ = s.edgeStrength
+                _ = s.edgeThreshold
+                _ = s.clampToSongLength
+            } onChange: { [weak self] in
+                DispatchQueue.main.async {
+                    guard let self = self, self.observingState else { return }
+                    self.requestRedraw(force: false)
+                    self.observeStateOnce()
+                }
+            }
+        }
+
         func update(state: EditorState, laneSize: CGSize, spillL: CGFloat, spillR: CGFloat, view: MTKView) {
             if self.state !== state {
                 if let id = displayObserverID {
@@ -367,6 +429,8 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
                 }
                 self.state = state
                 registerDisplayHook()
+                observingState = false
+                startObservingState()
             }
             self.mtkView = view
             self.laneSize = laneSize

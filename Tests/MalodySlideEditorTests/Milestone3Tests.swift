@@ -175,15 +175,6 @@ final class Milestone3Tests: XCTestCase {
         XCTAssertGreaterThan(peakVal, 200)
         XCTAssertLessThan(floorVal, 50)
 
-        // Canvas フォールバック用 renderRGBA も正しく生成されること
-        let rgba = AudioVisualDSP.renderRGBA(
-            rg: tile.rg, width: tile.width, rows: tile.rows,
-            mode: .standard, opacity: 0.9, contrast: 1.0, strength: 0.0, threshold: 0.0
-        )
-        XCTAssertEqual(rgba.count, tile.width * tile.rows * 4)
-        let peakAlpha = rgba[(midRow * tile.width + (targetBin / 2)) * 4 + 3]
-        XCTAssertGreaterThan(peakAlpha, 180)
-
         // 3) キャンセル済みジョブは即 nil を返すこと
         let cancelled = AudioVisualJob()
         cancelled.cancel()

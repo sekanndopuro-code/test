@@ -53,43 +53,6 @@ struct EditorBackground: View {
 
 // MARK: - 譜面レーン
 
-private struct LaneCanvasTrigger: Equatable {
-    let viewBeat: Double
-    let zoomLevel: Double
-    let snapDen: Int
-    let fxMode: Bool
-    let compactLayout: Bool
-    let audioVisualRevision: Int
-    let docRevision: Int
-    let notesRevision: Int
-    let editing: Bool
-    let tool: EditTool
-    let selectedIDs: Set<NoteID>
-    let orderIDs: [NoteID]
-    let slideDraft: SlideDraft?
-    let modifySlideID: NoteID?
-    let modifySegIndex: Int?
-    let gridLines: Int
-    let lassoPoints: [CGPoint]
-    let rangeStart: Beat?
-    let rangeEnd: Beat?
-    let pluginSprites: [PluginSprite]
-    let clipNotesToTrack: Bool
-    let noteHeightScale: Double
-    let showWaveform: Bool
-    let waveformOpacity: Double
-    let waveformContrast: Double
-    let showSpectrogram: Bool
-    let spectrogramMode: SpectrogramMode
-    let spectrogramOpacity: Double
-    let spectrogramContrast: Double
-    let harmonicStrength: Double
-    let harmonicThreshold: Double
-    let edgeStrength: Double
-    let edgeThreshold: Double
-    let clampToSongLength: Bool
-}
-
 struct LaneView: View {
     let state: EditorState
 
@@ -110,52 +73,7 @@ struct LaneView: View {
     /// レーンの右隣のボタン列の幅 (ノーツがレーンの右端からはみ出したとき、この下まで描く)。UI調整モードで変えた幅に従う
     private var spillRight: CGFloat { state.rightPanelWidth }
 
-    private var canvasTrigger: LaneCanvasTrigger {
-        let vp = state.viewport
-        let doc = state.document
-        let t = state.tools
-        let ov = state.overlay
-        let st = state.settings
-        return LaneCanvasTrigger(
-            viewBeat: vp.viewBeat,
-            zoomLevel: vp.zoomLevel,
-            snapDen: vp.snapDen,
-            fxMode: vp.fxMode,
-            compactLayout: vp.compactLayout,
-            audioVisualRevision: vp.audioVisualRevision,
-            docRevision: doc.revision,
-            notesRevision: doc.chart.notesRevision,
-            editing: t.editing,
-            tool: t.tool,
-            selectedIDs: t.selectedIDs,
-            orderIDs: t.orderIDs,
-            slideDraft: t.slideDraft,
-            modifySlideID: t.modifySlideID,
-            modifySegIndex: t.modifySegIndex,
-            gridLines: t.gridLines,
-            lassoPoints: t.lassoPoints,
-            rangeStart: t.rangeStart,
-            rangeEnd: t.rangeEnd,
-            pluginSprites: ov.pluginSprites,
-            clipNotesToTrack: st.clipNotesToTrack,
-            noteHeightScale: st.noteHeightScale,
-            showWaveform: st.showWaveform,
-            waveformOpacity: st.waveformOpacity,
-            waveformContrast: st.waveformContrast,
-            showSpectrogram: st.showSpectrogram,
-            spectrogramMode: st.spectrogramMode,
-            spectrogramOpacity: st.spectrogramOpacity,
-            spectrogramContrast: st.spectrogramContrast,
-            harmonicStrength: st.harmonicStrength,
-            harmonicThreshold: st.harmonicThreshold,
-            edgeStrength: st.edgeStrength,
-            edgeThreshold: st.edgeThreshold,
-            clampToSongLength: st.clampToSongLength
-        )
-    }
-
     var body: some View {
-        let trigger = canvasTrigger
         GeometryReader { proxy in
             let size = proxy.size
             // レーンの左端が、エディタ全体の左端からどれだけ右にあるか (左の帯・シークバー・Adv. メニューの幅。Adv. の開閉アニメーションにも追従する)
@@ -172,24 +90,14 @@ struct LaneView: View {
                 }
                 .overlay(alignment: .topLeading) {
                     // 枠をはみ出したノーツ (リボン・点・棒) も、本家と同じく左の帯・シークバー・右のボタン列の下まで描く。
-                    // Metal GPU (MTKView) が使える環境ではフル GPU 描画し、単一 120Hz CADisplayLink で直接駆動する。
-                    Group {
-                        if MetalContext.shared != nil {
-                            EditorLaneMetalView(
-                                state: state,
-                                laneSize: size,
-                                spillL: spillL,
-                                spillR: spillR,
-                                trigger: trigger
-                            )
-                        } else {
-                            SyncedCanvas(tick: state.viewport.displayTick, trigger: trigger) { ctx, _ in
-                                var c = ctx
-                                c.translateBy(x: spillL, y: 0)
-                                LaneRenderer.draw(ctx: c, size: size, state: state)
-                            }
-                        }
-                    }
+                    // Metal 単一パイプラインへ一本化し、状態監視は Coordinator 側の withObservationTracking へ委譲することで
+                    // 120Hz スクロール・再生時の SwiftUI body 再評価と巨大 Trigger 比較を完全に排除する。
+                    EditorLaneMetalView(
+                        state: state,
+                        laneSize: size,
+                        spillL: spillL,
+                        spillR: spillR
+                    )
                     .frame(width: size.width + spillL + spillR, height: size.height)
                     .offset(x: -spillL)
                     .allowsHitTesting(false)
