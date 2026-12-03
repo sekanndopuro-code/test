@@ -18,11 +18,22 @@ import CryptoKit
 struct PluginItem: Identifiable {
     let id: String             // "builtin/ファイル名" または "user/<Plugins フォルダからの相対パス>"
     var fileName: String
+    /// 内蔵プラグインはメモリ上に保持、ユーザープラグインは空文字にして実行時にオンデマンド読み込みする
     var source: String
     var isBuiltin: Bool
     var baseDir: URL?          // この .lua があるフォルダ (画像はここから探す)。内蔵は nil
     var relPath: String        // Plugins フォルダからの相対パス。内蔵は ""
+    var fileSize: Int = 0
+    var mtimeInterval: TimeInterval = 0
     var info: PluginInfo?      // nil = 検査中
+
+    /// 実行・検査用の Lua ソースを取得する (ユーザープラグインはディスクからオンデマンド読み込み)
+    func loadSource() -> String {
+        if !source.isEmpty || isBuiltin { return source }
+        let url = PluginStore.directory.appendingPathComponent(relPath)
+        guard let data = try? Data(contentsOf: url), let decoded = PluginStore.decode(data) else { return "" }
+        return decoded
+    }
 
     var title: String {
         if let n = info?.name, !n.isEmpty { return n }
@@ -142,17 +153,17 @@ final class PluginStore: ObservableObject {
 
     /// 検査中のプラグインの id (同じものを二重に検査しないため)
     private var inspecting = Set<String>()
+    private var reloadGeneration: Int = 0
+    private static let ioQueue = DispatchQueue(label: "msd.pluginStoreIO", qos: .userInitiated)
 
     private init() {
-        PluginStore.migrateLegacyDirectory()
         var list: [PluginItem] = []
         for e in BuiltinPlugins.all {
             list.append(PluginItem(id: "builtin/" + e.fileName, fileName: e.fileName, source: e.source,
                                    isBuiltin: true, baseDir: nil, relPath: "", info: e.info))
         }
-        list.append(contentsOf: PluginStore.loadUserItems())
         items = list
-        inspectPending()
+        reload(migrateFirst: true)
         // Files アプリで Plugins フォルダをいじって戻ってきたとき、一覧を読み直す
         NotificationCenter.default.addObserver(
             forName: UIApplication.didBecomeActiveNotification,
@@ -164,18 +175,24 @@ final class PluginStore: ObservableObject {
     }
 
     /// Plugins フォルダの中身を読み直す (Files アプリで .lua やフォルダを足した / 消したあと)。
-    /// 内蔵プラグインはそのまま。中身が変わっていないものは、検査の結果を使い回す (毎回 Lua を動かさない)
-    func reload() {
+    /// メインスレッドを塞がないようファイル列挙はバックグラウンドで行い、サイズと更新日時が変わっていないものは再読込・再検査を省く。
+    func reload(migrateFirst: Bool = false) {
         PluginImageCache.shared.reset()         // 画像を Files アプリで足した / 消したあとに、読み直せるように
-        var old: [String: PluginItem] = [:]
-        for it in items where !it.isBuiltin { old[it.id] = it }
-        var user: [PluginItem] = []
-        for var f in PluginStore.loadUserItems() {
-            if let o = old[f.id], o.source == f.source { f.info = o.info }
-            user.append(f)
+        reloadGeneration &+= 1
+        let gen = reloadGeneration
+        var existing: [String: (size: Int, mtime: TimeInterval, info: PluginInfo?)] = [:]
+        for it in items where !it.isBuiltin {
+            existing[it.id] = (it.fileSize, it.mtimeInterval, it.info)
         }
-        items = items.filter { $0.isBuiltin } + user
-        inspectPending()
+        PluginStore.ioQueue.async { [weak self] in
+            if migrateFirst { PluginStore.migrateLegacyDirectory() }
+            let user = PluginStore.loadUserItems(existing: existing)
+            DispatchQueue.main.async {
+                guard let self = self, self.reloadGeneration == gen else { return }
+                self.items = self.items.filter { $0.isBuiltin } + user
+                self.inspectPending()
+            }
+        }
     }
 
     // MARK: - 読み込み
@@ -220,10 +237,13 @@ final class PluginStore: ObservableObject {
         return t.isEmpty ? "plugin" : t
     }
 
-    private static func loadUserItems() -> [PluginItem] {
+    private static func loadUserItems(
+        existing: [String: (size: Int, mtime: TimeInterval, info: PluginInfo?)] = [:]
+    ) -> [PluginItem] {
         let fm = FileManager.default
         try? fm.createDirectory(at: directory, withIntermediateDirectories: true)
-        guard let en = fm.enumerator(at: directory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { return [] }
+        let keys: [URLResourceKey] = [.fileSizeKey, .contentModificationDateKey]
+        guard let en = fm.enumerator(at: directory, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else { return [] }
         var urls: [URL] = []
         for case let u as URL in en {
             if u.pathExtension.lowercased() == "lua" { urls.append(u) }
@@ -232,32 +252,46 @@ final class PluginStore: ObservableObject {
         var out: [PluginItem] = []
         let cache = PluginMetaCache.load()
         for url in urls {
-            guard let data = try? Data(contentsOf: url), let src = decode(data) else { continue }
+            let vals = try? url.resourceValues(forKeys: Set(keys))
+            let size = vals?.fileSize ?? 0
+            let mtime = vals?.contentModificationDate?.timeIntervalSince1970 ?? 0
             let rel = relPath(of: url)
-            let cached = PluginMetaCache.lookup(cache, relPath: rel, byteCount: data.count,
-                                                mtime: PluginMetaCache.mtime(of: url), data: data)
-            out.append(PluginItem(id: "user/" + rel, fileName: url.lastPathComponent, source: src, isBuiltin: false,
-                                  baseDir: url.deletingLastPathComponent(), relPath: rel, info: cached))
+            let id = "user/" + rel
+
+            var info: PluginInfo? = nil
+            if let prev = existing[id], prev.size == size, prev.mtime == mtime, let prevInfo = prev.info {
+                info = prevInfo
+            } else if let c = cache[rel], c.byteCount == size, c.mtimeInterval == mtime {
+                info = c.info
+            } else if let data = try? Data(contentsOf: url) {
+                info = PluginMetaCache.lookup(cache, relPath: rel, byteCount: data.count, mtime: mtime, data: data)
+            }
+
+            // ユーザープラグインのソース本文はメモリ常駐させず、実行・検査時にオンデマンドで読む
+            out.append(PluginItem(id: id, fileName: url.lastPathComponent, source: "", isBuiltin: false,
+                                  baseDir: url.deletingLastPathComponent(), relPath: rel,
+                                  fileSize: size, mtimeInterval: mtime, info: info))
         }
         return out
     }
 
     /// 検査が済んでいないプラグインの PluginName などを読む (別スレッド)
     private func inspectPending() {
-        let todo = items
-            .filter { $0.info == nil && !inspecting.contains($0.id) }
-            .map { LuaEngine.InspectInput(id: $0.id, name: $0.fileName, source: $0.source) }
-        if todo.isEmpty { return }
-        for t in todo { inspecting.insert(t.id) }
-        LuaEngine.inspect(todo) { [weak self] result in
-            guard let self = self else { return }
-            for t in todo { self.inspecting.remove(t.id) }
-            for (id, info) in result {
-                if let i = self.items.firstIndex(where: { $0.id == id }) {
-                    self.items[i].info = info
+        let pending = items.filter { $0.info == nil && !inspecting.contains($0.id) }
+        if pending.isEmpty { return }
+        for item in pending { inspecting.insert(item.id) }
+        PluginStore.ioQueue.async { [weak self] in
+            let todo = pending.map { LuaEngine.InspectInput(id: $0.id, name: $0.fileName, source: $0.loadSource()) }
+            LuaEngine.inspect(todo) { result in
+                guard let self = self else { return }
+                for t in todo { self.inspecting.remove(t.id) }
+                for (id, info) in result {
+                    if let i = self.items.firstIndex(where: { $0.id == id }) {
+                        self.items[i].info = info
+                    }
                 }
+                self.saveMetaCache()
             }
-            self.saveMetaCache()
         }
     }
 
@@ -334,166 +368,185 @@ final class PluginStore: ObservableObject {
     ///   ・画像だけを選んだ → Plugins フォルダの直下に入れる (どのプラグインからも使える)。.lua を先に入れて、画像をあとから足してもよい
     /// completion には、結果の説明文 (画面に出す) を渡す
     func importFiles(_ urls: [URL], completion: @escaping (String) -> Void) {
-        var luaFiles: [ImportFile] = []
-        var otherFiles: [ImportFile] = []
-        var zipFiles: [ImportFile] = []
-        var folderPackages: [(folder: String, files: [(path: String, data: Data)])] = []
-        var problems: [String] = []
+        PluginStore.ioQueue.async { [weak self] in
+            var luaFiles: [ImportFile] = []
+            var otherFiles: [ImportFile] = []
+            var zipFiles: [ImportFile] = []
+            var folderPackages: [(folder: String, files: [(path: String, data: Data)])] = []
+            var problems: [String] = []
 
-        for url in urls {
-            let scoped = url.startAccessingSecurityScopedResource()
-            defer {
-                if scoped { url.stopAccessingSecurityScopedResource() }
-            }
-            var isDir: ObjCBool = false
-            if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
-                // フォルダ: 中の .lua / 画像を 1 つの束にする。中の .zip は、選んだ zip と同じように展開する
-                let r = PluginStore.readFolder(url)
-                if !r.files.isEmpty {
-                    folderPackages.append((folder: PluginStore.safeName(url.lastPathComponent), files: r.files))
+            for url in urls {
+                let scoped = url.startAccessingSecurityScopedResource()
+                defer {
+                    if scoped { url.stopAccessingSecurityScopedResource() }
                 }
-                zipFiles.append(contentsOf: r.zips)
-                problems.append(contentsOf: r.problems)
-                if r.files.isEmpty && r.zips.isEmpty && r.problems.isEmpty {
-                    problems.append(url.lastPathComponent + ": .lua も画像も見つかりませんでした")
+                var isDir: ObjCBool = false
+                if FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), isDir.boolValue {
+                    // フォルダ: 中の .lua / 画像を 1 つの束にする。中の .zip は、選んだ zip と同じように展開する
+                    let r = PluginStore.readFolder(url)
+                    if !r.files.isEmpty {
+                        folderPackages.append((folder: PluginStore.safeName(url.lastPathComponent), files: r.files))
+                    }
+                    zipFiles.append(contentsOf: r.zips)
+                    problems.append(contentsOf: r.problems)
+                    if r.files.isEmpty && r.zips.isEmpty && r.problems.isEmpty {
+                        problems.append(url.lastPathComponent + ": .lua も画像も見つかりませんでした")
+                    }
+                    continue
                 }
-                continue
-            }
-            guard let data = try? Data(contentsOf: url) else {
-                problems.append(url.lastPathComponent + ": 読み込めませんでした")
-                continue
-            }
-            let name = url.lastPathComponent
-            switch (name as NSString).pathExtension.lowercased() {
-            case "lua": luaFiles.append(ImportFile(name: name, data: data))
-            case "zip": zipFiles.append(ImportFile(name: name, data: data))
-            default: otherFiles.append(ImportFile(name: name, data: data))
-            }
-        }
-
-        // 画像 (など) だけを選んだとき: プラグインのフォルダが決まらないので、Plugins フォルダの直下に入れる。
-        // PluginImageCache は、.lua のフォルダに画像が無ければ、ここまで探す
-        if luaFiles.isEmpty && zipFiles.isEmpty && folderPackages.isEmpty && !otherFiles.isEmpty {
-            let fm = FileManager.default
-            try? fm.createDirectory(at: PluginStore.directory, withIntermediateDirectories: true)
-            var saved: [String] = []
-            for f in otherFiles {
-                let dest = PluginStore.directory.appendingPathComponent(PluginStore.safeName(f.name))
-                do {
-                    try f.data.write(to: dest, options: .atomic)
-                    saved.append(f.name)
-                } catch {
-                    problems.append(f.name + ": 保存できませんでした")
+                guard let data = try? Data(contentsOf: url) else {
+                    problems.append(url.lastPathComponent + ": 読み込めませんでした")
+                    continue
+                }
+                let name = url.lastPathComponent
+                switch (name as NSString).pathExtension.lowercased() {
+                case "lua": luaFiles.append(ImportFile(name: name, data: data))
+                case "zip": zipFiles.append(ImportFile(name: name, data: data))
+                default: otherFiles.append(ImportFile(name: name, data: data))
                 }
             }
-            PluginImageCache.shared.reset()
-            var lines: [String] = []
-            if !saved.isEmpty {
-                lines.append("画像を追加しました (どのプラグインからも使えます):")
-                for s in saved { lines.append("・" + s) }
-            }
-            if !problems.isEmpty {
-                if !lines.isEmpty { lines.append("") }
-                lines.append("追加できなかったファイル:")
-                for p in problems { lines.append("・" + p) }
-            }
-            completion(lines.isEmpty ? "追加するファイルがありません" : lines.joined(separator: "\n"))
-            return
-        }
 
-        // 取り込むファイルの束: (フォルダ名, 中のファイル)
-        var packages: [(folder: String, files: [(path: String, data: Data)])] = folderPackages
-        if !luaFiles.isEmpty {
-            // .lua を直接選んだとき: 最初の .lua の名前のフォルダに、選んだ .lua と画像などをまとめて入れる
-            var files: [(path: String, data: Data)] = []
-            for f in luaFiles { files.append((path: f.name, data: f.data)) }
-            for f in otherFiles { files.append((path: f.name, data: f.data)) }
-            let folder = PluginStore.safeName((luaFiles[0].name as NSString).deletingPathExtension)
-            packages.append((folder: folder, files: files))
-        }
-
-        // zip は1つずつ解凍する (別スレッド)
-        func unzipNext(_ i: Int) {
-            if i >= zipFiles.count {
-                self.install(packages, problems: problems, completion: completion)
+            // 画像 (など) だけを選んだとき: プラグインのフォルダが決まらないので、Plugins フォルダの直下に入れる。
+            if luaFiles.isEmpty && zipFiles.isEmpty && folderPackages.isEmpty && !otherFiles.isEmpty {
+                let fm = FileManager.default
+                try? fm.createDirectory(at: PluginStore.directory, withIntermediateDirectories: true)
+                var saved: [String] = []
+                for f in otherFiles {
+                    let dest = PluginStore.directory.appendingPathComponent(PluginStore.safeName(f.name))
+                    do {
+                        try f.data.write(to: dest, options: .atomic)
+                        saved.append(f.name)
+                    } catch {
+                        problems.append(f.name + ": 保存できませんでした")
+                    }
+                }
+                var lines: [String] = []
+                if !saved.isEmpty {
+                    lines.append("画像を追加しました (どのプラグインからも使えます):")
+                    for s in saved { lines.append("・" + s) }
+                }
+                if !problems.isEmpty {
+                    if !lines.isEmpty { lines.append("") }
+                    lines.append("追加できなかったファイル:")
+                    for p in problems { lines.append("・" + p) }
+                }
+                let msg = lines.isEmpty ? "追加するファイルがありません" : lines.joined(separator: "\n")
+                DispatchQueue.main.async {
+                    PluginImageCache.shared.reset()
+                    completion(msg)
+                }
                 return
             }
-            let zipName = zipFiles[i].name
-            LuaEngine.unzip(zipFiles[i].data) { entries, err in
-                if !err.isEmpty {
-                    problems.append(zipName + ": " + err)
-                } else {
-                    var files: [(path: String, data: Data)] = []
-                    for e in entries { files.append((path: e.name, data: e.data)) }
-                    let folder = PluginStore.safeName((zipName as NSString).deletingPathExtension)
-                    packages.append((folder: folder, files: files))
-                }
-                unzipNext(i + 1)
+
+            // 取り込むファイルの束: (フォルダ名, 中のファイル)
+            var packages: [(folder: String, files: [(path: String, data: Data)])] = folderPackages
+            if !luaFiles.isEmpty {
+                // .lua を直接選んだとき: 最初の .lua の名前のフォルダに、選んだ .lua と画像などをまとめて入れる
+                var files: [(path: String, data: Data)] = []
+                for f in luaFiles { files.append((path: f.name, data: f.data)) }
+                for f in otherFiles { files.append((path: f.name, data: f.data)) }
+                let folder = PluginStore.safeName((luaFiles[0].name as NSString).deletingPathExtension)
+                packages.append((folder: folder, files: files))
             }
+
+            // zip は1つずつ解凍する (別スレッド)
+            func unzipNext(_ i: Int) {
+                guard let self = self else { return }
+                if i >= zipFiles.count {
+                    self.install(packages, problems: problems, completion: completion)
+                    return
+                }
+                let zipName = zipFiles[i].name
+                LuaEngine.unzip(zipFiles[i].data) { entries, err in
+                    if !err.isEmpty {
+                        problems.append(zipName + ": " + err)
+                    } else {
+                        var files: [(path: String, data: Data)] = []
+                        for e in entries { files.append((path: e.name, data: e.data)) }
+                        let folder = PluginStore.safeName((zipName as NSString).deletingPathExtension)
+                        packages.append((folder: folder, files: files))
+                    }
+                    unzipNext(i + 1)
+                }
+            }
+            unzipNext(0)
         }
-        unzipNext(0)
     }
 
     /// 取り込むファイルを Plugins フォルダに書き出して、.lua を検査して、一覧に加える
     private func install(_ packages: [(folder: String, files: [(path: String, data: Data)])],
                          problems initialProblems: [String], completion: @escaping (String) -> Void) {
+        PluginStore.ioQueue.async { [weak self] in
+            guard let self = self else { return }
+            let fm = FileManager.default
+            var problems = initialProblems
+            var folders: [URL] = []
+            var luaURLs: [URL] = []
+            try? fm.createDirectory(at: PluginStore.directory, withIntermediateDirectories: true)
+
+            for pkg in packages {
+                let folderURL = PluginStore.directory.appendingPathComponent(pkg.folder, isDirectory: true)
+                try? fm.createDirectory(at: folderURL, withIntermediateDirectories: true)
+                folders.append(folderURL)
+                for f in pkg.files {
+                    let parts = f.path.split(separator: "/").map { String($0) }.filter { $0 != "." && !$0.isEmpty }
+                    if parts.isEmpty || parts.contains("..") {
+                        problems.append(f.path + ": 不正なファイル名です")
+                        continue
+                    }
+                    var dir = folderURL
+                    for p in parts.dropLast() {
+                        dir = dir.appendingPathComponent(p, isDirectory: true)
+                    }
+                    try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                    let dest = dir.appendingPathComponent(parts[parts.count - 1])
+                    do {
+                        try f.data.write(to: dest, options: .atomic)
+                    } catch {
+                        problems.append(f.path + ": 保存できませんでした")
+                        continue
+                    }
+                    if dest.pathExtension.lowercased() == "lua" { luaURLs.append(dest) }
+                }
+            }
+
+            DispatchQueue.main.async { PluginImageCache.shared.reset() }
+
+            var candidates: [PluginItem] = []
+            var inputs: [LuaEngine.InspectInput] = []
+            for url in luaURLs {
+                guard let data = try? Data(contentsOf: url), let src = PluginStore.decode(data) else {
+                    problems.append(url.lastPathComponent + ": 読み込めませんでした")
+                    try? fm.removeItem(at: url)
+                    continue
+                }
+                let rel = PluginStore.relPath(of: url)
+                let mtime = PluginMetaCache.mtime(of: url)
+                let item = PluginItem(id: "user/" + rel, fileName: url.lastPathComponent, source: "",
+                                      isBuiltin: false, baseDir: url.deletingLastPathComponent(), relPath: rel,
+                                      fileSize: data.count, mtimeInterval: mtime, info: nil)
+                candidates.append(item)
+                inputs.append(LuaEngine.InspectInput(id: item.id, name: item.fileName, source: src))
+            }
+
+            if candidates.isEmpty {
+                for f in folders where !PluginStore.containsLua(f) {
+                    try? fm.removeItem(at: f)
+                }
+                if problems.isEmpty { problems.append("lua ファイルがありません") }
+                let msg = PluginStore.summary(added: [], failed: problems)
+                DispatchQueue.main.async { completion(msg) }
+                return
+            }
+
+            let allProblems = problems
+            self.finishInstall(candidates: candidates, inputs: inputs, folders: folders, allProblems: allProblems, completion: completion)
+        }
+    }
+
+    private func finishInstall(candidates: [PluginItem], inputs: [LuaEngine.InspectInput],
+                               folders: [URL], allProblems: [String], completion: @escaping (String) -> Void) {
         let fm = FileManager.default
-        var problems = initialProblems
-        var folders: [URL] = []
-        var luaURLs: [URL] = []
-        try? fm.createDirectory(at: PluginStore.directory, withIntermediateDirectories: true)
-
-        for pkg in packages {
-            let folderURL = PluginStore.directory.appendingPathComponent(pkg.folder, isDirectory: true)
-            try? fm.createDirectory(at: folderURL, withIntermediateDirectories: true)
-            folders.append(folderURL)
-            for f in pkg.files {
-                let parts = f.path.split(separator: "/").map { String($0) }.filter { $0 != "." && !$0.isEmpty }
-                if parts.isEmpty || parts.contains("..") {
-                    problems.append(f.path + ": 不正なファイル名です")
-                    continue
-                }
-                var dir = folderURL
-                for p in parts.dropLast() {
-                    dir = dir.appendingPathComponent(p, isDirectory: true)
-                }
-                try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-                let dest = dir.appendingPathComponent(parts[parts.count - 1])
-                do {
-                    try f.data.write(to: dest, options: .atomic)
-                } catch {
-                    problems.append(f.path + ": 保存できませんでした")
-                    continue
-                }
-                if dest.pathExtension.lowercased() == "lua" { luaURLs.append(dest) }
-            }
-        }
-
-        PluginImageCache.shared.reset()         // 画像が増えた / 入れ替わったので、覚えている画像と「見つからなかった」記録を捨てる
-
-        var candidates: [PluginItem] = []
-        for url in luaURLs {
-            guard let data = try? Data(contentsOf: url), let src = PluginStore.decode(data) else {
-                problems.append(url.lastPathComponent + ": 読み込めませんでした")
-                try? fm.removeItem(at: url)
-                continue
-            }
-            let rel = PluginStore.relPath(of: url)
-            candidates.append(PluginItem(id: "user/" + rel, fileName: url.lastPathComponent, source: src,
-                                         isBuiltin: false, baseDir: url.deletingLastPathComponent(), relPath: rel, info: nil))
-        }
-
-        if candidates.isEmpty {
-            for f in folders where !PluginStore.containsLua(f) {
-                try? fm.removeItem(at: f)
-            }
-            if problems.isEmpty { problems.append("lua ファイルがありません") }
-            completion(PluginStore.summary(added: [], failed: problems))
-            return
-        }
-
-        let inputs = candidates.map { LuaEngine.InspectInput(id: $0.id, name: $0.fileName, source: $0.source) }
-        let allProblems = problems
         LuaEngine.inspect(inputs) { [weak self] result in
             guard let self = self else { return }
             var added: [String] = []

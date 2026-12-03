@@ -31,6 +31,23 @@ final class PluginImageCache {
 
     private var cache: [String: UIImage] = [:]
     private var missing = Set<String>()
+    private var memoryObserver: NSObjectProtocol?
+
+    private init() {
+        memoryObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.reset()
+        }
+    }
+
+    deinit {
+        if let obs = memoryObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
 
     /// 覚えている画像と「見つからなかった」記録を全部捨てる (次に描くとき読み直す)
     func reset() {
@@ -86,7 +103,7 @@ final class PluginSession {
     func start() -> Bool {
         let machine = LuaVM(bridge: bridge)
         bridge.captureSnapshot()
-        let r = machine.startSession(source: item.source, chunkName: item.fileName, timeout: 3.0)
+        let r = machine.startSession(source: item.loadSource(), chunkName: item.fileName, timeout: 3.0)
         switch r {
         case .ok:
             bridge.flushMain()

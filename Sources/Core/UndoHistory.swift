@@ -92,6 +92,16 @@ struct UndoHistory<Snapshot> {
         redoBytes = 0
     }
 
+    /// メモリ警告時: Redo 履歴を全破棄し、Undo 履歴を最低保持数 (`minCount`) まで圧縮する
+    mutating func trimForMemoryWarning() {
+        redoEntries.removeAll()
+        redoBytes = 0
+        while undoEntries.count > minCount {
+            let removed = undoEntries.removeFirst()
+            undoBytes = max(0, undoBytes - removed.bytes)
+        }
+    }
+
     private mutating func trimUndo() {
         while undoEntries.count > maxCount || (undoBytes > maxBytes && undoEntries.count > minCount) {
             let removed = undoEntries.removeFirst()

@@ -176,6 +176,8 @@ final class EditorState {
     @ObservationIgnored let song: SongPCM?
     @ObservationIgnored let audioVisuals: AudioVisualCache
     @ObservationIgnored var onClose: (() -> Void)?
+    /// エディタを閉じた後かどうか (非同期タスクの遅延反映を抑止する)
+    @ObservationIgnored private(set) var isClosed = false
     @ObservationIgnored var isExporting = false
     @ObservationIgnored var pluginBridge: PluginBridge? = nil
     @ObservationIgnored var pluginSession: PluginSession? = nil

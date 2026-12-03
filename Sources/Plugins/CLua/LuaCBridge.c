@@ -18,9 +18,13 @@
 
 double mlua_abs_time_now(void) {
     struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
-    // CFAbsoluteTime は 2001-01-01 (Unix 時間 978307200) からの秒
-    return (double)ts.tv_sec - 978307200.0 + (double)ts.tv_nsec * 1e-9;
+    // NTP 時刻補正で逆行・ジャンプしない単調増加時計を使う (タイムアウト監視・os.clock 用)
+#if defined(__APPLE__) && defined(CLOCK_UPTIME_RAW)
+    clock_gettime(CLOCK_UPTIME_RAW, &ts);
+#else
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+#endif
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 }
 
 MLuaCancelToken *mlua_cancel_create(void) {
@@ -370,6 +374,19 @@ int32_t mlua_pcall_callback(lua_State *L, int32_t fnStackIdx, int32_t nargs, boo
                             char *errBuf, int32_t errBufSize) {
     MLuaContext *ctx = mlua_ctx(L);
     if (outAborted) *outAborted = false;
+
+    // コールバック内での無限ループも確実に止められるよう、フックとデッドラインを保護する
+    lua_Hook prevHook = lua_gethook(L);
+    int prevMask = lua_gethookmask(L);
+    int prevCount = lua_gethookcount(L);
+    double prevDeadline = ctx->deadlineCFAbsTime;
+    if (ctx->deadlineCFAbsTime <= 0) {
+        ctx->deadlineCFAbsTime = mlua_abs_time_now() + 10.0;
+    }
+    if (!ctx->aborted) {
+        lua_sethook(L, mlua_count_hook, LUA_MASKCOUNT, 10000);
+    }
+
     int fnIdx = lua_absindex(L, fnStackIdx);
     // 引数の下に、関数のコピーとメッセージハンドラを差し込む
     int base = lua_gettop(L) - nargs + 1;
@@ -379,6 +396,12 @@ int32_t mlua_pcall_callback(lua_State *L, int32_t fnStackIdx, int32_t nargs, boo
     lua_insert(L, base);
     int st = lua_pcall(L, nargs, 0, base);
     lua_remove(L, base);
+
+    ctx->deadlineCFAbsTime = prevDeadline;
+    if (!ctx->aborted) {
+        lua_sethook(L, prevHook, prevMask, prevCount);
+    }
+
     if (st == LUA_OK) return MLUA_OK;
     if (ctx->aborted) {
         if (outAborted) *outAborted = true;

@@ -74,6 +74,7 @@ final class ChartDocument {
     @ObservationIgnored private static let saveQueue = DispatchQueue(label: "malody.save", qos: .utility)
     @ObservationIgnored private var saveWork: DispatchWorkItem?
     @ObservationIgnored private var saveGeneration = 0
+    @ObservationIgnored private var memoryWarningObserver: NSObjectProtocol?
 
     /// 曲の長さ計算に使う音源尺 (秒)。EditorState 初期化時に設定
     @ObservationIgnored var songDuration: Double = 0
@@ -115,10 +116,27 @@ final class ChartDocument {
         if baselineDigest == nil, let d = try? Data(contentsOf: mcURL) {
             self.baseline.set(data: d)
         }
+        memoryWarningObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.handleMemoryWarning()
+        }
     }
 
     deinit {
         saveWork?.cancel()
+        if let obs = memoryWarningObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
+    /// メモリ警告時に Redo 履歴を破棄し Undo 履歴を最小限へ圧縮する
+    func handleMemoryWarning() {
+        history.trimForMemoryWarning()
+        undoCount = history.undoCount
+        redoCount = history.redoCount
     }
 
     // MARK: - バッチ編集トランザクション

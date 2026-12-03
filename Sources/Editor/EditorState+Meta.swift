@@ -278,6 +278,7 @@ extension EditorState {
             overlay.showQuitSaveFailedAlert = true
             return
         }
+        isClosed = true
         shutdownAudio()
         onClose?()
     }
@@ -289,6 +290,7 @@ extension EditorState {
         if isPlaying { pause() }
         stopPlugin()
         stopInteractivePlugin()
+        isClosed = true
         shutdownAudio()
         onClose?()
     }

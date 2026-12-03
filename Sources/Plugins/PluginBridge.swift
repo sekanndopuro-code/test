@@ -140,7 +140,10 @@ final class PluginBridge {
 
     // 複数のスレッドから触る
     private let lock = NSLock()
+    /// プラグイン出力ログの最大文字数 (大量 print による UI 凍結を防ぐ)
+    static let maxLogChars = 65_536
     private var logText = ""
+    private var logTruncated = false
     private var unsupportedList: [String] = []
     private var notified = false // プラグイン自身が ShowMessage / ShowTip で知らせたか (終了時の「実行しました」で上書きしないため)
     private var clickXValue: Double = 127 // 操作型プラグインに渡す、いま触れているレーン上の位置
@@ -194,6 +197,10 @@ final class PluginBridge {
     func appendLog(_ s: String) {
         lock.lock()
         logText += s
+        if logText.count > Self.maxLogChars {
+            logText.removeFirst(logText.count - Self.maxLogChars)
+            logTruncated = true
+        }
         lock.unlock()
     }
 
@@ -212,6 +219,9 @@ final class PluginBridge {
     func takeLog() -> String {
         lock.lock()
         defer { lock.unlock() }
+        if logTruncated {
+            return "[ログが長すぎるため先頭を省略しました]\n" + logText
+        }
         return logText
     }
 

@@ -691,25 +691,27 @@ private struct InformationWindowContent: View {
             state.chart.setMetaString(["background"], text)
             state.metaChanged()
         }
-        // 写真を選んだら、背景に入れ替える。変換 (HEIC → JPEG など) は重いので、別スレッドで行う
-        .onChange(of: photoItem) { _, item in
-            guard let item = item else { return }
-            Task {
-                let raw = try? await item.loadTransferable(type: Data.self)
-                var jpeg: Data? = nil
-                if let raw = raw {
-                    jpeg = await Task.detached(priority: .userInitiated) {
-                        EditorState.backgroundJPEG(fromPhoto: raw)
-                    }.value
-                }
-                let result = jpeg
-                await MainActor.run {
-                    photoItem = nil
-                    if let jpeg = result {
-                        if let name = state.applyBackground(jpeg: jpeg) { backgroundText = name }
-                    } else {
-                        state.showToast("写真を読み込めませんでした")
-                    }
+        // 写真を選んだら、背景に入れ替える。変換 (HEIC → JPEG など) は重いので、別スレッドで行う。
+        // .task(id:) によりパネル/エディタ閉鎖時は自動キャンセルされ、閉鎖後の遅延書き込みも防ぐ。
+        .task(id: photoItem) {
+            guard let item = photoItem else { return }
+            let raw = try? await item.loadTransferable(type: Data.self)
+            guard !Task.isCancelled, !state.isClosed else { return }
+            var jpeg: Data? = nil
+            if let raw = raw {
+                jpeg = await Task.detached(priority: .userInitiated) {
+                    EditorState.backgroundJPEG(fromPhoto: raw)
+                }.value
+            }
+            guard !Task.isCancelled, !state.isClosed else { return }
+            let result = jpeg
+            await MainActor.run {
+                guard !state.isClosed else { return }
+                photoItem = nil
+                if let jpeg = result {
+                    if let name = state.applyBackground(jpeg: jpeg) { backgroundText = name }
+                } else {
+                    state.showToast("写真を読み込めませんでした")
                 }
             }
         }

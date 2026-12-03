@@ -46,7 +46,7 @@ void mlua_cancel_destroy(MLuaCancelToken *tok);
 void mlua_cancel_set(MLuaCancelToken *tok);
 bool mlua_cancel_is_set(const MLuaCancelToken *tok);
 
-/// CFAbsoluteTimeGetCurrent() と同じ基準 (2001-01-01 からの秒) の現在時刻
+/// 単調増加時計の現在時刻 (秒)。タイムアウト判定や os.clock() の経過時間計測に使用する
 double mlua_abs_time_now(void);
 
 // ---- VM の作成・破棄 ----

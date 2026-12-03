@@ -21,7 +21,7 @@ extension EditorState {
         let bridge = PluginBridge(state: self, pluginName: title, assetDir: item.baseDir)
         pluginBridge = bridge
         // (開始前に、譜面のスナップショットを写し取る。LuaEngine.run の中で、メインスレッドのまま行う)
-        LuaEngine.run(source: item.source, name: item.fileName, bridge: bridge) { [weak self] result in
+        LuaEngine.run(source: item.loadSource(), name: item.fileName, bridge: bridge) { [weak self] result in
             guard let self = self else { return }
             // 譜面への書き戻しは、正常終了のときだけ (エラー / 中断のときは、未反映の変更を捨てる。譜面を壊さず、余計な Undo も積まない)。
             // ダイアログを出す前に書き戻した分は、そのまま残る

@@ -347,7 +347,7 @@ final class LuaVM {
         let cap = Int32(err.count)
         var called = false
         var aborted = false
-        let deadline = timeout > 0 ? CFAbsoluteTimeGetCurrent() + timeout : 0
+        let deadline = timeout > 0 ? mlua_abs_time_now() + timeout : 0
         let rc = mlua_call_global(L, name, deadline, &called, &aborted, &err, cap)
         if rc == MLUA_OK { return (.ok, called) }
         if rc == MLUA_ABORTED { return (.aborted, called) }
@@ -367,7 +367,7 @@ final class LuaVM {
             return .failed(LuaVM.string(from: err))
         }
         var aborted = false
-        let deadline = timeout > 0 ? CFAbsoluteTimeGetCurrent() + timeout : 0
+        let deadline = timeout > 0 ? mlua_abs_time_now() + timeout : 0
         let rc = mlua_pcall_guarded(L, 0, 0, deadline, &aborted, &err, cap)
         if rc == MLUA_OK { return .ok }
         if rc == MLUA_ABORTED { return .aborted }
