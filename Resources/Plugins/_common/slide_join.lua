@@ -55,39 +55,85 @@ end
 
 local function beatPoint(b) return b[1] + b[2] / b[3] end
 
+-- 演算前に (m, n, d) を 0 <= n < d かつ 1 <= d <= MAX_BEAT_DEN に正規化し、
+-- 通分時の積が 64bit 符号付き整数上限を超えないようにする (最大でも ~2^41)。
+local function normBeatParts(m, n, d)
+  if d == nil or d <= 0 then d = 1 end
+  if n == nil then n = 0 end
+  if m == nil then m = 0 end
+  if n < 0 or n >= d then
+    local q = math.floor(n / d)
+    m = m + q
+    n = n - q * d
+  end
+  if d > MAX_BEAT_DEN then
+    local newNum = math.floor(n / d * MAX_BEAT_DEN + 0.5)
+    if newNum >= MAX_BEAT_DEN then
+      m = m + 1
+      newNum = 0
+    end
+    n = newNum
+    d = MAX_BEAT_DEN
+  end
+  if n == 0 then return m, 0, 1 end
+  local g = gcd(n, d)
+  return m, math.floor(n / g), math.floor(d / g)
+end
+
 -- b1 - b2 (結果が負になってもよい。整数部がマイナス、分子は 0 以上の「マイナス beat」の形で返す)
 -- 装飾の始点が本体より早いとき、相対 beat はマイナスになる。0 に丸めると枝の形が変わってしまう
+-- 整数部と分数部を分離し、事前約分した最小公倍数で通分することで 64bit 整数ラップアラウンドを防ぐ。
 local function beatDiff(b1, b2)
-  local m1, n1, d1 = b1[1], b1[2], b1[3]
-  local m2, n2, d2 = b2[1], b2[2], b2[3]
-  local num1 = (m1 * d1 + n1) * d2
-  local num2 = (m2 * d2 + n2) * d1
-  local den = d1 * d2
-  local diff = num1 - num2
-  if not SLIDE_JOIN_ALLOW_NEGATIVE_DIFF and diff < 0 then diff = 0 end
-  local n = diff % den
-  local m = (diff - n) / den
-  return capBeat(m, n, den)
+  local m1, n1, d1 = normBeatParts(b1[1], b1[2], b1[3])
+  local m2, n2, d2 = normBeatParts(b2[1], b2[2], b2[3])
+  local g = gcd(d1, d2)
+  local d1g = math.floor(d1 / g)
+  local d2g = math.floor(d2 / g)
+  local den = d1g * d2
+  local dm = m1 - m2
+  local dn = n1 * d2g - n2 * d1g
+  if dn < 0 then
+    dn = dn + den
+    dm = dm - 1
+  end
+  if not SLIDE_JOIN_ALLOW_NEGATIVE_DIFF and dm < 0 then
+    return { 0, 0, 1 }
+  end
+  return capBeat(dm, dn, den)
 end
 
 -- b1 + b2 (b1 が負の相対 beat でもよい)
 local function beatAdd(b1, b2)
-  local m1, n1, d1 = b1[1], b1[2], b1[3]
-  local m2, n2, d2 = b2[1], b2[2], b2[3]
-  local den = d1 * d2
-  local num = n1 * d2 + n2 * d1
-  local n = num % den
-  local m = m1 + m2 + (num - n) / den
-  return capBeat(m, n, den)
+  local m1, n1, d1 = normBeatParts(b1[1], b1[2], b1[3])
+  local m2, n2, d2 = normBeatParts(b2[1], b2[2], b2[3])
+  local g = gcd(d1, d2)
+  local d1g = math.floor(d1 / g)
+  local d2g = math.floor(d2 / g)
+  local den = d1g * d2
+  local num = n1 * d2g + n2 * d1g
+  local carry = 0
+  if num >= den then
+    carry = math.floor(num / den)
+    num = num - carry * den
+  end
+  return capBeat(m1 + m2 + carry, num, den)
 end
 
 -- (m1 n1/d1) + (m2 n2/d2) を buf[o+1..o+3] に書き込む。beatAdd と同じ計算 (seg の点ごとに表を作らないための版)
 local function beatAddInto(buf, o, m1, n1, d1, m2, n2, d2)
-  local den = d1 * d2
-  local num = n1 * d2 + n2 * d1
-  local n = num % den
-  local m = m1 + m2 + (num - n) / den
-  capBeatInto(buf, o, m, n, den)
+  m1, n1, d1 = normBeatParts(m1, n1, d1)
+  m2, n2, d2 = normBeatParts(m2, n2, d2)
+  local g = gcd(d1, d2)
+  local d1g = math.floor(d1 / g)
+  local d2g = math.floor(d2 / g)
+  local den = d1g * d2
+  local num = n1 * d2g + n2 * d1g
+  local carry = 0
+  if num >= den then
+    carry = math.floor(num / den)
+    num = num - carry * den
+  end
+  capBeatInto(buf, o, m1 + m2 + carry, num, den)
 end
 
 -- ---- エディタとのやりとり ----

@@ -67,35 +67,56 @@ function Run()
 
     Editor:StartBatch()
 
+    local hasBulkRead = Editor.GetNoteSlideBodyAll ~= nil
+    local hasBulkWrite = Editor.ReplaceNoteSlideBody ~= nil
+    local hasBulkDelete = Editor.DeleteNotes ~= nil
+
     local mainStartBeat = Editor:GetNoteBeat(mainSlide, true)
+    local doomed = {}
 
     for i = 0, notesCount - 1 do
         local note = selectedNotes[i]
-        local segmentsCount = Editor:GetNoteSlideBodyCount(note)
         local noteStartBeat = Editor:GetNoteBeat(note, true)
+        local noteX = Editor:GetNoteX(note)
 
         -- セグメント情報を保存 (Rank=0: 経路上の点/終点)
-        for seg = 0, segmentsCount - 1 do
-            local segBeat = Editor:BeatAdd(noteStartBeat, Editor:GetNoteSlideBodyBeat(note, seg))
-            table.insert(segmentsList, {
-                X = Editor:GetNoteX(note) + Editor:GetNoteSlideBodyX(note, seg),
-                Beat = segBeat,
-                Y = BeatToPoint(segBeat),
-                Rank = 0
-            })
+        if hasBulkRead then
+            local flat = Editor:GetNoteSlideBodyAll(note)
+            local segmentsCount = flat.Length
+            local o = 0
+            for _ = 1, segmentsCount do
+                local relBeat = { beat = flat[o + 1], numor = flat[o + 2], denom = flat[o + 3] }
+                local segBeat = Editor:BeatAdd(noteStartBeat, relBeat)
+                table.insert(segmentsList, {
+                    X = noteX + flat[o + 4],
+                    Beat = segBeat,
+                    Y = BeatToPoint(segBeat),
+                    Rank = 0
+                })
+                o = o + 4
+            end
+        else
+            local segmentsCount = Editor:GetNoteSlideBodyCount(note)
+            for seg = 0, segmentsCount - 1 do
+                local segBeat = Editor:BeatAdd(noteStartBeat, Editor:GetNoteSlideBodyBeat(note, seg))
+                table.insert(segmentsList, {
+                    X = noteX + Editor:GetNoteSlideBodyX(note, seg),
+                    Beat = segBeat,
+                    Y = BeatToPoint(segBeat),
+                    Rank = 0
+                })
+            end
         end
 
         -- メインのスライド以外は始点の情報も保存 (Rank=1: 次ノーツの開始点)
         if note ~= mainSlide then
             table.insert(segmentsList, {
-                X = Editor:GetNoteX(note),
+                X = noteX,
                 Beat = noteStartBeat,
                 Y = BeatToPoint(noteStartBeat),
                 Rank = 1
             })
-            Editor:DeleteNote(note)
-        else
-            Editor:DeleteNoteSlideBody(mainSlide)
+            doomed[#doomed + 1] = note
         end
     end
 
@@ -188,11 +209,38 @@ function Run()
     end
 
     local mainX = Editor:GetNoteX(mainSlide)
-    for idx = 1, #finalized do
-        local seg = finalized[idx]
-        local relBeat = Editor:BeatMinus(seg.Beat, mainStartBeat)
-        Editor:AddNoteSlideBody(mainSlide, relBeat)
-        Editor:SetNoteSlideBodyX(mainSlide, idx - 1, seg.X - mainX)
+    if hasBulkWrite then
+        local out = {}
+        local o = 0
+        for idx = 1, #finalized do
+            local seg = finalized[idx]
+            local relBeat = Editor:BeatMinus(seg.Beat, mainStartBeat)
+            out[o + 1] = relBeat.beat
+            out[o + 2] = relBeat.numor
+            out[o + 3] = relBeat.denom
+            out[o + 4] = seg.X - mainX
+            o = o + 4
+        end
+        Editor:ReplaceNoteSlideBody(mainSlide, out)
+    else
+        Editor:DeleteNoteSlideBody(mainSlide)
+        local addFn = Editor.AppendNoteSlideBody ~= nil and Editor.AppendNoteSlideBody or Editor.AddNoteSlideBody
+        for idx = 1, #finalized do
+            local seg = finalized[idx]
+            local relBeat = Editor:BeatMinus(seg.Beat, mainStartBeat)
+            local insertedIdx = addFn(Editor, mainSlide, relBeat)
+            if insertedIdx ~= nil then
+                Editor:SetNoteSlideBodyX(mainSlide, insertedIdx, seg.X - mainX)
+            else
+                Editor:SetNoteSlideBodyX(mainSlide, idx - 1, seg.X - mainX)
+            end
+        end
+    end
+
+    if hasBulkDelete then
+        if #doomed > 0 then Editor:DeleteNotes(doomed) end
+    else
+        for k = 1, #doomed do Editor:DeleteNote(doomed[k]) end
     end
 
     Editor:FinishBatch()
