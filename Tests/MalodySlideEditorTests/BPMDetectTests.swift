@@ -185,6 +185,15 @@ final class BPMDetectTests: XCTestCase {
         let withPreviewSE = state.bpmDetectKeySoundTimes()
         XCTAssertGreaterThan(withPreviewSE.count, baseSE.count)
 
+        // +/- ズームイン・ズームアウトおよびピンチズームが bpmDetect.visibleSec に効くこと
+        let initialVisible = state.bpmDetect.visibleSec
+        state.zoomIn()
+        XCTAssertLessThan(state.bpmDetect.visibleSec, initialVisible)
+        state.zoomOut()
+        XCTAssertEqual(state.bpmDetect.visibleSec, initialVisible, accuracy: 1e-6)
+        state.bpmDetect.pinchZoom(startVisibleSec: 4.0, scale: 2.0)
+        XCTAssertEqual(state.bpmDetect.visibleSec, 2.0, accuracy: 1e-6)
+
         // モード終了後も再入時にマーカーが残っていること
         state.leaveBPMDetectMode()
         XCTAssertFalse(state.bpmDetectMode)

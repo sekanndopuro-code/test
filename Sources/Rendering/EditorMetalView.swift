@@ -1496,8 +1496,8 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
                 let split = SplitBeat.split(s)
                 let isSel = state.bpmDetect.selectedIDs.contains(m.id)
                 instances.append(NoteInstance(
-                    xNorm: Float(m.x) / 255.0,
-                    wNorm: Float(m.w) / 255.0,
+                    xNorm: Float(m.x),
+                    wNorm: Float(m.w),
                     beatInt: split.int,
                     beatFrac: split.frac,
                     flags: isSel ? 1 : 0

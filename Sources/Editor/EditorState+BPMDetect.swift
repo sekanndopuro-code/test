@@ -67,6 +67,25 @@ extension EditorState {
         BPMDetectPersistence.save(data, for: document.mcURL, directory: directory)
     }
 
+    /// 2本指ピンチ開始時に、進行中の単指タッチ（誤配置・途中ドラッグ）を元に戻してキャンセルする
+    func cancelBPMDetectTouchForPinch() {
+        if bpmDetect.dragMode == .moving && bpmDetect.dragMoved && !bpmDetect.moveTargets.isEmpty {
+            for t in bpmDetect.moveTargets {
+                if let idx = bpmDetect.markers.firstIndex(where: { $0.id == t.id }) {
+                    bpmDetect.markers[idx].timeMs = t.origMs
+                    bpmDetect.markers[idx].x = t.origX
+                }
+            }
+            markKeySoundsDirty()
+        }
+        tools.lassoPoints = []
+        bpmDetect.dragMode = .idle
+        bpmDetect.dragMoved = false
+        bpmDetect.dragTouchedID = nil
+        bpmDetect.dragToggleOnTap = false
+        bpmDetect.moveTargets = []
+    }
+
     // MARK: ビューポート操作 (実時間 sec 軸)
 
     func clampedBPMDetectSec(_ s: Double) -> Double {

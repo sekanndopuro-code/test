@@ -127,7 +127,8 @@ struct LaneView: View {
         scrollOrigin = nil
         panBlocked = pinchStart != nil      // 本当にピンチの最中のときだけ、スクロールを止める
         // 編集ツールを選んでいるときだけ編集操作。未選択 (または閲覧モード) のときは上下スライドだけ
-        session = state.laneToolActive ? .tool : .pan
+        // ピンチ中はツール操作を開始しない
+        session = (!panBlocked && state.laneToolActive) ? .tool : .pan
         state.holdCancel()
         if session == .tool {
             state.laneTouch(start: v.startLocation, current: v.location, size: size, phase: .began)
@@ -184,7 +185,7 @@ struct LaneView: View {
                 // onChanged が1回も届かないまま離された (指が触れてすぐ離れた短いタップ。メニューを閉じた直後などに起きる) とき。
                 // これまでは session が idle のままで、タップが丸ごと無視されていた (Time range の始点・LASSO のタップ解除が反応しない)。
                 // 編集ツールのときだけ、ここで「始まり → 終わり」を続けて処理する
-                if (session == .idle || touchStart != v.startLocation) && state.laneToolActive {
+                if (session == .idle || touchStart != v.startLocation) && !panBlocked && state.laneToolActive {
                     beginSession(v, size: size)
                 }
                 if session == .tool {
@@ -208,13 +209,17 @@ struct LaneView: View {
         MagnificationGesture()
             .updating($pinchActive) { _, active, _ in active = true }
             .onChanged { scale in
-                if state.laneToolActive { return }
+                if !state.bpmDetectMode && state.laneToolActive { return }
                 // 2 本指のタップ (Undo) のとき、指の間隔がほんの少し揺れただけでズームが動かないように、
                 // 「2 本 / 3 本指で Undo / Redo」がオンのあいだは、5% 以上の変化があるまで、ピンチを始めない
-                if pinchStart == nil && state.twoFingerUndoRedo && abs(scale - 1) < 0.05 { return }
+                if pinchStart == nil && !state.bpmDetectMode && state.twoFingerUndoRedo && abs(scale - 1) < 0.05 { return }
                 state.holdCancel()                      // ピンチは長押しではない
                 if !panBlocked { panBlocked = true }    // ピンチ中は上下スクロールしない
                 if pinchStart == nil {
+                    if state.bpmDetectMode {
+                        state.cancelBPMDetectTouchForPinch()
+                        session = .idle
+                    }
                     pinchStart = state.bpmDetectMode ? state.bpmDetect.visibleSec : state.visibleBeats
                     scrollOrigin = nil
                 }

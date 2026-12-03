@@ -247,7 +247,7 @@ final class EditorState {
     var visibleBeats: Double { viewport.visibleBeats }
     var stripBeats: Double { viewport.stripBeats }
     var stripScrollBeats: Double { viewport.stripScrollBeats }
-    var zoomLabel: String { viewport.zoomLabel }
+    var zoomLabel: String { bpmDetect.active ? bpmDetect.zoomLabel : viewport.zoomLabel }
 
     // ToolState
     var editing: Bool { get { tools.editing } set { tools.editing = newValue } }
@@ -903,8 +903,12 @@ final class EditorState {
         scheduleWarm()
     }
 
-    func zoomIn() { viewport.zoomIn() }
-    func zoomOut() { viewport.zoomOut() }
+    func zoomIn() {
+        if bpmDetect.active { bpmDetect.zoomIn() } else { viewport.zoomIn() }
+    }
+    func zoomOut() {
+        if bpmDetect.active { bpmDetect.zoomOut() } else { viewport.zoomOut() }
+    }
     func pinchZoom(startVisibleBeats: Double, scale: Double) {
         viewport.pinchZoom(startVisibleBeats: startVisibleBeats, scale: scale)
     }

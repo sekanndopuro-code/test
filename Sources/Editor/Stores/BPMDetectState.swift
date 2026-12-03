@@ -38,8 +38,12 @@ final class BPMDetectState {
     var revision: Int = 0
 
     // MARK: ズーム定数
-    static let minVisibleSec: Double = 0.25
+    static let minVisibleSec: Double = 0.05
     static let maxVisibleSec: Double = 20.0
+    static let zoomStops: [Double] = [
+        20.0, 16.0, 12.0, 8.0, 6.0, 4.0, 3.0, 2.0, 1.5, 1.0,
+        0.75, 0.5, 0.35, 0.25, 0.15, 0.10, 0.05
+    ]
 
     // MARK: ドラッグ一時状態（変更通知不要）
     @ObservationIgnored var dragMode: LaneDragMode = .idle
@@ -71,6 +75,29 @@ final class BPMDetectState {
         dragToggleOnTap = false
         moveTargets = []
         widthTargets = []
+    }
+
+    var zoomLabel: String {
+        if visibleSec >= 1.0 {
+            return String(format: "%.1fs", visibleSec)
+        }
+        return String(format: "%.0fms", visibleSec * 1000.0)
+    }
+
+    func zoomIn() {
+        if let next = Self.zoomStops.first(where: { $0 < visibleSec - 1e-4 }) {
+            visibleSec = next
+        } else {
+            visibleSec = Self.minVisibleSec
+        }
+    }
+
+    func zoomOut() {
+        if let prev = Self.zoomStops.last(where: { $0 > visibleSec + 1e-4 }) {
+            visibleSec = prev
+        } else {
+            visibleSec = Self.maxVisibleSec
+        }
     }
 
     func pinchZoom(startVisibleSec: Double, scale: Double) {
