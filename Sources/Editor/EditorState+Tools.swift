@@ -239,6 +239,10 @@ extension EditorState {
     ///   ノーツの無い所に触れたら選択解除 (そのタッチでは配置しない)。何も選択していなければ従来どおり配置。
     /// - Remove / Select range / Slide modify: 従来どおり (laneDrag)
     func laneTouch(start: CGPoint, current: CGPoint, size: CGSize, phase: LanePhase) {
+        if bpmDetect.active {
+            bpmDetectLaneTouch(start: start, current: current, size: size, phase: phase)
+            return
+        }
         let g = geo(size)
 
         if phase == .began {
@@ -603,6 +607,10 @@ extension EditorState {
 
     /// 幅スライダーに指を置いた瞬間。選択中のノーツがあれば、その幅を変える準備をする
     func widthSliderBegan() {
+        if bpmDetect.active {
+            bpmDetectWidthSliderBegan()
+            return
+        }
         widthSliderEnded()                  // 前回が取り消されて終わっていなければ、ここで締める
         if selectedIDs.isEmpty { return }
         if isPlaying {
@@ -616,6 +624,10 @@ extension EditorState {
 
     /// 幅スライダーの値が変わったとき。選択中のノーツがあれば、その幅も同じ値にする
     func widthSliderMoved(_ v: Int) {
+        if bpmDetect.active {
+            bpmDetectWidthSliderMoved(v)
+            return
+        }
         widthUnits = v
         if widthTargets.isEmpty { return }
         // 対象のノーツが入れ替わっていたら (別の指で Undo された等) 中止する
@@ -640,6 +652,10 @@ extension EditorState {
 
     /// 幅スライダーから指を離した瞬間 (何度呼んでも安全)
     func widthSliderEnded() {
+        if bpmDetect.active {
+            bpmDetectWidthSliderEnded()
+            return
+        }
         let pushed = widthUndoPushed
         let targets = widthTargets
         widthTargets = []
@@ -843,7 +859,11 @@ extension EditorState {
     /// 指が 10pt を超えて動いた / 離れた / ピンチが始まったときは `holdCancel` で取り消される (LaneView 側)
     func holdBegan() {
         holdCancel()
-        if selectedIDs.isEmpty { return }
+        if bpmDetect.active {
+            if bpmDetect.selectedIDs.isEmpty { return }
+        } else {
+            if selectedIDs.isEmpty { return }
+        }
         let w = DispatchWorkItem { [weak self] in
             self?.holdWork = nil
             self?.holdFired()
@@ -858,6 +878,12 @@ extension EditorState {
     }
 
     private func holdFired() {
+        if bpmDetect.active {
+            guard !laneToolActive, !bpmDetect.selectedIDs.isEmpty else { return }
+            bpmDetect.selectedIDs = []
+            showToast("選択を解除しました")
+            return
+        }
         // 押している間にツールを選んだ / 選択が無くなったときは何もしない
         guard !laneToolActive, !selectedIDs.isEmpty else { return }
         stashedSelectedIDs.removeAll()
@@ -867,7 +893,10 @@ extension EditorState {
 
     /// レーンで編集ツール(配置/選択/削除など)を使う状態か。false のときは、上下スライドとピンチだけ
     /// (FX 表示のあいだは、見るだけなので、ツールを選んでいても false)
-    var laneToolActive: Bool { editing && tool != .unselected && !fxMode }
+    var laneToolActive: Bool {
+        if bpmDetect.active { return bpmDetect.tool != .unselected }
+        return editing && tool != .unselected && !fxMode
+    }
 
     // MARK: - 追加 / 削除
 

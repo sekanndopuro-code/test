@@ -122,6 +122,7 @@ struct LaneGeo {
     var fx: FXWarp? = nil
     var noteScale: CGFloat = 1.0
     var showNegativeBeats = false
+    var bpmDetectMode = false
 
     var trackL: CGFloat { 25.2 }
     var trackW: CGFloat { max(10, W - 35.4) }
@@ -168,12 +169,13 @@ final class EditorState {
     static let visualStrengthRange = EditorSettings.visualStrengthRange
     static let visualThresholdRange = EditorSettings.visualThresholdRange
 
-    // MARK: 5 つの責務別ストア
+    // MARK: 6 つの責務別ストア
     let document: ChartDocument
     let viewport: ViewportState
     let tools: ToolState
     let overlay: OverlayState
     let settings: EditorSettings
+    let bpmDetect: BPMDetectState
 
     // MARK: 共有リソース・非監視ランタイム状態
     @ObservationIgnored let song: SongPCM?
@@ -205,6 +207,9 @@ final class EditorState {
     private static let playLead = 0.05
 
     // MARK: - ストア転送プロパティ (末端 @Observable プロパティへ直結)
+
+    // BPMDetectState
+    var bpmDetectMode: Bool { bpmDetect.active }
 
     // ChartDocument
     var chart: ChartData { get { document.chart } set { document.chart = newValue } }
@@ -379,6 +384,7 @@ final class EditorState {
         self.tools = ToolState()
         self.overlay = OverlayState()
         self.settings = EditorSettings(defaults: defaults)
+        self.bpmDetect = BPMDetectState()
 
         if let d = self.document.chart.testInt("divide"), Self.divideRange.contains(d) {
             self.viewport.snapDen = d
@@ -549,6 +555,9 @@ final class EditorState {
     func seekDensityRatios() -> [Double] { document.seekDensityRatios() }
 
     func currentSec() -> Double {
+        if bpmDetect.active {
+            return viewport.isPlaying ? playSec(atHost: viewport.frameHost) : bpmDetect.viewSec
+        }
         guard viewport.isPlaying else { return timeMap.sec(atBeat: viewport.viewBeat) }
         return playSec(atHost: viewport.frameHost)
     }
@@ -565,6 +574,14 @@ final class EditorState {
     }
 
     func geo(_ size: CGSize) -> LaneGeo {
+        if bpmDetect.active {
+            let pps = Double(size.height) / max(0.05, bpmDetect.visibleSec)
+            var g = LaneGeo(W: size.width, H: size.height, viewBeat: currentSec(), ppb: pps)
+            g.noteScale = CGFloat(settings.noteHeightScale)
+            g.showNegativeBeats = false
+            g.bpmDetectMode = true
+            return g
+        }
         var g = LaneGeo(W: size.width, H: size.height, viewBeat: currentBeat(), ppb: Double(size.height) / visibleBeats)
         g.noteScale = CGFloat(settings.noteHeightScale)
         g.showNegativeBeats = !settings.clampToSongLength
@@ -705,7 +722,7 @@ final class EditorState {
         routeResyncWork = nil
         resumeAfterRouteResync = false
         overlay.popup = .none
-        let sec = max(0, timeMap.sec(atBeat: viewport.viewBeat))
+        let sec = bpmDetect.active ? max(0, bpmDetect.viewSec) : max(0, timeMap.sec(atBeat: viewport.viewBeat))
         let rate = viewport.playSpeed
         let lead = Self.playLead
         let offSec = Double(document.chart.offsetMs) / 1000.0
@@ -741,7 +758,8 @@ final class EditorState {
             resumeAfterRouteResync = false
         }
         guard viewport.isPlaying else { return }
-        let b = timeMap.beat(atSec: currentSec())
+        let stoppedSec = currentSec()
+        let b = timeMap.beat(atSec: stoppedSec)
         stopFrameLink()
         if viewport.useEngine, let a = engineAudio {
             let q = a.queueStats()
@@ -756,7 +774,11 @@ final class EditorState {
         }
         KeySound.shared.cancelScheduled()
         viewport.isPlaying = false
-        viewport.viewBeat = clampedViewBeat(b)
+        if bpmDetect.active {
+            bpmDetect.viewSec = clampedBPMDetectSec(stoppedSec)
+        } else {
+            viewport.viewBeat = clampedViewBeat(b)
+        }
     }
 
     private func clampedViewBeat(_ b: Double) -> Double {
@@ -790,7 +812,11 @@ final class EditorState {
 
     func seek(fraction f: Double) {
         let sec = min(max(0, f), 1) * totalSec
-        scrollViewBeat(timeMap.beat(atSec: sec))
+        if bpmDetect.active {
+            setBPMDetectViewSec(sec)
+        } else {
+            scrollViewBeat(timeMap.beat(atSec: sec))
+        }
     }
 
     func seekEnd() {
@@ -1217,11 +1243,20 @@ final class EditorState {
         KeySound.shared.volume = Float(settings.noteVolume)
     }
 
+    func markKeySoundsDirty() {
+        keyDirty = true
+    }
+
     private func rebuildKeyTimes() {
-        var out: [Double] = []
-        out.reserveCapacity(document.chart.notes.count)
-        for n in document.chart.notes {
-            out.append(timeMap.sec(atBeat: n.beat.value))
+        var out: [Double]
+        if bpmDetect.active {
+            out = bpmDetectKeySoundTimes()
+        } else {
+            out = []
+            out.reserveCapacity(document.chart.notes.count)
+            for n in document.chart.notes {
+                out.append(timeMap.sec(atBeat: n.beat.value))
+            }
         }
         out.sort()
         var uniq: [Double] = []

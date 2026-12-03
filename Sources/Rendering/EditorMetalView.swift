@@ -379,6 +379,7 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
                 let t = st.tools
                 let ov = st.overlay
                 let s = st.settings
+                let bd = st.bpmDetect
                 _ = vp.viewBeat
                 _ = vp.zoomLevel
                 _ = vp.snapDen
@@ -415,6 +416,13 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
                 _ = s.edgeStrength
                 _ = s.edgeThreshold
                 _ = s.clampToSongLength
+                _ = bd.active
+                _ = bd.viewSec
+                _ = bd.visibleSec
+                _ = bd.tool
+                _ = bd.revision
+                _ = bd.rangeStartSec
+                _ = bd.rangeEndSec
             } onChange: { [weak self] in
                 DispatchQueue.main.async {
                     guard let self = self, self.observingState else { return }
@@ -641,19 +649,23 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
             }
 
             // 3) 縦グリッド線 + 4) 横拍分割線 + 5) BPM + 6) Effect + 7) Time range
-            let fxRangesList: [FXRange] = g.fx.map { LaneRenderer.fxRanges(g, $0, totalSec: st.totalSec) } ?? []
+            let fxRangesList: [FXRange] = (!g.bpmDetectMode ? g.fx.map { LaneRenderer.fxRanges(g, $0, totalSec: st.totalSec) } : nil) ?? []
             appendVLines(into: &bgSolidVerts, g: g, ox: ox, lines: st.gridLines)
-            if g.fx != nil {
-                for r in fxRangesList where r.pxPerBeat >= 1 {
-                    appendHLines(into: &bgSolidVerts, g: g, ox: ox, den: st.snapDen, from: r.lo, to: r.hi, pxPerBeat: r.pxPerBeat, within: true)
-                }
+            if g.bpmDetectMode {
+                appendBPMDetectOverlays(into: &bgSolidVerts, labels: &labels, g: g, ox: ox, state: st)
             } else {
-                appendHLines(into: &bgSolidVerts, g: g, ox: ox, den: st.snapDen, from: g.beatOf(g.H), to: g.beatOf(0), pxPerBeat: g.ppb, within: false)
-            }
-            appendBPM(into: &bgSolidVerts, labels: &labels, g: g, ox: ox, state: st)
-            appendEffects(into: &bgSolidVerts, labels: &labels, g: g, ox: ox, state: st)
-            if g.fx == nil {
-                appendRange(into: &bgSolidVerts, g: g, ox: ox, state: st)
+                if g.fx != nil {
+                    for r in fxRangesList where r.pxPerBeat >= 1 {
+                        appendHLines(into: &bgSolidVerts, g: g, ox: ox, den: st.snapDen, from: r.lo, to: r.hi, pxPerBeat: r.pxPerBeat, within: true)
+                    }
+                } else {
+                    appendHLines(into: &bgSolidVerts, g: g, ox: ox, den: st.snapDen, from: g.beatOf(g.H), to: g.beatOf(0), pxPerBeat: g.ppb, within: false)
+                }
+                appendBPM(into: &bgSolidVerts, labels: &labels, g: g, ox: ox, state: st)
+                appendEffects(into: &bgSolidVerts, labels: &labels, g: g, ox: ox, state: st)
+                if g.fx == nil {
+                    appendRange(into: &bgSolidVerts, g: g, ox: ox, state: st)
+                }
             }
 
             // 背景ソリッド要素 (波形・グリッド・BPM/Effect点線・Range) を一括ドローコール
@@ -672,7 +684,12 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
                 }
             }
             if !clippedNotes || trackScissor != nil {
-                if let fx = g.fx {
+                if g.bpmDetectMode {
+                    drawBPMDetectMarkers(
+                        enc: enc, ctx: ctx, g: g, state: st, ox: ox, slot: slot,
+                        editorUniform: &editorUniform, arena: arena
+                    )
+                } else if let fx = g.fx {
                     drawFXNotes(
                         enc: enc, ctx: ctx, g: g, fx: fx, state: st, ranges: fxRangesList,
                         ox: ox, slot: slot, ortho: &ortho, editorUniform: &editorUniform,
@@ -689,8 +706,10 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
                 enc.setScissorRect(fullScissor)
             }
 
-            // 9) ツールオーバーレイ (通常モードのみ)
-            if g.fx == nil {
+            // 9) ツールオーバーレイ (通常モード / BPM特定モード)
+            if g.bpmDetectMode {
+                appendLasso(into: &fgSolidVerts, ox: ox, state: st)
+            } else if g.fx == nil {
                 appendOrder(into: &fgSolidVerts, labels: &labels, g: g, ox: ox, state: st)
                 drawPluginSprites(enc: enc, ctx: ctx, g: g, ox: ox, state: st, ortho: &ortho)
                 appendSlideModify(into: &fgSolidVerts, g: g, ox: ox, state: st)
@@ -724,11 +743,13 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
                 enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: fgSolidVerts.count)
             }
 
-            // 11) 左端の拍番号 (DigitAtlas で 1 ドローコール)
-            drawBeatNumbers(
-                enc: enc, ctx: ctx, g: g, ox: ox, state: st,
-                fxRanges: fxRangesList, slot: slot, ortho: &ortho, arena: arena
-            )
+            // 11) 左端の拍番号 (DigitAtlas で 1 ドローコール。BPM特定モードでは非表示)
+            if !g.bpmDetectMode {
+                drawBeatNumbers(
+                    enc: enc, ctx: ctx, g: g, ox: ox, state: st,
+                    fxRanges: fxRangesList, slot: slot, ortho: &ortho, arena: arena
+                )
+            }
 
             enc.endEncoding()
             cmdBuf.present(drawable)
@@ -1334,6 +1355,161 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
             Self.appendRect(&verts, x: x0, y: yLo - 1, w: w, h: 2, color: lineCol)
             Self.appendRect(&verts, x: x0, y: yHi - 1, w: w, h: 2, color: lineCol)
         }
+
+        // MARK: - BPM特定モード描画 (仮グリッド・Time range・算出BPMラベル・測定用タップノーツ)
+
+        private func appendBPMDetectOverlays(
+            into verts: inout [SolidVertex],
+            labels: inout [LabelSpec],
+            g: LaneGeo,
+            ox: Float,
+            state: EditorState
+        ) {
+            let x0 = ox + Float(g.trackL)
+            let w = Float(g.trackW)
+            let loSec = g.beatOf(g.H)
+            let hiSec = g.beatOf(0)
+
+            // 1) 左パネルの秒目盛り（1s / 2s / 5s 刻みで視認性確保）
+            let stepSec: Double = g.ppb >= 90 ? 1.0 : (g.ppb >= 40 ? 2.0 : 5.0)
+            let sStart = max(0, Int(floor(loSec / stepSec)))
+            let sEnd = max(sStart, Int(ceil(hiSec / stepSec)))
+            if sEnd - sStart <= 120 {
+                for k in sStart...sEnd {
+                    let s = Double(k) * stepSec
+                    let y = g.py(s)
+                    if y < -10 || y > g.H + 10 { continue }
+                    labels.append(LabelSpec(
+                        text: String(format: "%ds", Int(s.rounded())),
+                        x: CGFloat(ox) + g.trackL - 3,
+                        y: y - 5,
+                        align: .trailing,
+                        fontSize: 9.5,
+                        monospaced: true,
+                        bold: false,
+                        colorRGBA: 0xFFFFFFB8
+                    ))
+                }
+            }
+
+            let calc = state.bpmDetect.computed()
+            let activeSeg = state.bpmDetectActiveSegment()
+
+            // 2) 仮グリッド（仮クリック ON 時）
+            if state.bpmDetect.previewClick {
+                let targetSegs: [BPMDetectSegment] = activeSeg.map { [$0] } ?? calc.segments
+                let gridCol = RGBA8(r: 80, g: 245, b: 190, a: 155)
+                for seg in targetSegs {
+                    let times = seg.previewBeatTimes(clampedTo: max(0.0, loSec)...max(0.0, hiSec))
+                    for t in times {
+                        let y = Float(g.py(t))
+                        if y < -2 || y > Float(g.H) + 2 { continue }
+                        Self.appendRect(&verts, x: x0, y: y - 0.75, w: w, h: 1.5, color: gridCol)
+                    }
+                }
+            }
+
+            // 3) 測定マーカーのタイミング基準線とラベル (アンカー Beat / 区間BPM)
+            for (idx, m) in calc.ordered.enumerated() {
+                let y = Float(g.py(m.timeSec))
+                if y >= -20 && y <= Float(g.H) + 20 {
+                    let isSel = state.bpmDetect.selectedIDs.contains(m.id)
+                    let lineCol: RGBA8
+                    if idx == 0 {
+                        lineCol = RGBA8(r: 255, g: 215, b: 64, a: 190) // 1ノーツ目 (既存BPM基準) は金色
+                    } else if isSel {
+                        lineCol = RGBA8(r: 255, g: 110, b: 110, a: 170)
+                    } else {
+                        lineCol = RGBA8(r: 120, g: 225, b: 255, a: 110)
+                    }
+                    Self.appendRect(&verts, x: x0, y: y - 0.75, w: w, h: 1.5, color: lineCol)
+
+                    if let b = calc.beatsByID[m.id] {
+                        let prefix = idx == 0 ? "★" : ""
+                        labels.append(LabelSpec(
+                            text: "\(prefix)\(b.label)",
+                            x: CGFloat(x0) + 4,
+                            y: CGFloat(y) - 14,
+                            align: .leading,
+                            fontSize: 10.5,
+                            monospaced: true,
+                            bold: idx == 0,
+                            colorRGBA: idx == 0 ? 0xFFD740F0 : 0xD8F8FFE0
+                        ))
+                    }
+                }
+            }
+
+            // 4) 各区間の中点に算出BPMラベルを表示
+            for seg in calc.segments {
+                guard let bpm = seg.bpm else { continue }
+                let midSec = (seg.fromMs + seg.toMs) * 0.0005
+                let y = g.py(midSec)
+                if y < -16 || y > g.H + 16 { continue }
+                let isActive = (activeSeg?.toID == seg.toID)
+                labels.append(LabelSpec(
+                    text: String(format: "%.3f BPM (%@拍)", bpm, seg.spanText),
+                    x: CGFloat(x0 + w) - 6,
+                    y: y - 6,
+                    align: .trailing,
+                    fontSize: isActive ? 11.5 : 10.0,
+                    monospaced: true,
+                    bold: isActive,
+                    colorRGBA: isActive ? 0x64FFDAF5 : 0xFFFFFFB8
+                ))
+            }
+
+            // 5) BPM特定モード用の Time range ハイライト
+            if let s0 = state.bpmDetect.rangeStartSec {
+                let s1 = state.bpmDetect.rangeEndSec ?? s0
+                let yLo = Float(g.py(s0))
+                let yHi = Float(g.py(s1))
+                Self.appendRect(&verts, x: x0, y: min(yLo, yHi), w: w, h: max(2, abs(yLo - yHi)), color: RGBA8(r: 255, g: 149, b: 0, a: 36))
+                let lineCol = RGBA8(r: 255, g: 149, b: 0, a: 230)
+                Self.appendRect(&verts, x: x0, y: yLo - 1, w: w, h: 2, color: lineCol)
+                Self.appendRect(&verts, x: x0, y: yHi - 1, w: w, h: 2, color: lineCol)
+            }
+        }
+
+        private func drawBPMDetectMarkers(
+            enc: MTLRenderCommandEncoder,
+            ctx: MetalContext,
+            g: LaneGeo,
+            state: EditorState,
+            ox: Float,
+            slot: Int,
+            editorUniform: inout EditorUniforms,
+            arena: MetalFrameArena
+        ) {
+            let markers = state.bpmDetect.markers
+            guard !markers.isEmpty else { return }
+
+            let barMarginSec = g.ppb > 0 ? Double(LaneRenderer.barTopReach(scale: g.noteScale) + 24.0) / g.ppb : 0.25
+            let loSec = g.beatOf(g.H) - barMarginSec
+            let hiSec = g.beatOf(0) + barMarginSec
+
+            var instances: [NoteInstance] = []
+            instances.reserveCapacity(markers.count)
+            for m in markers {
+                let s = m.timeSec
+                if s < loSec || s > hiSec { continue }
+                let split = SplitBeat.split(s)
+                let isSel = state.bpmDetect.selectedIDs.contains(m.id)
+                instances.append(NoteInstance(
+                    xNorm: Float(m.x) / 255.0,
+                    wNorm: Float(m.w) / 255.0,
+                    beatInt: split.int,
+                    beatFrac: split.frac,
+                    flags: isSel ? 1 : 0
+                ))
+            }
+            guard !instances.isEmpty, let slice = arena.write(instances, slot: slot) else { return }
+            enc.setRenderPipelineState(ctx.tapInstancePipeline)
+            enc.setVertexBytes(&editorUniform, length: MemoryLayout<EditorUniforms>.stride, index: 1)
+            enc.setVertexBuffer(slice.buffer, offset: slice.offset, index: 0)
+            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: instances.count)
+        }
+
 
         // MARK: - Order / プラグインスプライト / SlideModify / SlideDraft / Lasso / FX HUD
 

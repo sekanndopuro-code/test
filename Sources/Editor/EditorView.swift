@@ -105,8 +105,13 @@ struct LaneView: View {
                 // EDIT を開いている間は、どのツール (未選択 / LASSO / Remove なども) でも常に出す。
                 // LASSO などで選んだノーツの幅を、その場で変えられるようにするため
                 .overlay(alignment: .bottom) {
-                    if state.editing {
+                    if state.editing || state.bpmDetectMode {
                         widthBar
+                    }
+                }
+                .overlay(alignment: .top) {
+                    if state.bpmDetectMode {
+                        BPMDetectOverlay(state: state)
                     }
                 }
         }
@@ -149,12 +154,19 @@ struct LaneView: View {
                     if panBlocked { return }
                     if scrollOrigin == nil {
                         if state.isPlaying { state.pause() }
-                        scrollOrigin = state.viewBeat
+                        scrollOrigin = state.bpmDetectMode ? state.bpmDetect.viewSec : state.viewBeat
                     }
-                    let ppb = Double(size.height) / state.visibleBeats
-                    // 触れただけ (まだ動かしていない) では位置を動かさない: スナップで触れた瞬間に飛ばないように
-                    if let o = scrollOrigin, v.translation.height != 0 {
-                        state.scrollViewBeat(o + Double(v.translation.height) / ppb)
+                    if state.bpmDetectMode {
+                        let pps = Double(size.height) / max(0.05, state.bpmDetect.visibleSec)
+                        if let o = scrollOrigin, v.translation.height != 0 {
+                            state.setBPMDetectViewSec(o + Double(v.translation.height) / pps)
+                        }
+                    } else {
+                        let ppb = Double(size.height) / state.visibleBeats
+                        // 触れただけ (まだ動かしていない) では位置を動かさない: スナップで触れた瞬間に飛ばないように
+                        if let o = scrollOrigin, v.translation.height != 0 {
+                            state.scrollViewBeat(o + Double(v.translation.height) / ppb)
+                        }
                     }
                 case .idle:
                     break
@@ -203,11 +215,15 @@ struct LaneView: View {
                 state.holdCancel()                      // ピンチは長押しではない
                 if !panBlocked { panBlocked = true }    // ピンチ中は上下スクロールしない
                 if pinchStart == nil {
-                    pinchStart = state.visibleBeats
+                    pinchStart = state.bpmDetectMode ? state.bpmDetect.visibleSec : state.visibleBeats
                     scrollOrigin = nil
                 }
                 if let s0 = pinchStart {
-                    state.pinchZoom(startVisibleBeats: s0, scale: Double(scale))
+                    if state.bpmDetectMode {
+                        state.bpmDetect.pinchZoom(startVisibleSec: s0, scale: Double(scale))
+                    } else {
+                        state.pinchZoom(startVisibleBeats: s0, scale: Double(scale))
+                    }
                 }
             }
             .onEnded { _ in
@@ -830,10 +846,10 @@ struct RightPanel: View {
     }
 
     static func moreCenterY(forHeight height: CGFloat, compact: Bool = false, iconScale: CGFloat = 1,
-                            hideUndoRedo: Bool = false, edgeMargin: CGFloat? = nil) -> CGFloat {
-        let p = pitch(forHeight: height, editing: true, compact: compact, iconScale: iconScale,
+                            hideUndoRedo: Bool = false, edgeMargin: CGFloat? = nil, bpmDetect: Bool = false) -> CGFloat {
+        let p = pitch(forHeight: height, editing: !bpmDetect, compact: compact, iconScale: iconScale,
                       hideUndoRedo: hideUndoRedo, edgeMargin: edgeMargin)
-        return edgeInset(compact: compact, edgeMargin: edgeMargin) + p * 7.5
+        return edgeInset(compact: compact, edgeMargin: edgeMargin) + p * (bpmDetect ? 3.5 : 7.5)
     }
 
     static func reviewCenterY(forHeight height: CGFloat, compact: Bool = false, iconScale: CGFloat = 1,
@@ -854,7 +870,10 @@ struct RightPanel: View {
                                    hideUndoRedo: hideUR, edgeMargin: margin)
             VStack(spacing: 0) {
                 ZStack(alignment: .top) {
-                    if state.editing {
+                    if state.bpmDetectMode {
+                        bpmDetectButtons(pitch: pitch)
+                            .transition(.panelSwap)
+                    } else if state.editing {
                         editButtons(pitch: pitch)
                             .transition(.panelSwap)
                     } else if state.metaOpen {
@@ -865,6 +884,7 @@ struct RightPanel: View {
                             .transition(.panelSwap)
                     }
                 }
+                .animation(.easeInOut(duration: 0.2), value: state.bpmDetectMode)
                 .animation(.easeInOut(duration: 0.2), value: state.editing)
                 .animation(.easeInOut(duration: 0.2), value: state.metaOpen)
                 Spacer(minLength: 0)
@@ -881,6 +901,7 @@ struct RightPanel: View {
             .padding(.vertical, Self.edgeInset(compact: compact, edgeMargin: margin))
             .overlay(alignment: .topLeading) {
                 labelColumn(pitch: pitch, compact: compact, edgeMargin: margin)
+                    .animation(.easeInOut(duration: 0.2), value: state.bpmDetectMode)
                     .animation(.easeInOut(duration: 0.2), value: state.editing)
                     .animation(.easeInOut(duration: 0.2), value: state.metaOpen)
             }
@@ -905,6 +926,9 @@ struct RightPanel: View {
         .onChange(of: state.metaOpen) { _, open in
             restartLabelTimer(open)
         }
+        .onChange(of: state.bpmDetectMode) { _, active in
+            restartLabelTimer(active)
+        }
     }
 
     private var editLabels: [String] {
@@ -913,13 +937,15 @@ struct RightPanel: View {
         return state.twoFingerUndoRedo ? labels : labels + ["Undo / Redo"]
     }
 
-    private var metaLabels: [String] { ["Back", "Information", "More", "Review", "Quit"] }
+    private var metaLabels: [String] { ["Back", "Information", "More", "Review", "BPM detect", "Quit"] }
+    private var bpmDetectLabels: [String] { ["Back", "Note", "Remove", "More", "Setting"] }
 
     @ViewBuilder
     private func labelColumn(pitch: CGFloat, compact: Bool, edgeMargin: CGFloat) -> some View {
-        if state.editing || state.metaOpen {
+        if state.bpmDetectMode || state.editing || state.metaOpen {
+            let activeLabels = state.bpmDetectMode ? bpmDetectLabels : (state.editing ? editLabels : metaLabels)
             VStack(alignment: .trailing, spacing: 0) {
-                ForEach(Array((state.editing ? editLabels : metaLabels).enumerated()), id: \.offset) { entry in
+                ForEach(Array(activeLabels.enumerated()), id: \.offset) { entry in
                     PanelEditLabel(text: entry.element)
                         .frame(height: pitch)
                 }
@@ -993,8 +1019,39 @@ struct RightPanel: View {
                 state.popup = state.popup == .review ? .none : .review
             }
             .frame(height: pitch)
+            PanelButton(glyph: "♩", icon: { BPMDetectIcon(color: $0) }) {
+                state.enterBPMDetectMode()
+            }
+            .frame(height: pitch)
             PanelButton(glyph: "⏻", icon: { PowerIcon(color: $0) }) {
                 state.quitEditor()
+            }
+            .frame(height: pitch)
+        }
+    }
+
+    private func bpmDetectButtons(pitch: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            PanelButton(glyph: "←", icon: { PanelIconView(kind: .back, color: $0) }) {
+                state.leaveBPMDetectMode()
+            }
+            .frame(height: pitch)
+            PanelButton(glyph: "▬", active: state.bpmDetect.tool == .note, icon: { PanelIconView(kind: .note, color: $0) }) {
+                state.toggleBPMDetectTool(.note)
+            }
+            .frame(height: pitch)
+            PanelButton(glyph: "✕", active: state.bpmDetect.tool == .remove, icon: { PanelIconView(kind: .remove, color: $0) }) {
+                state.bpmDetectRemoveButtonTapped()
+            }
+            .frame(height: pitch)
+            PanelButton(glyph: "•••",
+                        active: state.popup == .more || state.bpmDetect.tool == .selectRange || state.bpmDetect.tool == .lasso,
+                        icon: { PanelIconView(kind: .more, color: $0) }) {
+                state.popup = state.popup == .more ? .none : .more
+            }
+            .frame(height: pitch)
+            PanelButton(glyph: "⚙︎", icon: { PanelIconView(kind: .setting, color: $0) }) {
+                state.openSidePanel(.setting)
             }
             .frame(height: pitch)
         }
@@ -1468,7 +1525,8 @@ private struct PopupOverlay: View {
             base = listHeight(EditorState.divides.count + 1)
             room = screenHeight - RightPanel.popupBottomInset - 4
         case .more:
-            base = Self.moreRowHeight * CGFloat(Self.moreRowCount) + Self.morePad * 2
+            let rows = state.bpmDetectMode ? 3 : Self.moreRowCount
+            base = Self.moreRowHeight * CGFloat(rows) + Self.morePad * 2
             room = screenHeight - 8
         case .review:
             base = Self.reviewRowHeight * CGFloat(Self.reviewRowCount) + Self.reviewPad * 2 + 1
@@ -1480,14 +1538,16 @@ private struct PopupOverlay: View {
     }
 
     private func moreMenuTop(height: CGFloat, scale: CGFloat = 1) -> CGFloat {
+        let isBPM = state.bpmDetectMode
         let hideUR = state.twoFingerUndoRedo
         let iconScale = RightPanel.effectiveIconScale(requested: state.rightPanelWidth / RightPanel.width,
-                                                      forHeight: height, editing: true, compact: layout.isCompact,
+                                                      forHeight: height, editing: !isBPM, compact: layout.isCompact,
                                                       hideUndoRedo: hideUR, edgeMargin: layout.edgeMargin)
         let centerY = RightPanel.moreCenterY(forHeight: height, compact: layout.isCompact, iconScale: iconScale,
-                                             hideUndoRedo: hideUR, edgeMargin: layout.edgeMargin)
-        let top = centerY - Self.moreTopAboveButton
-        let menuHeight = (Self.moreRowHeight * CGFloat(Self.moreRowCount) + Self.morePad * 2) * scale
+                                             hideUndoRedo: hideUR, edgeMargin: layout.edgeMargin, bpmDetect: isBPM)
+        let rows = isBPM ? 3 : Self.moreRowCount
+        let menuHeight = (Self.moreRowHeight * CGFloat(rows) + Self.morePad * 2) * scale
+        let top = isBPM ? (centerY - menuHeight / 2) : (centerY - Self.moreTopAboveButton)
         return max(4, min(top, height - menuHeight - 4))
     }
 
@@ -1551,6 +1611,23 @@ private struct PopupOverlay: View {
 
     private var moreList: some View {
         VStack(spacing: 0) {
+            if state.bpmDetectMode {
+                moreItem("Time range", icon: .timeRange, active: state.bpmDetect.tool == .selectRange) {
+                    state.popup = .none
+                    state.beginBPMDetectSelectRange()
+                }
+                moreItem("Lasso", icon: .lasso, active: state.bpmDetect.tool == .lasso) {
+                    state.popup = .none
+                    state.toggleBPMDetectTool(.lasso)
+                    if state.bpmDetect.tool == .lasso {
+                        state.showToast("指でなぞって囲んだ測定ノーツを選択に追加します (タップで解除)")
+                    }
+                }
+                moreItem("Grid settings", icon: .grid) {
+                    state.popup = .none
+                    state.showGridDialog = true
+                }
+            } else {
             moreItem("Copy", icon: .copy, dim: state.selectedIDs.isEmpty) { state.popup = .none; state.copySelection() }
             moreItem("Paste", icon: .paste, dim: state.clip.isEmpty) { state.popup = .none; state.paste() }
             moreItem("Time range", icon: .timeRange, active: state.tool == .selectRange) {
@@ -1579,6 +1656,7 @@ private struct PopupOverlay: View {
             }
             moreItem("Slide to Wipe", icon: .slideToWipe) { state.popup = .none; state.slideToWipe() }
             moreItem("Wipe to Slide", icon: .wipeToSlide) { state.popup = .none; state.wipeToSlide() }
+            }
         }
         .padding(.vertical, Self.morePad)
         .frame(width: Self.moreWidth, alignment: .leading)

@@ -274,6 +274,12 @@ final class AudioVisualCache {
 extension LaneRenderer {
     /// 画面に見えている範囲を、「時刻 → 高さ」が一直線の区間に分ける
     static func visualSegments(_ g: LaneGeo, _ state: EditorState) -> [VisualSegment] {
+        if g.bpmDetectMode {
+            let tLo = g.beatOf(g.H)
+            let tHi = g.beatOf(0)
+            guard tHi > tLo else { return [] }
+            return [VisualSegment(t0: tLo, t1: tHi, y0: Double(g.H), y1: 0)]
+        }
         let H = Double(g.H)
         guard let f = g.fx else {
             let bLo = g.beatOf(g.H)

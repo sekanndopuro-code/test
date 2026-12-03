@@ -402,7 +402,22 @@ private struct BPMWindowContent: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            SideTitle(text: "BPM list", keyboardUp: compact)
+            ZStack(alignment: .trailing) {
+                SideTitle(text: "BPM list", keyboardUp: compact)
+                Button {
+                    state.enterBPMDetectMode()
+                } label: {
+                    BPMDetectIcon(color: Color.laneCyan, compact: true)
+                        .padding(5)
+                        .background(Color.white.opacity(0.10))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.laneCyan.opacity(0.45), lineWidth: 0.8))
+                        .cornerRadius(6)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("BPM特定モード")
+                .padding(.trailing, 2)
+                .padding(.top, compact ? 4 : 10)
+            }
 
             ScrollView {
                 VStack(spacing: 0) {

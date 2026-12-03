@@ -108,3 +108,39 @@ struct ReviewSegOverlapIcon: View {
         .frame(width: 32, height: 32)
     }
 }
+
+/// BPM特定モード: メトロノーム (台形の本体 + 底線 + 斜めの振り子針)。他のMETAアイコンと同じ線幅4pt・角丸で統一
+struct BPMDetectIcon: View {
+    let color: Color
+    var compact: Bool = false
+
+    var body: some View {
+        Canvas { ctx, size in
+            let cx = size.width / 2
+            let cy = size.height / 2
+            let scale: CGFloat = compact ? 0.58 : 1.0
+            let lw: CGFloat = compact ? 2.4 : 3.8
+            var bodyPath = Path()
+            bodyPath.move(to: CGPoint(x: cx - 7 * scale, y: cy - 14 * scale))
+            bodyPath.addLine(to: CGPoint(x: cx + 7 * scale, y: cy - 14 * scale))
+            bodyPath.addLine(to: CGPoint(x: cx + 14 * scale, y: cy + 14 * scale))
+            bodyPath.addLine(to: CGPoint(x: cx - 14 * scale, y: cy + 14 * scale))
+            bodyPath.closeSubpath()
+            ctx.stroke(bodyPath, with: .color(color), style: StrokeStyle(lineWidth: lw, lineCap: .round, lineJoin: .round))
+
+            var arm = Path()
+            arm.move(to: CGPoint(x: cx, y: cy + 9 * scale))
+            arm.addLine(to: CGPoint(x: cx + 10.5 * scale, y: cy - 9 * scale))
+            ctx.stroke(arm, with: .color(color), style: StrokeStyle(lineWidth: lw * 0.85, lineCap: .round))
+
+            let weight = Path(ellipseIn: CGRect(
+                x: cx + 4.5 * scale - 2.6 * scale,
+                y: cy - 0.5 * scale - 2.6 * scale,
+                width: 5.2 * scale,
+                height: 5.2 * scale
+            ))
+            ctx.fill(weight, with: .color(color))
+        }
+        .frame(width: compact ? 24 : 42, height: compact ? 22 : 36)
+    }
+}
