@@ -316,9 +316,18 @@ extension EditorState {
 /// iPad ではポップオーバーの基準 (sourceView) が無いとクラッシュするので、右ボタン列の More のあたりを基準にしている
 enum MCZSharer {
     /// panelWidth: 右ボタン列の今の幅 (設計 pt。UI調整モードで広げられる)。ポップオーバーの矢印を、列の真ん中に向けるのに使う
-    static func present(url: URL, panelWidth: CGFloat = RightPanel.width) {
+    static func present(url: URL, panelWidth: CGFloat = RightPanel.width, deleteTempFileOnCompletion: Bool = true) {
         guard let top = topViewController() else { return }
         let vc = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        if deleteTempFileOnCompletion {
+            vc.completionWithItemsHandler = { _, _, _, _ in
+                let tmp = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().path
+                let path = url.resolvingSymlinksInPath().path
+                if path.hasPrefix(tmp + "/") {
+                    try? FileManager.default.removeItem(at: url)
+                }
+            }
+        }
         if let pop = vc.popoverPresentationController {
             let b = top.view.bounds
             pop.sourceView = top.view

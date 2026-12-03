@@ -58,8 +58,11 @@ struct ZipReader {
         let lowest = max(0, n - 22 - 65535)
         while i >= lowest {
             if Self.u32(d, i) == 0x06054b50 {
-                eocd = i
-                break
+                let commentLen = Self.u16(d, i + 20)
+                if i + 22 + commentLen == n {
+                    eocd = i
+                    break
+                }
             }
             i -= 1
         }

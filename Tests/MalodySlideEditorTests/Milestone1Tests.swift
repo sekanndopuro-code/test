@@ -16,9 +16,9 @@ final class Milestone1BundleAndAssetTests: XCTestCase {
                 XCTAssertGreaterThan(img.height, 0)
             }
         }
-        // 色付き数字 (score 青 / acc 赤) も生成できること
-        XCTAssertNotNil(skin.number(0, color: 0x6ECAEE))
-        XCTAssertNotNil(skin.number(10, color: 0xC24954))
+        // 数字グリフ (GPU 着色用の白 PNG) が読み込めること
+        XCTAssertNotNil(skin.image("num0"))
+        XCTAssertNotNil(skin.image("num10"))
 
         // メモリ警告相当のキャッシュクリア後も再読込できること
         skin.clearCache()

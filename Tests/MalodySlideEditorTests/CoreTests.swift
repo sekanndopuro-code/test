@@ -469,4 +469,24 @@ final class SlideCoreTests: XCTestCase {
         XCTAssertEqual(localOnly.state, .localOnly)
         XCTAssertFalse(localOnly.conflict)
     }
+
+    // MARK: - M-6: ZipReader EOCD コメント長整合チェック
+
+    func testZipReaderIgnoresFakeEOCDSignatureInComment() throws {
+        var writer = ZipWriter()
+        let payload = Data("hello eocd".utf8)
+        writer.add(name: "test.txt", data: payload)
+        var archive = writer.finish()
+
+        // EOCD の末尾 2 バイト (commentLen) を書き換え、コメント内に偽の EOCD シグネチャ (0x06054b50) を仕込む
+        let fakeComment = Data([0x50, 0x4b, 0x05, 0x06, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF])
+        let commentLenOffset = archive.count - 2
+        archive[commentLenOffset] = UInt8(fakeComment.count & 0xFF)
+        archive[commentLenOffset + 1] = UInt8((fakeComment.count >> 8) & 0xFF)
+        archive.append(fakeComment)
+
+        let reader = try ZipReader(data: archive)
+        XCTAssertEqual(reader.entries.count, 1)
+        XCTAssertEqual(try reader.extract(reader.entries[0]), payload)
+    }
 }

@@ -57,9 +57,24 @@ enum MediaStaging {
     static func cleanupAll() {
         let fm = FileManager.default
         let dir = directory
-        guard let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { return }
+        if let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+            for item in items {
+                try? fm.removeItem(at: item)
+            }
+        }
+        cleanupTempExports()
+    }
+
+    /// 前回共有時に `temporaryDirectory` に残留した `.mcz` や退避 `_backup.mc` を掃除する
+    static func cleanupTempExports() {
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory
+        guard let items = try? fm.contentsOfDirectory(at: tmp, includingPropertiesForKeys: nil) else { return }
         for item in items {
-            try? fm.removeItem(at: item)
+            let name = item.lastPathComponent.lowercased()
+            if name.hasSuffix(".mcz") || name.hasSuffix("_backup.mc") {
+                try? fm.removeItem(at: item)
+            }
         }
     }
 }

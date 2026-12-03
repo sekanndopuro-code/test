@@ -278,7 +278,7 @@ final class Milestone2Tests: XCTestCase {
     // MARK: - 5. EditorLayoutMetrics Pure Function Tests
 
     func testEditorLayoutMetricsAcrossDevices() {
-        // iPad Air 4 (1180 x 820)
+        // iPad (ホームボタンあり / 安全領域 0)
         let ipad = EditorLayoutMetrics.make(
             screenSize: CGSize(width: 1180, height: 820),
             safeAreaInsets: EdgeInsets(),
@@ -291,6 +291,16 @@ final class Milestone2Tests: XCTestCase {
         XCTAssertNil(ipad.notchBand)
         XCTAssertEqual(ipad.cornerRadius, 0)
         XCTAssertEqual(ipad.edgeMargin, 0)
+
+        // モダン iPad (ホームバーあり: side == 0, bottom == 20 -> 55pt ではなく 18pt)
+        let modernPad = EditorLayoutMetrics.make(
+            screenSize: CGSize(width: 1180, height: 820),
+            safeAreaInsets: EdgeInsets(top: 0, leading: 0, bottom: 20, trailing: 0),
+            previewDevice: .off,
+            idiom: .pad
+        )
+        XCTAssertEqual(modernPad.cornerRadius, EditorLayoutMetrics.padCornerRadius, accuracy: 1e-6)
+        XCTAssertEqual(modernPad.edgeMargin, 0.46 * 18, accuracy: 1e-4)
 
         // iPhone 16 Pro (874 x 402, Dynamic Island inset 62pt)
         let iphone16Pro = EditorLayoutMetrics.make(
@@ -375,5 +385,62 @@ final class Milestone2Tests: XCTestCase {
         _ = sm.touchBegan(id: 1, location: CGPoint(x: 100, y: 100), timestamp: 3.00)
         _ = sm.touchBegan(id: 2, location: CGPoint(x: 200, y: 100), timestamp: 3.02)
         XCTAssertTrue(sm.touchesEnded(ids: [1, 2], timestamp: 3.85, cancelled: false).isEmpty)
+    }
+
+    // MARK: - 7. Medium Fixes Tests (M-2 Ear Clipping, M-4 Log Cap, M-7 Undo Memory Trim)
+
+    func testConcavePolygonEarClippingMatchesPointInPolygon() {
+        // U 字型の凹多角形 (重心が多角形の外に出る代表例)
+        let uShape: [CGPoint] = [
+            CGPoint(x: 0, y: 0),
+            CGPoint(x: 100, y: 0),
+            CGPoint(x: 100, y: 100),
+            CGPoint(x: 75, y: 100),
+            CGPoint(x: 75, y: 25),
+            CGPoint(x: 25, y: 25),
+            CGPoint(x: 25, y: 100),
+            CGPoint(x: 0, y: 100)
+        ]
+        let tris = EditorPolygonTriangulator.triangulate(uShape)
+        XCTAssertEqual(tris.count, uShape.count - 2)
+
+        var totalArea: CGFloat = 0
+        for (a, b, c) in tris {
+            let area = abs((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)) * 0.5
+            totalArea += area
+            let centroid = CGPoint(x: (a.x + b.x + c.x) / 3, y: (a.y + b.y + c.y) / 3)
+            XCTAssertTrue(EditorState.pointInPolygon(centroid, uShape),
+                          "分割された三角形の重心 \(centroid) が凹多角形の内部にあること")
+        }
+        // U 字の面積 = 100*100 - 50*75 = 6250
+        XCTAssertEqual(totalArea, 6250, accuracy: 1e-3)
+    }
+
+    func testUndoHistoryTrimForMemoryWarning() {
+        var hist = UndoHistory<Int>(maxCount: 20, maxBytes: 10_000, minCount: 3)
+        for i in 1...10 {
+            hist.push(i, estimatedBytes: 100)
+        }
+        _ = hist.undo(current: 11, currentBytes: 100)
+        _ = hist.undo(current: 10, currentBytes: 100)
+        XCTAssertEqual(hist.undoCount, 8)
+        XCTAssertEqual(hist.redoCount, 2)
+
+        hist.trimForMemoryWarning()
+        XCTAssertEqual(hist.redoCount, 0)
+        XCTAssertEqual(hist.redoBytes, 0)
+        XCTAssertEqual(hist.undoCount, 3)
+        XCTAssertEqual(hist.undoBytes, 300)
+    }
+
+    func testPluginBridgeLogCapPreventsUnboundedGrowth() {
+        let bridge = PluginBridge(state: nil, pluginName: "test", assetDir: nil)
+        let chunk = String(repeating: "A", count: 10_000)
+        for _ in 0..<10 {
+            bridge.appendLog(chunk)
+        }
+        let log = bridge.takeLog()
+        XCTAssertTrue(log.hasPrefix("[ログが長すぎるため先頭を省略しました]\n"))
+        XCTAssertLessThanOrEqual(log.count, PluginBridge.maxLogChars + 64)
     }
 }
