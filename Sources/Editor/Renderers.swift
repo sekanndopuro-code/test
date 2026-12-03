@@ -184,10 +184,11 @@ enum StripRenderer {
         let k = W / UIAdjust.stripWidthDefault
         let faceRect = CGRect(x: 0, y: faceTop, width: faceW, height: max(1, H - faceTop - faceBottomInset))
         c.fill(Path(faceRect), with: .color(faceColor))
-        let beats = state.stripBeats
+        let isBPMDetect = state.bpmDetectMode
+        let beats = isBPMDetect ? max(0.05, state.bpmDetect.visibleSec) : state.stripBeats
         let ppb = Double(H) / beats
         let center = H * 0.5
-        let vb = state.currentBeat()
+        let vb = isBPMDetect ? state.currentSec() : state.currentBeat()
         func y(_ b: Double) -> CGFloat { center - CGFloat((b - vb) * ppb) }
 
         // 目盛りと番号は、帯の本体からはみ出さないように切り取る
@@ -196,8 +197,17 @@ enum StripRenderer {
 
         let b0 = vb - Double(center) / ppb
         let b1 = vb + Double(H - center) / ppb
-        var d = max(1, state.snapDen)
-        while d > 1 && ppb / Double(d) < 6 { d = d / smallestPrime(d) }
+        var d: Int
+        if isBPMDetect {
+            // 実時間 (秒) 軸: ズームに応じて 10分割(0.1s) / 4分割(0.25s) / 2分割(0.5s) / 1s を自動選択
+            if ppb >= 120 { d = 10 }
+            else if ppb >= 50 { d = 4 }
+            else if ppb >= 24 { d = 2 }
+            else { d = 1 }
+        } else {
+            d = max(1, state.snapDen)
+            while d > 1 && ppb / Double(d) < 6 { d = d / smallestPrime(d) }
+        }
         let s0 = b0 * Double(d)
         let s1 = b1 * Double(d)
         let validRange = s0.isFinite && s1.isFinite && abs(s0) < 1e15 && abs(s1) < 1e15

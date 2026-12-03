@@ -570,7 +570,8 @@ final class EditorState {
     }
 
     func currentBeat() -> Double {
-        viewport.isPlaying ? timeMap.beat(atSec: currentSec()) : viewport.viewBeat
+        if bpmDetect.active { return timeMap.beat(atSec: currentSec()) }
+        return viewport.isPlaying ? timeMap.beat(atSec: currentSec()) : viewport.viewBeat
     }
 
     func geo(_ size: CGSize) -> LaneGeo {

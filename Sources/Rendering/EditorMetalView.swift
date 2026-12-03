@@ -1673,7 +1673,8 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
 
         private func appendLasso(into verts: inout [SolidVertex], ox: Float, state: EditorState) {
             let pts = state.lassoPoints
-            guard state.tool == .lasso, pts.count >= 2 else { return }
+            let isLasso = state.bpmDetectMode ? (state.bpmDetect.tool == .lasso) : (state.tool == .lasso)
+            guard isLasso, pts.count >= 2 else { return }
             // うす白の塗り (3 点以上: 三角形分割)
             if pts.count >= 3 {
                 let fillCol = RGBA8(r: 255, g: 255, b: 255, a: 26)
