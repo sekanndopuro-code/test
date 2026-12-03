@@ -91,7 +91,11 @@ extension EditorState {
 
     /// 2 本目の指が (タップの条件に合う早さで) 触れた。レーンが、1 本目の指の操作 (置く・選択を変える) を取り消せるように印を付ける
     func multiFingerSecondFingerLanded() {
-        if multiFingerTapEnabled { multiFingerTouchActive = true }
+        holdCancel()
+        if multiFingerTapEnabled {
+            multiFingerTouchActive = true
+            _ = cancelLaneTouchForMultiFinger()
+        }
     }
 
     /// 全部の指が離れて、2 本 / 3 本指のタップと分かった。2 本 = Undo、3 本 = Redo

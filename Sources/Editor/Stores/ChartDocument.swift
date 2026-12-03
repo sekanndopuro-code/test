@@ -80,6 +80,10 @@ final class ChartDocument {
     @ObservationIgnored var songDuration: Double = 0
     /// 曲の長さクランプ設定の参照 (EditorSettings.clampToSongLength)
     @ObservationIgnored var clampToSongLengthProvider: () -> Bool = { true }
+    /// スナップショット保存時の選択ノーツ ID を問い合わせるクロージャ
+    @ObservationIgnored var selectedIDsProvider: () -> Set<NoteID> = { [] }
+    /// 直前の undo()/redo() で復元されたスナップショットに記録されていた選択 ID
+    @ObservationIgnored private(set) var lastRestoredSelectedIDs: Set<NoteID> = []
     /// 譜面変更確定時に EditorState へ通知 (選択掃除・キー音ダーティ・先読み予約等)
     @ObservationIgnored var onChartDidChange: (() -> Void)?
     /// 外部変更により保存を止めたときに EditorState へ通知 (トースト表示等)
@@ -202,7 +206,12 @@ final class ChartDocument {
     // MARK: - Undo / Redo
 
     private func makeCurrentSnapshot() -> ChartSnapshot {
-        ChartSnapshot(notes: chart.notes, times: chart.times, effects: chart.effects)
+        ChartSnapshot(
+            notes: chart.notes,
+            times: chart.times,
+            effects: chart.effects,
+            selectedIDs: selectedIDsProvider()
+        )
     }
 
     func pushUndo() {
@@ -225,9 +234,11 @@ final class ChartDocument {
         chart.notes = s.notes
         chart.times = s.times
         chart.effects = s.effects
+        lastRestoredSelectedIDs = s.selectedIDs
         undoCount = history.undoCount
         redoCount = history.redoCount
         commitChartChange()
+        lastRestoredSelectedIDs = []
         return true
     }
 
@@ -238,9 +249,11 @@ final class ChartDocument {
         chart.notes = s.notes
         chart.times = s.times
         chart.effects = s.effects
+        lastRestoredSelectedIDs = s.selectedIDs
         undoCount = history.undoCount
         redoCount = history.redoCount
         commitChartChange()
+        lastRestoredSelectedIDs = []
         return true
     }
 

@@ -777,6 +777,61 @@ final class Milestone4Tests: XCTestCase {
         state.laneTouch(start: emptyPt, current: emptyPt, size: size, phase: .began)
         state.laneTouch(start: emptyPt, current: emptyPt, size: size, phase: .ended)
         XCTAssertTrue(state.selectedIDs.isEmpty, "単指の空きスペースタップでは選択解除されること")
+
+        // 4) 選択後にレーン外 or 高速2本指タップ (dragMode == .idle) で Undo しても
+        //    前回の selectionBeforeLaneTouch ([]) に巻き戻されて選択解除されないこと
+        state.laneTouch(start: n1Pt, current: n1Pt, size: size, phase: .began)
+        state.laneTouch(start: n1Pt, current: n1Pt, size: size, phase: .ended)
+        XCTAssertEqual(state.selectedIDs, [n1.id], "単指タップで n1 を選択できること")
+        state.multiFingerSequenceBegan()
+        state.multiFingerSecondFingerLanded()
+        state.multiFingerTapped(fingers: 2)
+        XCTAssertEqual(state.selectedIDs, [n1.id], "dragMode == .idle の 2 本指 Undo で過去の selectionBeforeLaneTouch に上書きされないこと")
+    }
+
+    func testUndoRedoRestoresSelectionAfterDeleteAndConversions() {
+        // 1) 選択削除 → Undo で削除前の選択ノーツが復帰すること
+        let a = Note(beat: Beat(1, 0, 1), x: 64, w: 48)
+        let b = Note(beat: Beat(2, 0, 1), x: 160, w: 48)
+        let state = makeEditorState(notes: [a, b])
+        state.editing = true
+        state.tool = .note
+        state.selectedIDs = [a.id, b.id]
+
+        XCTAssertTrue(state.removeSelected())
+        XCTAssertTrue(state.chart.notes.isEmpty)
+        XCTAssertTrue(state.selectedIDs.isEmpty)
+
+        state.undo()
+        XCTAssertEqual(Set(state.chart.notes.map(\.id)), [a.id, b.id])
+        XCTAssertEqual(state.selectedIDs, [a.id, b.id], "選択削除の Undo で元の選択が復帰すること")
+
+        state.redo()
+        XCTAssertTrue(state.chart.notes.isEmpty)
+        XCTAssertTrue(state.selectedIDs.isEmpty)
+
+        state.undo()
+        XCTAssertEqual(state.selectedIDs, [a.id, b.id], "Redo 後の再 Undo でも選択が復帰すること")
+
+        // 2) Slide → Wipe 変換の Undo / Redo で選択が維持されること
+        let slide = Note(beat: Beat(3, 0, 1), x: 80, w: 48, segs: [Seg(beat: Beat(1, 0, 1), x: 40)])
+        let convState = makeEditorState(notes: [slide])
+        convState.editing = true
+        convState.tool = .note
+        convState.selectedIDs = [slide.id]
+
+        convState.slideToWipe()
+        let wipeIDs = Set(convState.chart.notes.map(\.id))
+        XCTAssertEqual(wipeIDs.count, 2)
+        XCTAssertEqual(convState.selectedIDs, wipeIDs)
+
+        convState.undo()
+        XCTAssertEqual(convState.chart.notes.map(\.id), [slide.id])
+        XCTAssertEqual(convState.selectedIDs, [slide.id], "Slide→Wipe の Undo で元のスライド選択が復帰すること")
+
+        convState.redo()
+        XCTAssertEqual(Set(convState.chart.notes.map(\.id)), wipeIDs)
+        XCTAssertEqual(convState.selectedIDs, wipeIDs, "Slide→Wipe の Redo で変換後 Wipe 選択が復帰すること")
     }
 
     func testAddSegmentToolInsertionAndHeadPromotion() {

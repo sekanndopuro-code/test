@@ -303,13 +303,18 @@ extension EditorState {
         switch dragMode {
         case .moving, .segDrag, .plugin:
             return false
+        case .idle:
+            // アクティブなレーンタッチが無いときは、過去の古い selectionBeforeLaneTouch で
+            // 現在の選択を上書きしてしまわないよう何もしない
+            selectionBeforeLaneTouch = nil
+            return true
         case .lasso:
             lassoPoints = []
-        case .idle, .place, .ignore, .pendingMove, .pendingDeselect, .legacy:
+        case .place, .ignore, .pendingMove, .pendingDeselect, .legacy:
             break
         }
-        if selectedIDs != selectionBeforeLaneTouch {
-            selectedIDs = selectionBeforeLaneTouch
+        if let before = selectionBeforeLaneTouch, selectedIDs != before {
+            selectedIDs = before
             pruneSelection(preserveInStash: true)
         }
         resetDragState()
@@ -321,6 +326,7 @@ extension EditorState {
         dragMoved = false
         dragTouchedID = nil
         dragToggleOnTap = false
+        selectionBeforeLaneTouch = nil
         moveTargets = []
     }
 

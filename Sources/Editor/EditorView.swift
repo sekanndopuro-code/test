@@ -163,7 +163,6 @@ struct LaneView: View {
             .onEnded { v in
                 state.holdCancel()
                 if state.multiFingerConsumed {
-                    _ = state.cancelLaneTouchForMultiFinger()
                     session = .idle
                     touchStart = nil
                     scrollOrigin = nil

@@ -267,7 +267,7 @@ final class EditorState {
     var multiFingerTouchActive: Bool { get { tools.multiFingerTouchActive } set { tools.multiFingerTouchActive = newValue } }
     var multiFingerConsumed: Bool { get { tools.multiFingerConsumed } set { tools.multiFingerConsumed = newValue } }
     var stashedSelectedIDs: Set<NoteID> { get { tools.stashedSelectedIDs } set { tools.stashedSelectedIDs = newValue } }
-    var selectionBeforeLaneTouch: Set<NoteID> { get { tools.selectionBeforeLaneTouch } set { tools.selectionBeforeLaneTouch = newValue } }
+    var selectionBeforeLaneTouch: Set<NoteID>? { get { tools.selectionBeforeLaneTouch } set { tools.selectionBeforeLaneTouch = newValue } }
     var moveTargets: [(index: Int, orig: Note)] { get { tools.moveTargets } set { tools.moveTargets = newValue } }
     var moveAnchorBeat: Beat { get { tools.moveAnchorBeat } set { tools.moveAnchorBeat = newValue } }
     var moveMinBeat: Beat { get { tools.moveMinBeat } set { tools.moveMinBeat = newValue } }
@@ -424,9 +424,13 @@ final class EditorState {
         document.clampToSongLengthProvider = { [weak self] in
             self?.settings.clampToSongLength ?? true
         }
+        document.selectedIDsProvider = { [weak self] in
+            self?.tools.selectedIDs ?? []
+        }
         document.onChartDidChange = { [weak self] in
             guard let self = self else { return }
-            self.pruneSelection(preserveInStash: self.isApplyingUndoRedo)
+            let snapSel = self.isApplyingUndoRedo ? self.document.lastRestoredSelectedIDs : []
+            self.pruneSelection(preserveInStash: self.isApplyingUndoRedo, snapshotSelectedIDs: snapSel)
             self.keyDirty = true
             self.scheduleWarm()
         }
@@ -939,14 +943,20 @@ final class EditorState {
         document.commitChartChange()
     }
 
-    func pruneSelection(preserveInStash: Bool = false) {
+    func pruneSelection(preserveInStash: Bool = false, snapshotSelectedIDs: Set<NoteID> = []) {
         if let id = tools.modifySlideID, indexOfNote(id: id) == nil { tools.modifySlideID = nil }
         if let j = tools.modifySegIndex {
             if let i = modifySlideIndex, j < document.chart.notes[i].segs.count {} else { tools.modifySegIndex = nil }
         }
+        var existingCache: Set<NoteID>? = nil
+        func existingIDs() -> Set<NoteID> {
+            if let e = existingCache { return e }
+            let e = Set(document.chart.notes.map(\.id))
+            existingCache = e
+            return e
+        }
         if preserveInStash && !tools.stashedSelectedIDs.isEmpty {
-            let existing = Set(document.chart.notes.map(\.id))
-            let restored = tools.stashedSelectedIDs.intersection(existing)
+            let restored = tools.stashedSelectedIDs.intersection(existingIDs())
             if !restored.isEmpty {
                 tools.selectedIDs.formUnion(restored)
                 tools.stashedSelectedIDs.subtract(restored)
@@ -954,13 +964,21 @@ final class EditorState {
         } else if !preserveInStash && !tools.stashedSelectedIDs.isEmpty {
             tools.stashedSelectedIDs.removeAll()
         }
-        if tools.selectedIDs.isEmpty && tools.orderIDs.isEmpty { return }
         if !tools.selectedIDs.isEmpty, let alive = aliveSubset(of: tools.selectedIDs) {
             if preserveInStash {
                 let missing = tools.selectedIDs.subtracting(alive)
                 tools.stashedSelectedIDs.formUnion(missing)
             }
             tools.selectedIDs = alive
+        }
+        // 削除・変換 (Slide↔Wipe)・ペースト等を Undo/Redo した結果、現在の選択が空になった場合は
+        // スナップショットに記録されていた選択ノーツ (復元後の盤面に存在するもの) を復帰させる
+        if preserveInStash && tools.selectedIDs.isEmpty && !snapshotSelectedIDs.isEmpty {
+            let restored = snapshotSelectedIDs.intersection(existingIDs())
+            if !restored.isEmpty {
+                tools.selectedIDs = restored
+                tools.stashedSelectedIDs.subtract(restored)
+            }
         }
         if !tools.orderIDs.isEmpty, let alive = aliveSubset(of: Set(tools.orderIDs)) {
             tools.orderIDs = tools.orderIDs.filter { alive.contains($0) }
