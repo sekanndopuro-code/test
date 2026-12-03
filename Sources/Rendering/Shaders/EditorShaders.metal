@@ -148,6 +148,14 @@ vertex TapOut tapInstanceVertex(
 ) {
     NoteInstance inst = instances[iid];
     TapOut out;
+    if ((inst.flags & 8u) != 0u) {
+        out.position = float4(-2.0, -2.0, 0.0, 1.0);
+        out.localPos = float2(0.0);
+        out.halfSize = float2(0.0);
+        out.pixelScale = u.pixelScale;
+        out.flags = inst.flags;
+        return out;
+    }
     float tapHalfH0 = 11.5 * 0.5;
     float tapHalfH = tapHalfH0 * u.noteScale;
     float yMid;
@@ -243,6 +251,15 @@ vertex WipeOut wipeInstanceVertex(
 ) {
     NoteInstance inst = instances[iid];
     WipeOut out;
+    if ((inst.flags & 8u) != 0u) {
+        out.position = float4(-2.0, -2.0, 0.0, 1.0);
+        out.localPos = float2(0.0);
+        out.halfSize = float2(0.0);
+        out.noteScale = u.noteScale;
+        out.pixelScale = u.pixelScale;
+        out.flags = inst.flags;
+        return out;
+    }
     float wipeHalfH0 = 6.0;
     float h = wipeHalfH0 * u.noteScale;
     float yMid;

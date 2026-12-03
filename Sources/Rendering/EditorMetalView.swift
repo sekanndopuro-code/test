@@ -737,61 +737,95 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
             editorUniform: inout EditorUniforms,
             arena: MetalFrameArena
         ) {
+            let isDragging = (state.dragMode == .moving || state.dragMode == .segDrag)
             geometryCache.sync(
                 notes: state.chart.notes,
                 notesRevision: state.chart.notesRevision,
-                selectedIDs: state.selectedIDs
+                selectedIDs: state.selectedIDs,
+                isDragging: isDragging
             )
 
             let loBeat = g.beatOf(g.H) - 0.1
             let hiBeat = g.beatOf(0) + 0.1
+            let barMarginBeat = g.ppb > 0 ? Double(LaneRenderer.barTopReach(scale: g.noteScale) + 24.0) / g.ppb : 0.5
+            let barLo = g.beatOf(g.H) - barMarginBeat
+            let barHi = g.beatOf(0) + barMarginBeat
 
-            // 1) スライドリボン (Beat 空間 GPU バッファ + チャンクカリング)
-            if let rBuf = geometryCache.ribbonBuffer, !geometryCache.ribbonChunks.isEmpty {
+            // 1) スライドリボン (静的層チャンクカリング → 選択/ドラッグ動的オーバーレイ層)
+            let hasStaticRibbon = (geometryCache.ribbonBuffer != nil && !geometryCache.ribbonChunks.isEmpty)
+            let hasOverlayRibbon = !geometryCache.overlayRibbonVerts.isEmpty
+            if hasStaticRibbon || hasOverlayRibbon {
                 enc.setRenderPipelineState(ctx.beatRibbonPipeline)
-                enc.setVertexBuffer(rBuf, offset: 0, index: 0)
                 enc.setVertexBytes(&editorUniform, length: MemoryLayout<EditorUniforms>.stride, index: 1)
 
-                // 連続する可視チャンクを結合してドローコール数を最小化
-                var runStart = -1
-                var runCount = 0
-                for chunk in geometryCache.ribbonChunks {
-                    if chunk.maxBeat >= loBeat && chunk.minBeat <= hiBeat {
-                        if runStart < 0 {
-                            runStart = chunk.vertexOffset
-                            runCount = chunk.vertexCount
-                        } else if runStart + runCount == chunk.vertexOffset {
-                            runCount += chunk.vertexCount
-                        } else {
+                if let rBuf = geometryCache.ribbonBuffer, !geometryCache.ribbonChunks.isEmpty {
+                    enc.setVertexBuffer(rBuf, offset: 0, index: 0)
+                    // 連続する可視チャンクを結合してドローコール数を最小化
+                    var runStart = -1
+                    var runCount = 0
+                    for chunk in geometryCache.ribbonChunks {
+                        if chunk.maxBeat >= loBeat && chunk.minBeat <= hiBeat {
+                            if runStart < 0 {
+                                runStart = chunk.vertexOffset
+                                runCount = chunk.vertexCount
+                            } else if runStart + runCount == chunk.vertexOffset {
+                                runCount += chunk.vertexCount
+                            } else {
+                                enc.drawPrimitives(type: .triangle, vertexStart: runStart, vertexCount: runCount)
+                                runStart = chunk.vertexOffset
+                                runCount = chunk.vertexCount
+                            }
+                        } else if runStart >= 0 {
                             enc.drawPrimitives(type: .triangle, vertexStart: runStart, vertexCount: runCount)
-                            runStart = chunk.vertexOffset
-                            runCount = chunk.vertexCount
+                            runStart = -1
+                            runCount = 0
                         }
-                    } else if runStart >= 0 {
+                    }
+                    if runStart >= 0 && runCount > 0 {
                         enc.drawPrimitives(type: .triangle, vertexStart: runStart, vertexCount: runCount)
-                        runStart = -1
-                        runCount = 0
                     }
                 }
-                if runStart >= 0 && runCount > 0 {
-                    enc.drawPrimitives(type: .triangle, vertexStart: runStart, vertexCount: runCount)
+
+                if hasOverlayRibbon, let slice = arena.write(geometryCache.overlayRibbonVerts, slot: slot) {
+                    enc.setVertexBuffer(slice.buffer, offset: slice.offset, index: 0)
+                    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: geometryCache.overlayRibbonVerts.count)
                 }
             }
 
-            // 2) タップ (Instanced SDF, 1 ドローコール)
-            if let tBuf = geometryCache.tapBuffer, geometryCache.tapCount > 0 {
+            // 2) タップ (静的層: 拍順二分探索カリング → 動的オーバーレイ層)
+            let tapRange = geometryCache.visibleTapRange(loBeat: barLo, hiBeat: barHi)
+            let hasStaticTap = (geometryCache.tapBuffer != nil && !tapRange.isEmpty)
+            let hasOverlayTap = !geometryCache.overlayTaps.isEmpty
+            if hasStaticTap || hasOverlayTap {
                 enc.setRenderPipelineState(ctx.tapInstancePipeline)
-                enc.setVertexBuffer(tBuf, offset: 0, index: 0)
                 enc.setVertexBytes(&editorUniform, length: MemoryLayout<EditorUniforms>.stride, index: 1)
-                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: geometryCache.tapCount)
+                if let tBuf = geometryCache.tapBuffer, !tapRange.isEmpty {
+                    let byteOffset = tapRange.lowerBound * MemoryLayout<NoteInstance>.stride
+                    enc.setVertexBuffer(tBuf, offset: byteOffset, index: 0)
+                    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: tapRange.count)
+                }
+                if hasOverlayTap, let slice = arena.write(geometryCache.overlayTaps, slot: slot) {
+                    enc.setVertexBuffer(slice.buffer, offset: slice.offset, index: 0)
+                    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: geometryCache.overlayTaps.count)
+                }
             }
 
-            // 3) ウィップ (Instanced SDF, 1 ドローコール)
-            if let wBuf = geometryCache.wipeBuffer, geometryCache.wipeCount > 0 {
+            // 3) ウィップ (静的層: 拍順二分探索カリング → 動的オーバーレイ層)
+            let wipeRange = geometryCache.visibleWipeRange(loBeat: barLo, hiBeat: barHi)
+            let hasStaticWipe = (geometryCache.wipeBuffer != nil && !wipeRange.isEmpty)
+            let hasOverlayWipe = !geometryCache.overlayWipes.isEmpty
+            if hasStaticWipe || hasOverlayWipe {
                 enc.setRenderPipelineState(ctx.wipeInstancePipeline)
-                enc.setVertexBuffer(wBuf, offset: 0, index: 0)
                 enc.setVertexBytes(&editorUniform, length: MemoryLayout<EditorUniforms>.stride, index: 1)
-                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: geometryCache.wipeCount)
+                if let wBuf = geometryCache.wipeBuffer, !wipeRange.isEmpty {
+                    let byteOffset = wipeRange.lowerBound * MemoryLayout<NoteInstance>.stride
+                    enc.setVertexBuffer(wBuf, offset: byteOffset, index: 0)
+                    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: wipeRange.count)
+                }
+                if hasOverlayWipe, let slice = arena.write(geometryCache.overlayWipes, slot: slot) {
+                    enc.setVertexBuffer(slice.buffer, offset: slice.offset, index: 0)
+                    enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: geometryCache.overlayWipes.count)
+                }
             }
 
             // 4) スライドの点 (可視チャンクのみ 3pt 格子間引きして 1〜2 ドローコール)
@@ -807,6 +841,7 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
                 collectDots(
                     dots: geometryCache.normalDots,
                     chunks: geometryCache.normalDotChunks,
+                    hiddenFlags: geometryCache.dotHidden,
                     loBeat: dotLo,
                     hiBeat: dotHi,
                     g: g,
@@ -814,9 +849,21 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
                     r: r,
                     into: &normalDotVerts
                 )
+                if !geometryCache.overlayNormalDots.isEmpty {
+                    collectDotList(
+                        dots: geometryCache.overlayNormalDots,
+                        loBeat: dotLo,
+                        hiBeat: dotHi,
+                        g: g,
+                        ox: ox,
+                        r: r,
+                        into: &normalDotVerts
+                    )
+                }
                 collectDots(
                     dots: geometryCache.selectedDots,
                     chunks: geometryCache.selectedDotChunks,
+                    hiddenFlags: nil,
                     loBeat: dotLo,
                     hiBeat: dotHi,
                     g: g,
@@ -846,6 +893,7 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
         private func collectDots(
             dots: [ChartGeometryCache.DotPoint],
             chunks: [ChartGeometryCache.DotChunk],
+            hiddenFlags: [Bool]?,
             loBeat: Double,
             hiBeat: Double,
             g: LaneGeo,
@@ -853,8 +901,8 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
             r: Float,
             into out: inout [TexturedVertex]
         ) {
-            guard !chunks.isEmpty else { return }
             seenDotCells.removeAll(keepingCapacity: true)
+            guard !chunks.isEmpty else { return }
             let hLim = Float(g.H) + 24.0
             let trackL = Float(g.trackL)
             let trackW = Float(g.trackW)
@@ -863,6 +911,7 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
                 if ch.maxBeat < loBeat || ch.minBeat > hiBeat { continue }
                 let end = ch.startIndex + ch.count
                 for idx in ch.startIndex..<end {
+                    if let hidden = hiddenFlags, idx < hidden.count, hidden[idx] { continue }
                     let d = dots[idx]
                     if d.beat < loBeat || d.beat > hiBeat { continue }
                     let py = Float(g.py(d.beat))
@@ -879,6 +928,38 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
                         tint: .white
                     )
                 }
+            }
+        }
+
+        private func collectDotList(
+            dots: [ChartGeometryCache.DotPoint],
+            loBeat: Double,
+            hiBeat: Double,
+            g: LaneGeo,
+            ox: Float,
+            r: Float,
+            into out: inout [TexturedVertex]
+        ) {
+            guard !dots.isEmpty else { return }
+            let hLim = Float(g.H) + 24.0
+            let trackL = Float(g.trackL)
+            let trackW = Float(g.trackW)
+            let inv255 = trackW / 255.0
+            for d in dots {
+                if d.beat < loBeat || d.beat > hiBeat { continue }
+                let py = Float(g.py(d.beat))
+                if py < -24.0 || py > hLim { continue }
+                let px = ox + trackL + d.xNorm * inv255
+                let gx = Int(floor(px / 3.0))
+                let gy = Int(floor(py / 3.0))
+                if !seenDotCells.insert(gx &* 4096 &+ gy).inserted { continue }
+                Self.appendTexturedQuad(
+                    &out,
+                    x0: px - r, y0: py - r,
+                    x1: px + r, y1: py + r,
+                    u0: 0, v0: 0, u1: 1, v1: 1,
+                    tint: .white
+                )
             }
         }
 

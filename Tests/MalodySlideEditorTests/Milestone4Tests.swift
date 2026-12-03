@@ -233,19 +233,32 @@ final class Milestone4Tests: XCTestCase {
         XCTAssertFalse(rebuiltSame)
         XCTAssertEqual(cache.buildCount, 1)
 
-        // 選択変更時のみ再構築
+        // 選択変更時は静的層を再構築せず (buildCount == 1 のまま)、オーバーレイ層のみ差分更新
         let rebuiltSel = cache.sync(notes: notes, notesRevision: 1, selectedIDs: [slide.id])
         XCTAssertTrue(rebuiltSel)
-        XCTAssertEqual(cache.buildCount, 2)
+        XCTAssertEqual(cache.buildCount, 1)
+        XCTAssertEqual(cache.overlayBuildCount, 1)
         XCTAssertEqual(cache.selectedDots.count, 1) // 選択スライドの始点のみ赤
-        XCTAssertEqual(cache.normalDots.count, 5000)
+        XCTAssertEqual(cache.overlayNormalDots.count, 5000)
+        XCTAssertEqual(cache.dotHidden.filter { $0 }.count, 5001)
 
-        // 編集 (notesRevision 変更) 時のみ再構築
+        // ドラッグ中 (isDragging == true で notesRevision 変化) も静的層を再構築せずオーバーレイのみ更新
+        notes[0].x = 140
+        let rebuiltDrag = cache.sync(notes: notes, notesRevision: 2, selectedIDs: [slide.id], isDragging: true)
+        XCTAssertTrue(rebuiltDrag)
+        XCTAssertEqual(cache.buildCount, 1)
+        XCTAssertEqual(cache.overlayBuildCount, 2)
+
+        // 編集 (ノーツ追加やドラッグ確定) で静的層を再構築 + タップ/ウィップ拍範囲カリング確認
         notes.append(Note(beat: Beat(30, 0, 4), x: 100, w: 30, segs: []))
-        let rebuiltEdit = cache.sync(notes: notes, notesRevision: 2, selectedIDs: [slide.id])
+        let rebuiltEdit = cache.sync(notes: notes, notesRevision: 3, selectedIDs: [slide.id])
         XCTAssertTrue(rebuiltEdit)
-        XCTAssertEqual(cache.buildCount, 3)
+        XCTAssertEqual(cache.buildCount, 2)
         XCTAssertEqual(cache.tapCount, 2)
+        XCTAssertEqual(cache.visibleTapRange(loBeat: 8, hiBeat: 12).count, 1)
+        XCTAssertEqual(cache.visibleTapRange(loBeat: 25, hiBeat: 35).count, 1)
+        XCTAssertEqual(cache.visibleWipeRange(loBeat: 18, hiBeat: 22).count, 1)
+        XCTAssertEqual(cache.visibleWipeRange(loBeat: 0, hiBeat: 5).count, 0)
     }
 
     // MARK: - 5. ゼロアロケーション当たり判定 (台形・noteScale・単調二分探索・Lasso)
