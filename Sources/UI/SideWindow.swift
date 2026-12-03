@@ -442,7 +442,8 @@ private struct BPMWindowContent: View {
                 }
                 HStack(spacing: style.buttonRowSpacing) {
                     SideButton(title: "Add") {
-                        if let b = Beat.parse(beatText), let v = Double(bpmText) {
+                        let text = bpmText.normalizedForNumberInput
+                        if let b = Beat.parse(beatText), let v = Double(text), v.isFinite {
                             state.addOrReplaceBPM(beat: b, bpm: v)
                             if let added = state.chart.times.first(where: { $0.beat == b }) {
                                 selectedID = added.id
@@ -454,10 +455,10 @@ private struct BPMWindowContent: View {
                     SideButton(title: "Remove") {
                         if let sid = selectedID, let idx = state.chart.times.firstIndex(where: { $0.id == sid }) {
                             state.removeBPM(at: idx)
+                            selectedID = state.chart.times.first?.id
                         } else {
-                            state.removeBPM(at: 0)
+                            state.showToast("消す BPM を一覧から選んでください")
                         }
-                        selectedID = state.chart.times.first?.id
                     }
                 }
                 .padding(.top, compact ? 0 : style.buttonTopExtra)

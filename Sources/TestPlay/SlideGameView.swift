@@ -309,7 +309,7 @@ final class GameView: UIView, MTKViewDelegate {
         observers.removeAll()
     }
 
-    private func uptime() -> Double { ProcessInfo.processInfo.systemUptime }
+    private func uptime() -> Double { MonotonicClock.now() }
 
     /// 譜面時刻 tc から(音も含めて)再生を始める。最初・コンティニュー・リトライ共通。
     private func begin(at tc: Double) {
@@ -498,7 +498,7 @@ final class GameView: UIView, MTKViewDelegate {
                 lastAudioClockRevision = rev
                 clearScheduledKeySounds(futureOnly: true)
                 autoKeyCursor = engine.head
-                autoKeyMinStartMs = Int((a.renderChartTime(atRenderHost: CACurrentMediaTime()) * 1000.0).rounded())
+                autoKeyMinStartMs = Int((a.renderChartTime(atRenderHost: MonotonicClock.now()) * 1000.0).rounded())
             }
         }
         let tJudge = chartTime(at: now) * 1000
@@ -509,7 +509,7 @@ final class GameView: UIView, MTKViewDelegate {
         curTViewMs = tView
         curNowMs = effectiveJudge
 
-        let mediaNow = CACurrentMediaTime()
+        let mediaNow = MonotonicClock.now()
         if session.autoPlay {
             scheduleAutoKeySounds(now: mediaNow)
         } else {
@@ -540,7 +540,7 @@ final class GameView: UIView, MTKViewDelegate {
         for tc in touches {
             engine.touchBegan(id: ObjectIdentifier(tc).hashValue, x: Float(tc.location(in: self).x), now: judgeMs(tc))
         }
-        updateWipeKeySounds(now: CACurrentMediaTime())
+        updateWipeKeySounds(now: MonotonicClock.now())
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -548,7 +548,7 @@ final class GameView: UIView, MTKViewDelegate {
         for tc in touches {
             engine.touchMoved(id: ObjectIdentifier(tc).hashValue, x: Float(tc.location(in: self).x), now: judgeMs(tc))
         }
-        updateWipeKeySounds(now: CACurrentMediaTime())
+        updateWipeKeySounds(now: MonotonicClock.now())
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -557,7 +557,7 @@ final class GameView: UIView, MTKViewDelegate {
             engine.touchEnded(id: ObjectIdentifier(tc).hashValue, x: Float(tc.location(in: self).x), now: judgeMs(tc))
         }
         if running {
-            updateWipeKeySounds(now: CACurrentMediaTime())
+            updateWipeKeySounds(now: MonotonicClock.now())
         }
     }
 

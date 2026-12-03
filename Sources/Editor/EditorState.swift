@@ -399,7 +399,7 @@ final class EditorState {
                 guard let self = self else { return }
                 if self.isPlaying { self.pause() }
                 self.settings.flushPendingSaves()
-                self.saveNow()
+                self.document.flushForBackground()
             },
             NotificationCenter.default.addObserver(
                 forName: UIApplication.didBecomeActiveNotification,
@@ -647,7 +647,7 @@ final class EditorState {
 
     private func onFrame(_ link: CADisplayLink) {
         guard viewport.isPlaying else { return }
-        let now = CACurrentMediaTime()
+        let now = MonotonicClock.now()
         viewport.frameHost = link.targetTimestamp
         if viewport.useEngine, let a = engineAudio {
             a.refreshAnchor()
@@ -706,10 +706,10 @@ final class EditorState {
             viewport.playInfo = ""
         }
         viewport.startSec = sec
-        viewport.startWall = CACurrentMediaTime() + lead
+        viewport.startWall = MonotonicClock.now() + lead
         viewport.rateNow = rate
         keyDone = sec - 0.000001
-        viewport.frameHost = CACurrentMediaTime()
+        viewport.frameHost = MonotonicClock.now()
         viewport.isPlaying = true
         startFrameLink()
     }
@@ -966,7 +966,7 @@ final class EditorState {
 
     func scheduleSave() { document.scheduleSave() }
     func saveInBackground() { document.saveInBackground() }
-    func saveNow() { document.saveNow() }
+    func saveNow(force: Bool = false) { document.saveNow(force: force) }
 
     private func noteDiskConflict() {
         if !document.diskConflict {
@@ -1008,19 +1008,22 @@ final class EditorState {
 
     func resolveConflictLoadDisk() {
         document.backupEditorCopy()
-        guard let d = try? Data(contentsOf: document.mcURL) else {
-            showToast("ファイルを読み込めませんでした")
-            return
-        }
-        if reloadFromDisk(data: d) {
-            showToast("読み込みました。エディタ側の内容は \(ChartDocument.copyName(document.mcName, "editor")) に残してあります", seconds: 4)
+        document.readExternalChartDataAsync { [weak self] data in
+            guard let self = self else { return }
+            guard let d = data else {
+                self.showToast("ファイルを読み込めませんでした")
+                return
+            }
+            if self.reloadFromDisk(data: d) {
+                self.showToast("読み込みました。エディタ側の内容は \(ChartDocument.copyName(self.document.mcName, "editor")) に残してあります", seconds: 4)
+            }
         }
     }
 
     func resolveConflictOverwrite() {
         document.diskConflict = false
         document.backupMalodyCopyAndAcceptCurrentDisk()
-        saveNow()
+        saveNow(force: true)
         if document.saveState == .saved {
             showToast("上書きしました。上書き前の内容は \(ChartDocument.copyName(document.mcName, "malody")) に残してあります", seconds: 4)
         }

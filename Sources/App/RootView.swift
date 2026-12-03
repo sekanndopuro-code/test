@@ -332,7 +332,7 @@ struct RootView: View {
                 if let url = pickMC {
                     let ok = url.startAccessingSecurityScopedResource()
                     do {
-                        _ = try Data(contentsOf: url, options: .mappedIfSafe)
+                        _ = try ChartDocument.coordinatedRead(from: url, options: .mappedIfSafe)
                         out.mc = (url, ok, url.lastPathComponent)
                     } catch {
                         if ok { url.stopAccessingSecurityScopedResource() }

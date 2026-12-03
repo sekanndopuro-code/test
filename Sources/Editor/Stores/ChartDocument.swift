@@ -353,8 +353,9 @@ final class ChartDocument {
         }
     }
 
-    func saveNow() {
+    func saveNow(force: Bool = false) {
         saveWork?.cancel()
+        if !force && !saveState.hasUnsavedChanges { return }
         saveGeneration += 1
         let snapshot = chart
         let name = mcName
@@ -365,13 +366,59 @@ final class ChartDocument {
         if r.conflict { onConflictDetected?() }
     }
 
-    /// 外部変更チェックを保存キュー上で実行する
+    /// バックグラウンド／非アクティブ移行時のフラッシュ。
+    /// 未保存変更があるとき (`.pending`) のみ `beginBackgroundTask` 付きで非同期保存し、
+    /// 無変更ファイルへの不要な上書きとメインスレッドの同期ブロックを防ぐ。
+    func flushForBackground() {
+        saveWork?.cancel()
+        guard saveState == .pending else { return }
+        saveGeneration += 1
+        let gen = saveGeneration
+        let snapshot = chart
+        let name = mcName
+        let url = mcURL
+        let base = baseline
+
+        var bgTaskID: UIBackgroundTaskIdentifier = .invalid
+        let finishTask = {
+            if bgTaskID != .invalid {
+                let id = bgTaskID
+                bgTaskID = .invalid
+                UIApplication.shared.endBackgroundTask(id)
+            }
+        }
+        bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "MalodyChartSave") {
+            finishTask()
+        }
+
+        Self.saveQueue.async { [weak self] in
+            let r = Self.writeChart(snapshot, name: name, url: url, baseline: base)
+            DispatchQueue.main.async {
+                defer { finishTask() }
+                guard let self = self else { return }
+                guard self.saveGeneration == gen else { return }
+                if r.conflict { self.onConflictDetected?() }
+                self.saveState = r.state
+            }
+        }
+    }
+
+    /// 外部変更チェックを保存キュー上で実行する (NSFileCoordinator 経由)
     func checkExternalChange(onChanged: @escaping (Data) -> Void) {
         let url = mcURL
         let base = baseline
         Self.saveQueue.async {
-            guard let now = try? Data(contentsOf: url), base.hasConflict(with: now) else { return }
+            guard let now = try? Self.coordinatedRead(from: url), base.hasConflict(with: now) else { return }
             DispatchQueue.main.async { onChanged(now) }
+        }
+    }
+
+    /// 外部ファイルを保存キュー上で NSFileCoordinator 経由読み込みする (競合解決用)
+    func readExternalChartDataAsync(completion: @escaping (Data?) -> Void) {
+        let url = mcURL
+        Self.saveQueue.async {
+            let data = try? Self.coordinatedRead(from: url)
+            DispatchQueue.main.async { completion(data) }
         }
     }
 
@@ -398,7 +445,7 @@ final class ChartDocument {
         let name = mcName
         let base = baseline
         Self.saveQueue.sync {
-            if let d = try? Data(contentsOf: url) {
+            if let d = try? Self.coordinatedRead(from: url) {
                 try? d.write(to: Self.appFolder().appendingPathComponent(Self.copyName(name, "malody")), options: .atomic)
                 base.set(data: d)
             }
@@ -465,6 +512,39 @@ final class ChartDocument {
         }
     }
 
+    /// Open-in-Place の外部ファイルや iCloud Drive と競合しないよう `NSFileCoordinator` 経由で読み込む。
+    /// デッドロック防止のため、必ずメインスレッド以外 (`saveQueue` や `Task.detached`) から呼ぶこと。
+    static func coordinatedRead(from url: URL, options: Data.ReadingOptions = []) throws -> Data {
+        var coordError: NSError?
+        var readResult: Result<Data, Error>?
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(readingItemAt: url, options: [], error: &coordError) { readURL in
+            readResult = Result { try Data(contentsOf: readURL, options: options) }
+        }
+        if let coordError = coordError { throw coordError }
+        guard let readResult = readResult else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        return try readResult.get()
+    }
+
+    /// Open-in-Place の外部ファイルや iCloud Drive と競合しないよう `NSFileCoordinator` 経由で書き込む。
+    /// デッドロック防止のため、必ずメインスレッド以外 (`saveQueue`) から呼ぶこと。
+    static func coordinatedWrite(_ data: Data, to url: URL) throws {
+        var coordError: NSError?
+        var writeError: Error?
+        let coordinator = NSFileCoordinator(filePresenter: nil)
+        coordinator.coordinate(writingItemAt: url, options: .forReplacing, error: &coordError) { writeURL in
+            do {
+                try data.write(to: writeURL, options: .atomic)
+            } catch {
+                writeError = error
+            }
+        }
+        if let coordError = coordError { throw coordError }
+        if let writeError = writeError { throw writeError }
+    }
+
     static func writeSerializedChart(_ data: Data, name: String, url: URL, baseline: DiskBaseline, localDir: URL? = nil) -> (state: SaveState, conflict: Bool) {
         let dir = localDir ?? appFolder()
         let localSaved: Bool
@@ -474,12 +554,12 @@ final class ChartDocument {
         } catch {
             localSaved = false
         }
-        if let now = try? Data(contentsOf: url), baseline.hasConflict(with: now) {
+        if let now = try? coordinatedRead(from: url), baseline.hasConflict(with: now) {
             try? data.write(to: dir.appendingPathComponent(copyName(name, "editor")), options: .atomic)
             return (.conflict, true)
         }
         do {
-            try data.write(to: url, options: .atomic)
+            try coordinatedWrite(data, to: url)
             baseline.set(data: data)
             return (.saved, false)
         } catch {

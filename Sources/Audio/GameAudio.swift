@@ -207,7 +207,7 @@ final class GameAudio: @unchecked Sendable {
         host.prepareAsync()
     }
 
-    private static func uptime() -> Double { CACurrentMediaTime() }
+    private static func uptime() -> Double { MonotonicClock.now() }
 
     private static func currentOutputLatency() -> Double {
         let s = AVAudioSession.sharedInstance()

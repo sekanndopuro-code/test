@@ -1,7 +1,16 @@
 import Foundation
 import AVFoundation
 import QuartzCore
+import Darwin
 import os
+
+/// 音声 (`AVAudioTime`)・映像・タッチ判定で共通利用する単調時計ユーティリティ (`mach_absolute_time` 基準)。
+enum MonotonicClock {
+    @inline(__always)
+    static func now() -> Double {
+        AVAudioTime.seconds(forHostTime: mach_absolute_time())
+    }
+}
 
 /// アプリ全体で唯一の `AVAudioEngine` を管理する共有ホスト。
 ///
@@ -123,7 +132,7 @@ final class AudioEngineHost: @unchecked Sendable {
 
     /// 直近 `seconds` 以内に `engine.start()` した直後かどうか (audioQueue 専用)
     func wasEngineJustStartedOnQueue(within seconds: Double) -> Bool {
-        (CACurrentMediaTime() - lastEngineStartHostTime) < seconds
+        (MonotonicClock.now() - lastEngineStartHostTime) < seconds
     }
 
     /// 現在の音楽セッションの所有権を取得し、必要なら `musicPlayer` のフォーマットを切り替える
@@ -178,7 +187,7 @@ final class AudioEngineHost: @unchecked Sendable {
     /// キー音を即時再生 (または同一ボイス差し替え) する
     func playKeySoundNowOnQueue(buffer: AVAudioPCMBuffer, reuseVoice: Int?) -> Int? {
         guard ensureRunningOnQueue(), !keySoundNodes.isEmpty else { return nil }
-        let now = CACurrentMediaTime()
+        let now = MonotonicClock.now()
         let idx: Int
         if let v = reuseVoice, v >= 0, v < keySoundNodes.count {
             idx = v
@@ -203,7 +212,7 @@ final class AudioEngineHost: @unchecked Sendable {
     /// 44.1kHz/48kHz 変換やイヤホン抜き差し後でも `AVAudioPlayerNode.scheduleBuffer(at: hostTime)` 特有のズレ・無音を根絶する。
     func scheduleKeySoundOnQueue(buffer: AVAudioPCMBuffer, atHostTime hostTimeSec: Double, bufferDuration: Double, token: UInt64 = 0) {
         guard ensureRunningOnQueue(), !keySoundNodes.isEmpty else { return }
-        let now = CACurrentMediaTime()
+        let now = MonotonicClock.now()
         let idx = pickKeySoundVoiceOnQueue(now: now)
         let node = keySoundNodes[idx]
         node.stop()
@@ -225,7 +234,7 @@ final class AudioEngineHost: @unchecked Sendable {
     /// `futureOnly == true` のときはまだ発音開始前の予約だけを止め、すでに鳴り始めた音の余韻は切らない。
     func cancelScheduledKeySoundsOnQueue(futureOnly: Bool = false) {
         guard configured else { return }
-        let now = CACurrentMediaTime()
+        let now = MonotonicClock.now()
         let running = engine.isRunning
         for i in keySoundNodes.indices {
             let shouldCancel = futureOnly ? (keySoundStartHost[i] > now) : (keySoundPendingUntil[i] > now)
@@ -240,7 +249,7 @@ final class AudioEngineHost: @unchecked Sendable {
     /// 指定トークンの先行予約キー音だけを停止する (他の予約や発音済みの音には触れない)。
     func cancelScheduledKeySoundOnQueue(token: UInt64, futureOnly: Bool = true) {
         guard configured, token != 0 else { return }
-        let now = CACurrentMediaTime()
+        let now = MonotonicClock.now()
         let running = engine.isRunning
         for i in keySoundNodes.indices where keySoundTokens[i] == token {
             let shouldCancel = futureOnly ? (keySoundStartHost[i] > now) : (keySoundPendingUntil[i] > now)
@@ -258,7 +267,7 @@ final class AudioEngineHost: @unchecked Sendable {
     @discardableResult
     func ensureConfiguredOnQueue() -> Bool {
         if configured { return true }
-        lastEngineMutationHostTime = CACurrentMediaTime()
+        lastEngineMutationHostTime = MonotonicClock.now()
         AudioSessionSetup.activate()
         guard let ksFmt = AVAudioFormat(standardFormatWithSampleRate: Self.keySoundSampleRate, channels: 2) else {
             errorLock.withLock { $0 = "キー音フォーマットを作成できませんでした" }
@@ -303,7 +312,7 @@ final class AudioEngineHost: @unchecked Sendable {
            cur.isInterleaved == newFormat.isInterleaved {
             return
         }
-        lastEngineMutationHostTime = CACurrentMediaTime()
+        lastEngineMutationHostTime = MonotonicClock.now()
         let wasRunning = engine.isRunning
         if wasRunning {
             engine.stop()
@@ -316,7 +325,7 @@ final class AudioEngineHost: @unchecked Sendable {
     }
 
     private func rebuildGraphOnQueue(fullReset: Bool = false) {
-        lastEngineMutationHostTime = CACurrentMediaTime()
+        lastEngineMutationHostTime = MonotonicClock.now()
         engine.stop()
         musicPlayerNode.stop()
         musicEpoch &+= 1
@@ -352,7 +361,7 @@ final class AudioEngineHost: @unchecked Sendable {
     func ensureRunningOnQueue() -> Bool {
         guard ensureConfiguredOnQueue() else { return false }
         if needsRebuild || !engine.isRunning {
-            lastEngineMutationHostTime = CACurrentMediaTime()
+            lastEngineMutationHostTime = MonotonicClock.now()
             AudioSessionSetup.activate()
             if needsRebuild {
                 rebuildGraphOnQueue()
@@ -371,7 +380,7 @@ final class AudioEngineHost: @unchecked Sendable {
                     return false
                 }
             }
-            lastEngineStartHostTime = CACurrentMediaTime()
+            lastEngineStartHostTime = MonotonicClock.now()
             lastEngineMutationHostTime = lastEngineStartHostTime
             lastOutputRouteSignature = Self.currentOutputRouteSignature()
             needsRebuild = false
@@ -417,7 +426,7 @@ final class AudioEngineHost: @unchecked Sendable {
             guard let self = self else { return }
             self.audioQueue.async { [weak self] in
                 guard let self = self else { return }
-                let now = CACurrentMediaTime()
+                let now = MonotonicClock.now()
                 let newSig = Self.currentOutputRouteSignature()
                 let routeChanged = !self.lastOutputRouteSignature.isEmpty && newSig != self.lastOutputRouteSignature
                 // 自分の rebuild / configure / activate 直後でエンジン稼働中かつ出力先不変なら無視 (再構築ループ防止)

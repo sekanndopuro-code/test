@@ -207,6 +207,7 @@ extension EditorState {
             showToast("はみ出しているノーツはありません", seconds: 2.6)
             return
         }
+        if isPlaying { pause() }
         mutateChart { c in
             for i in c.notes.indices {
                 let n = c.notes[i]

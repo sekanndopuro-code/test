@@ -1043,6 +1043,7 @@ extension EditorState {
     /// (SETTING の「time rangeを用いたコピペで…」をオンにして Copy したものは、Time range の始点が再生ラインに来る。始点から最初のノーツまでのズレも保たれる)
     /// 貼り付けたノーツは選択状態になるので、そのまま触って動かせる
     func paste() {
+        if isPlaying { pause() }
         if clip.isEmpty {
             showToast("コピーされたノーツがありません")
             return
@@ -1088,6 +1089,7 @@ extension EditorState {
     /// 点ごとに決めていると、1px 刻みの列のうち、たまたま線の上にあった 1 点 (レーン中央の x=128 など) だけが
     /// 「線の鏡像」へ飛んで、鏡像から 1 ずれていた (グリッド線が 127.5 のような半端な位置にあるため)
     func flipHorizontal() {
+        if isPlaying { pause() }
         let targets = selectedIndices()
         if targets.isEmpty {
             showToast("ノーツが選択されていません。反転するノーツを選択してください")
@@ -1116,6 +1118,7 @@ extension EditorState {
 
     /// 選択中のスライドを Wipe に変換する (変換後の Wipe は選択状態)
     func slideToWipe() {
+        if isPlaying { pause() }
         let r = selectedIndices()
         if r.isEmpty {
             showToast("先にノーツを選択してください (Time range で範囲選択もできます)")
@@ -1144,6 +1147,7 @@ extension EditorState {
 
     /// 選択中の Wipe を、時間順に1本のスライドにつなぐ (変換後のスライドは選択状態)
     func wipeToSlide() {
+        if isPlaying { pause() }
         let r = selectedIndices()
         if r.isEmpty {
             showToast("先にノーツを選択してください (Time range で範囲選択もできます)")
@@ -1480,7 +1484,8 @@ extension EditorState {
     // MARK: - BPM
 
     func addOrReplaceBPM(beat: Beat, bpm: Double) {
-        if beat.value < 0 { return }
+        if beat.value < 0 || !bpm.isFinite { return }
+        if isPlaying { pause() }
         let v = max(10, min(3000, bpm))
         pushUndo()
         if let idx = chart.times.firstIndex(where: { $0.beat == beat }) {
@@ -1497,6 +1502,7 @@ extension EditorState {
             showToast("先頭のBPMは削除できません")
             return
         }
+        if isPlaying { pause() }
         pushUndo()
         chart.times.remove(at: idx)
         chartChanged()
@@ -1507,6 +1513,7 @@ extension EditorState {
     /// 同じ拍・同じ種類の effect があれば値を置き換え、無ければ追加する (scroll と jump は同じ拍に並べてよい)
     func addOrReplaceEffect(beat: Beat, kind: EffectPoint.Kind, value: Double) {
         if !value.isFinite { return }        // 拍はマイナスも可 (曲の頭より前の effect)
+        if isPlaying { pause() }
         pushUndo()
         if let idx = chart.effects.firstIndex(where: { $0.beat == beat && $0.kind == kind }) {
             chart.effects[idx].value = value
@@ -1519,6 +1526,7 @@ extension EditorState {
 
     func removeEffect(at idx: Int) {
         guard idx >= 0, idx < chart.effects.count else { return }
+        if isPlaying { pause() }
         pushUndo()
         chart.effects.remove(at: idx)
         chartChanged()

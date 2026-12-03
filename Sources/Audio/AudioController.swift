@@ -113,7 +113,7 @@ final class SongPCM: @unchecked Sendable {
     /// - Ogg: `mappedIfSafe` で一時的に読んで `stb_vorbis` へ渡す (展開後に即解放、RAM に常駐させない)
     /// - Ogg 以外 (mp3 / wav / m4a 等): 一時ファイルへ書き直さず `AVAudioFile` で直接開く
     static func decode(url: URL) throws -> SongPCM {
-        let t0 = ProcessInfo.processInfo.systemUptime
+        let t0 = MonotonicClock.now()
         var isOgg = false
         if let fh = try? FileHandle(forReadingFrom: url) {
             defer { try? fh.close() }
@@ -142,7 +142,7 @@ final class SongPCM: @unchecked Sendable {
 
     /// 音源ファイルの中身を、最初から最後まで PCM に展開する (メモリ上の Data 向け)。重いのでメインスレッドでは呼ばない。
     static func decode(data: Data, fileName: String) throws -> SongPCM {
-        let t0 = ProcessInfo.processInfo.systemUptime
+        let t0 = MonotonicClock.now()
         let isOgg = data.count >= 4 && data.starts(with: [0x4F, 0x67, 0x67, 0x53])      // "OggS"
         var firstError: Error? = nil
 
@@ -184,7 +184,7 @@ final class SongPCM: @unchecked Sendable {
             default: throw AudioLoadError(text: "stb_vorbis で読めませんでした (エラー \(code))")
             }
         }
-        let ms = (ProcessInfo.processInfo.systemUptime - t0) * 1000
+        let ms = (MonotonicClock.now() - t0) * 1000
         let info = String(format: "stb_vorbis で展開 (%d Hz・%dch・%.0f ms)", rate, channels, ms)
         return SongPCM(left: left, right: r, frames: Int(frames), sampleRate: Double(rate), info: info)
     }
@@ -281,7 +281,7 @@ final class SongPCM: @unchecked Sendable {
             }
         }
 
-        let ms = (ProcessInfo.processInfo.systemUptime - t0) * 1000
+        let ms = (MonotonicClock.now() - t0) * 1000
         let chLabel = isMono ? "1ch" : "2ch"
         let info = String(format: "%@で展開 (%ld Hz・%@・%.0f ms)", label, Int(sr), chLabel, ms)
         return SongPCM(left: lp, right: rp, frames: n, sampleRate: sr, info: info)

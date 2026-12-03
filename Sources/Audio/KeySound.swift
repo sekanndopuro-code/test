@@ -119,7 +119,7 @@ final class KeySound: @unchecked Sendable {
     /// すぐ鳴らす。ほぼ同時 (chordWindow 以内) に続けて呼ばれたら、同じボイスで個数ぶん大きい音に差し替える
     func playNow() {
         guard volume > 0.001 else { return }
-        let now = CACurrentMediaTime()
+        let now = MonotonicClock.now()
         host.audioQueue.async { [weak self] in
             guard let self = self, self.ensureBuffersOnQueue(), !self.buffers.isEmpty else { return }
             let reuseVoice: Int?
