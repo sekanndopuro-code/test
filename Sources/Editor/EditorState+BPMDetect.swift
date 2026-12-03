@@ -239,6 +239,7 @@ extension EditorState {
                 }
             }
             chart.times.sort { $0.beat < $1.beat }
+            return true
         }
         showToast("\(valid.count) 区間のBPMをBPM listへ反映しました")
         return valid.count
