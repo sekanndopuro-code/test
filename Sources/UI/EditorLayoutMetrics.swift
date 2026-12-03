@@ -6,6 +6,8 @@ import UIKit
 /// SwiftUI の `GeometryReader.safeAreaInsets` ベースの純粋関数として単体テスト可能にしている。
 struct EditorLayoutMetrics: Equatable {
     static let referenceCornerRadius: CGFloat = 55
+    /// ホームバー搭載 iPad (iPad Pro / Air 4+ / mini 6+ 等) の実寸角丸半径 (pt)
+    static let padCornerRadius: CGFloat = 18
     private static let marginPerRadius: CGFloat = 0.46
     private static let islandLength: CGFloat = 125
     private static let notchLength: CGFloat = 209
@@ -63,6 +65,8 @@ struct EditorLayoutMetrics: Equatable {
             let side = max(safeAreaInsets.leading, safeAreaInsets.trailing)
             if side <= 0 && safeAreaInsets.bottom <= 0 {
                 radius = 0
+            } else if idiom == .pad && side <= 0 {
+                radius = Self.padCornerRadius
             } else {
                 radius = cornerRadius(forSideInset: side)
             }

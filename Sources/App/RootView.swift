@@ -77,7 +77,10 @@ struct RootView: View {
         // 読み込みは「ファイルを選択…」と同じ importFiles を使う (mcz だけなら展開して読み込む)。
         // エディタを開いている最中は、編集中の譜面を守るため無視する (Quit してから開き直す)。
         .onOpenURL { url in
-            guard editor == nil else { return }
+            if let st = editor {
+                st.showToast("編集中のため「\(url.lastPathComponent)」を開けませんでした。Quit してから開き直してください", seconds: 3.5)
+                return
+            }
             importMode = .files
             importFiles([url])
         }

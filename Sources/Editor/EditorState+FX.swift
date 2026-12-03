@@ -11,20 +11,9 @@ import SwiftUI
 // 保存はしない (開くたびに OFF)。
 
 extension EditorState {
-    /// FX 表示で使う EffectMap。effect か BPM を触ったときだけ作り直し、それ以外は使い回す
-    /// (毎フレーム呼ばれるので、中身が同じかどうかは軽いハッシュで調べる。件数は多くても数千)
+    /// FX 表示で使う EffectMap。譜面リビジョンが変わったときだけ作り直し、それ以外は O(1) で使い回す
     var fxEffectMap: EffectMap {
-        var h = Hasher()
-        for e in chart.effects {
-            h.combine(e.beat)
-            h.combine(e.kind == .scroll)
-            h.combine(e.value)
-        }
-        for t in chart.times {
-            h.combine(t.beat)
-            h.combine(t.bpm)
-        }
-        let key = h.finalize()
+        let key = document.revision
         if fxKey == key { return fxCache }
 
         var events: [EffectMap.Event] = []

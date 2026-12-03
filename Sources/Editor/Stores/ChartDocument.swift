@@ -432,6 +432,7 @@ final class ChartDocument {
         memoPos = -1
         chart = c
         timeMap = TimeMap(c.times)
+        revision &+= 1
         clearHistory()
         baseline.set(data: rawData)
         saveState = .saved

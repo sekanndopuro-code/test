@@ -1778,20 +1778,16 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
             }
         }
 
-        /// 投げ縄多角形の塗りつぶし (重心ファン + 簡易クリッピング不要の軽量描画)
+        /// 投げ縄多角形の塗りつぶし (Ear Clipping 三角形分割により凹多角形でも破綻しない)
         private static func appendPolygonFill(_ out: inout [SolidVertex], pts: [CGPoint], ox: Float, color c: RGBA8) {
-            guard pts.count >= 3 else { return }
-            var cx: Float = 0, cy: Float = 0
-            for p in pts { cx += ox + Float(p.x); cy += Float(p.y) }
-            cx /= Float(pts.count)
-            cy /= Float(pts.count)
-            let center = SolidVertex(x: cx, y: cy, r: c.r, g: c.g, b: c.b, a: c.a)
-            for i in 0..<pts.count {
-                let a = pts[i]
-                let b = pts[(i + 1) % pts.count]
-                out.append(center)
+            let tris = EditorPolygonTriangulator.triangulate(pts)
+            guard !tris.isEmpty else { return }
+            out.reserveCapacity(out.count + tris.count * 3)
+            for tri in tris {
+                let a = tri.0, b = tri.1, d = tri.2
                 out.append(SolidVertex(x: ox + Float(a.x), y: Float(a.y), r: c.r, g: c.g, b: c.b, a: c.a))
                 out.append(SolidVertex(x: ox + Float(b.x), y: Float(b.y), r: c.r, g: c.g, b: c.b, a: c.a))
+                out.append(SolidVertex(x: ox + Float(d.x), y: Float(d.y), r: c.r, g: c.g, b: c.b, a: c.a))
             }
         }
 
@@ -1811,4 +1807,102 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
             let dx = xb - xa
             return (ya: ya + dy * ta, xa: xa + dx * ta, yb: ya + dy * tb, xb: xa + dx * tb)
         }
+}
+
+// MARK: - 凹多角形対応 Ear Clipping 三角形分割 (投げ縄塗りつぶし用)
+
+enum EditorPolygonTriangulator {
+    /// 単純多角形 (凹形状を含む) を Ear Clipping 法で三角形リストへ分割する。
+    /// 自己交差などで耳が見つからない場合は無限ループを防いで安全に終了する。
+    static func triangulate(_ rawPoints: [CGPoint]) -> [(CGPoint, CGPoint, CGPoint)] {
+        // 連続する重複頂点を除去
+        var pts: [CGPoint] = []
+        pts.reserveCapacity(rawPoints.count)
+        for p in rawPoints {
+            if let last = pts.last {
+                let dx = p.x - last.x, dy = p.y - last.y
+                if dx * dx + dy * dy < 1e-4 { continue }
+            }
+            pts.append(p)
+        }
+        while pts.count >= 2 {
+            let first = pts[0], last = pts[pts.count - 1]
+            let dx = first.x - last.x, dy = first.y - last.y
+            if dx * dx + dy * dy < 1e-4 {
+                pts.removeLast()
+            } else {
+                break
+            }
+        }
+        guard pts.count >= 3 else { return [] }
+        if pts.count == 3 {
+            return [(pts[0], pts[1], pts[2])]
+        }
+
+        // 符号付き面積で巻き方向を判定
+        var signedArea2: CGFloat = 0
+        for i in 0..<pts.count {
+            let a = pts[i]
+            let b = pts[(i + 1) % pts.count]
+            signedArea2 += a.x * b.y - b.x * a.y
+        }
+        guard abs(signedArea2) > 1e-4 else { return [] }
+        let orientation: CGFloat = signedArea2 > 0 ? 1 : -1
+
+        var indices = Array(0..<pts.count)
+        var triangles: [(CGPoint, CGPoint, CGPoint)] = []
+        triangles.reserveCapacity(pts.count - 2)
+
+        var guardLimit = pts.count * pts.count
+        while indices.count > 3 && guardLimit > 0 {
+            guardLimit -= 1
+            var earFound = false
+            let m = indices.count
+            for i in 0..<m {
+                let iPrev = indices[(i - 1 + m) % m]
+                let iCurr = indices[i]
+                let iNext = indices[(i + 1) % m]
+                let a = pts[iPrev], b = pts[iCurr], c = pts[iNext]
+
+                let cross = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+                if cross * orientation <= 1e-6 { continue }
+
+                var containsOther = false
+                for j in 0..<m {
+                    let idx = indices[j]
+                    if idx == iPrev || idx == iCurr || idx == iNext { continue }
+                    if pointInTriangle(pts[idx], a, b, c, orientation: orientation) {
+                        containsOther = true
+                        break
+                    }
+                }
+                if !containsOther {
+                    triangles.append((a, b, c))
+                    indices.remove(at: i)
+                    earFound = true
+                    break
+                }
+            }
+            if !earFound {
+                // 自己交差などで厳密な耳が見つからない場合は安全に打ち切る
+                break
+            }
+        }
+
+        if indices.count == 3 {
+            triangles.append((pts[indices[0]], pts[indices[1]], pts[indices[2]]))
+        }
+        return triangles
+    }
+
+    @inline(__always)
+    private static func pointInTriangle(_ p: CGPoint, _ a: CGPoint, _ b: CGPoint, _ c: CGPoint, orientation: CGFloat) -> Bool {
+        let eps: CGFloat = -1e-6
+        let c1 = ((b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)) * orientation
+        if c1 < eps { return false }
+        let c2 = ((c.x - b.x) * (p.y - b.y) - (c.y - b.y) * (p.x - b.x)) * orientation
+        if c2 < eps { return false }
+        let c3 = ((a.x - c.x) * (p.y - c.y) - (a.y - c.y) * (p.x - c.x)) * orientation
+        return c3 >= eps
+    }
 }

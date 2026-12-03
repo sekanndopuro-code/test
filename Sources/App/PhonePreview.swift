@@ -94,33 +94,44 @@ struct PhonePreviewHost<Content: View>: View {
     }
 
     var body: some View {
-        if PhonePreview.isAvailable,
-           let device = PhonePreviewDevice(rawValue: deviceRaw),
-           let size = device.size {
-            framed(device: device, size: size)
-        } else {
-            content
-        }
-    }
+        let activeDevice: PhonePreviewDevice? = {
+            guard PhonePreview.isAvailable,
+                  let d = PhonePreviewDevice(rawValue: deviceRaw),
+                  d.size != nil else { return nil }
+            return d
+        }()
+        let size = activeDevice?.size
+        let shape = RoundedRectangle(cornerRadius: activeDevice?.cornerRadius ?? 0, style: .continuous)
 
-    @ViewBuilder
-    private func framed(device: PhonePreviewDevice, size: CGSize) -> some View {
-        let shape = RoundedRectangle(cornerRadius: device.cornerRadius, style: .continuous)
+        // if/else で content の構造的 Identity を変えると RootView の @State (mcScoped 等) が破棄されるため、
+        // 常に単一のツリー構造を維持し修飾子のみ切り替える。
         ZStack {
-            Color(white: 0.14).ignoresSafeArea()
+            if activeDevice != nil {
+                Color(white: 0.14).ignoresSafeArea()
+            }
 
             content
-                .frame(width: size.width, height: size.height)
-                .background(Color.black)
+                .frame(width: size?.width, height: size?.height)
+                .background(activeDevice != nil ? Color.black : Color.clear)
                 // 枠の外へはみ出すもの (右からスライドして出るパネルの待機位置など) は、実機では画面の外なので切り取る
                 .clipShape(shape)
-                .overlay(PhoneBezelOverlay(device: device))
-                .overlay(shape.stroke(Color.white.opacity(0.35), lineWidth: 2))
-                .scaleEffect(realSize ? PhonePreview.realSizeScale : 1)
-                .environment(\.phonePreviewDevice, device)
+                .overlay {
+                    if let device = activeDevice {
+                        PhoneBezelOverlay(device: device)
+                    }
+                }
+                .overlay {
+                    if activeDevice != nil {
+                        shape.stroke(Color.white.opacity(0.35), lineWidth: 2)
+                    }
+                }
+                .scaleEffect(activeDevice != nil && realSize ? PhonePreview.realSizeScale : 1)
+                .environment(\.phonePreviewDevice, activeDevice ?? .off)
         }
         .overlay(alignment: .top) {
-            caption(device: device, size: size)
+            if let device = activeDevice, let size = size {
+                caption(device: device, size: size)
+            }
         }
     }
 
