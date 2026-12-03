@@ -290,24 +290,31 @@ struct OrderIcon: View {
         return p
     }()
 
-    static let digitsPath: Path = {
+    static let digit1Path: Path = {
         let boxW: CGFloat = 19, gap: CGFloat = 5
         let x1 = -(boxW + gap) / 2
-        let x2 = (boxW + gap) / 2
         var p = Path()
         // 「1」: 上の旗 + 縦棒 (高さ 15pt)
         p.move(to: CGPoint(x: x1 - 3.4, y: -4.4))
         p.addLine(to: CGPoint(x: x1 + 1.0, y: -7.5))
         p.addLine(to: CGPoint(x: x1 + 1.0, y: 7.5))
-        // 「2」: 別サブパスとして追加し、「1」の終点と「2」の始点が直線で繋がらないようにする
+        return p
+    }()
+
+    static let digit2Path: Path = {
+        let boxW: CGFloat = 19, gap: CGFloat = 5
+        let x2 = (boxW + gap) / 2
         let r: CGFloat = 4.2
         let arcY: CGFloat = -3.3
-        p.addPath(Path { p2 in
-            p2.addArc(center: CGPoint(x: x2, y: arcY), radius: r,
-                      startAngle: .degrees(190), endAngle: .degrees(385), clockwise: false)
-            p2.addLine(to: CGPoint(x: x2 - 4.2, y: 7.5))
-            p2.addLine(to: CGPoint(x: x2 + 4.4, y: 7.5))
-        })
+        let startRad = 190.0 * Double.pi / 180.0
+        var p = Path()
+        // 「2」: 「1」とは独立した Path として構築・描画し、1 の終点と 2 の始点が直線で繋がるのを完全に防ぐ
+        p.move(to: CGPoint(x: x2 + r * CGFloat(cos(startRad)),
+                           y: arcY + r * CGFloat(sin(startRad))))
+        p.addArc(center: CGPoint(x: x2, y: arcY), radius: r,
+                 startAngle: .degrees(190), endAngle: .degrees(385), clockwise: false)
+        p.addLine(to: CGPoint(x: x2 - 4.2, y: 7.5))
+        p.addLine(to: CGPoint(x: x2 + 4.4, y: 7.5))
         return p
     }()
 
@@ -315,7 +322,8 @@ struct OrderIcon: View {
         Canvas { ctx, size in
             let center = CGPoint(x: size.width / 2, y: size.height / 2)
             VectorIconPath.stroke(Self.boxesPath, in: ctx, at: center, color: color, style: Self.boxStyle)
-            VectorIconPath.stroke(Self.digitsPath, in: ctx, at: center, color: color, style: Self.digitStyle)
+            VectorIconPath.stroke(Self.digit1Path, in: ctx, at: center, color: color, style: Self.digitStyle)
+            VectorIconPath.stroke(Self.digit2Path, in: ctx, at: center, color: color, style: Self.digitStyle)
         }
         .frame(width: 50, height: PanelIconView.refHeight + 6)      // 他のアイコンと同じ枠
     }

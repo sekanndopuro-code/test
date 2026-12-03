@@ -120,11 +120,16 @@ final class Milestone1BundleAndAssetTests: XCTestCase {
         XCTAssertGreaterThan(powerBounds.maxY, 13.5, "PowerIcon の円弧が下側 (+Y) を通ること")
         XCTAssertLessThan(powerBounds.minY, -13.0, "PowerIcon の縦棒が上側 (-Y) にあること")
 
-        // OrderIcon: 数字「2」の弧が上端 (y ≒ -3.3 - 4.2 = -7.5) を通ること
-        let orderBounds = OrderIcon.digitsPath.boundingRect
+        // OrderIcon: 「1」と「2」が別々の Path に分離され、中央 (x=0) をまたがないこと
         XCTAssertFalse(OrderIcon.boxesPath.isEmpty)
-        XCTAssertLessThan(orderBounds.minY, -7.0)
-        XCTAssertGreaterThan(orderBounds.maxY, 7.0)
+        XCTAssertFalse(OrderIcon.digit1Path.isEmpty)
+        XCTAssertFalse(OrderIcon.digit2Path.isEmpty)
+        let d1Bounds = OrderIcon.digit1Path.boundingRect
+        let d2Bounds = OrderIcon.digit2Path.boundingRect
+        XCTAssertLessThan(d1Bounds.maxX, 0, "「1」のパスが右枠側へはみ出さないこと")
+        XCTAssertGreaterThan(d2Bounds.minX, 0, "「2」のパスが左枠側へはみ出さないこと")
+        XCTAssertLessThan(d2Bounds.minY, -7.0)
+        XCTAssertGreaterThan(d2Bounds.maxY, 7.0)
     }
 }
 
