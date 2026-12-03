@@ -42,6 +42,8 @@ final class ChartGeometryCache {
     private var cachedNoteCount: Int = -1
     private var cachedSelected: Set<NoteID> = []
     private var hasStaticCache: Bool = false
+    /// ドラッグ中の高速パスでオーバーレイのみ更新し、静的バッファが旧座標のまま未同期であることを示すフラグ
+    private var staticDirty: Bool = false
 
     /// 静的層の全件再構築が行われた累計回数 (テスト・診断用)
     private(set) var buildCount: Int = 0
@@ -99,12 +101,19 @@ final class ChartGeometryCache {
     /// - Returns: 静的層またはオーバーレイ層のいずれかを更新した場合 true
     @discardableResult
     func sync(notes: [Note], notesRevision: Int, selectedIDs: Set<NoteID>, isDragging: Bool = false) -> Bool {
-        if hasStaticCache && cachedRevision == notesRevision && cachedNoteCount == notes.count && cachedSelected == selectedIDs {
+        // ドラッグ終了後に静的層が未同期 (staticDirty == true) のままなら、必ず静的層を新座標で再構築する。
+        // これを怠ると、選択解除時に静的層の旧座標がそのまま再表示 (テレポート戻り) してしまう。
+        if !isDragging && staticDirty {
+            rebuildStatic(notes: notes, notesRevision: notesRevision, selectedIDs: selectedIDs)
+            return true
+        }
+
+        if hasStaticCache && !staticDirty && cachedRevision == notesRevision && cachedNoteCount == notes.count && cachedSelected == selectedIDs {
             return false
         }
 
-        // 高速パス 1: 選択状態だけが変わった (`notesRevision` 不変) → 静的層を再構築せず差分マスク + オーバーレイのみ更新
-        if hasStaticCache && cachedRevision == notesRevision && cachedNoteCount == notes.count {
+        // 高速パス 1: 選択状態だけが変わった (`notesRevision` 不変かつ静的層が最新) → 静的層を再構築せず差分マスク + オーバーレイのみ更新
+        if hasStaticCache && !staticDirty && cachedRevision == notesRevision && cachedNoteCount == notes.count {
             updateSelectionMask(oldSelected: maskedIDs, newSelected: selectedIDs)
             rebuildOverlay(notes: notes, selectedIDs: selectedIDs)
             cachedSelected = selectedIDs
@@ -112,14 +121,30 @@ final class ChartGeometryCache {
             return true
         }
 
-        // 高速パス 2: 単一/選択ノーツのドラッグ中 (`isDragging == true` かつノーツ数・選択集合が維持) →
-        // 静的層 (5万 seg) は一切触らず、動的オーバーレイのみ更新
-        if hasStaticCache && isDragging && cachedNoteCount == notes.count && !selectedIDs.isEmpty && selectedIDs == maskedIDs {
-            cachedRevision = notesRevision
-            cachedSelected = selectedIDs
-            rebuildOverlay(notes: notes, selectedIDs: selectedIDs)
-            overlayBuildCount += 1
-            return true
+        // 高速パス 2: 単一/選択ノーツのドラッグ中 (`isDragging == true` かつノーツ数が維持) →
+        // 静的層 (5万 seg) は一切触らず、動的オーバーレイのみ更新して staticDirty を立てる
+        if hasStaticCache && isDragging && cachedNoteCount == notes.count && !selectedIDs.isEmpty {
+            if selectedIDs == maskedIDs {
+                if cachedRevision == notesRevision && cachedSelected == selectedIDs {
+                    return false
+                }
+                cachedRevision = notesRevision
+                cachedSelected = selectedIDs
+                staticDirty = true
+                rebuildOverlay(notes: notes, selectedIDs: selectedIDs)
+                overlayBuildCount += 1
+                return true
+            } else if !staticDirty {
+                // 未選択ノーツを触ってそのまま即ドラッグ開始し、初回描画前に isDragging == true になった場合も
+                // 静的層が最新であれば O(選択数) のマスク更新だけで高速パスへ乗せる
+                updateSelectionMask(oldSelected: maskedIDs, newSelected: selectedIDs)
+                cachedRevision = notesRevision
+                cachedSelected = selectedIDs
+                staticDirty = true
+                rebuildOverlay(notes: notes, selectedIDs: selectedIDs)
+                overlayBuildCount += 1
+                return true
+            }
         }
 
         // フル再構築パス (譜面の追加・削除・Undo/Redo・ドラッグ確定など)
@@ -143,6 +168,7 @@ final class ChartGeometryCache {
         cachedNoteCount = -1
         cachedSelected.removeAll()
         hasStaticCache = false
+        staticDirty = false
         maskedIDs.removeAll(keepingCapacity: false)
         noteSlots.removeAll(keepingCapacity: false)
         ribbonRing = [nil, nil, nil]
@@ -178,6 +204,7 @@ final class ChartGeometryCache {
         cachedNoteCount = notes.count
         cachedSelected = selectedIDs
         hasStaticCache = true
+        staticDirty = false
         buildCount += 1
 
         var ribbonVerts: [BeatRibbonVertex] = []

@@ -249,13 +249,37 @@ final class Milestone4Tests: XCTestCase {
         XCTAssertEqual(cache.buildCount, 1)
         XCTAssertEqual(cache.overlayBuildCount, 2)
 
-        // 編集 (ノーツ追加やドラッグ確定) で静的層を再構築 + タップ/ウィップ拍範囲カリング確認
-        notes.append(Note(beat: Beat(30, 0, 4), x: 100, w: 30, segs: []))
-        let rebuiltEdit = cache.sync(notes: notes, notesRevision: 3, selectedIDs: [slide.id])
-        XCTAssertTrue(rebuiltEdit)
+        // ドラッグ終了 (isDragging == false・同一 notesRevision) で静的層が必ず新座標へ再構築されること
+        let rebuiltAfterDrag = cache.sync(notes: notes, notesRevision: 2, selectedIDs: [slide.id], isDragging: false)
+        XCTAssertTrue(rebuiltAfterDrag)
+        XCTAssertEqual(cache.buildCount, 2, "ドラッグ終了後に静的層が再構築され、選択解除で旧位置へ戻らないこと")
+
+        // 選択解除時は静的層を再構築せず高速マスク解除のみで新座標を表示
+        let rebuiltDesel = cache.sync(notes: notes, notesRevision: 2, selectedIDs: [], isDragging: false)
+        XCTAssertTrue(rebuiltDesel)
         XCTAssertEqual(cache.buildCount, 2)
+
+        // 未選択状態から即ドラッグ開始 (selectedIDs != maskedIDs かつ isDragging == true) でも高速パスに乗ること
+        notes[1].beat = Beat(14, 0, 4)
+        notes[1].x = 180
+        let rebuiltQuickDrag = cache.sync(notes: notes, notesRevision: 3, selectedIDs: [tap.id], isDragging: true)
+        XCTAssertTrue(rebuiltQuickDrag)
+        XCTAssertEqual(cache.buildCount, 2, "即ドラッグ開始でも静的層フル再構築を走らせないこと")
+
+        // ドラッグ確定で静的層を再構築し、タップの拍範囲カリングが新しい拍 (14) に追従していること
+        let rebuiltQuickEnd = cache.sync(notes: notes, notesRevision: 3, selectedIDs: [tap.id], isDragging: false)
+        XCTAssertTrue(rebuiltQuickEnd)
+        XCTAssertEqual(cache.buildCount, 3)
+        XCTAssertEqual(cache.visibleTapRange(loBeat: 8, hiBeat: 12).count, 0, "移動前の拍 10 に残っていないこと")
+        XCTAssertEqual(cache.visibleTapRange(loBeat: 13, hiBeat: 15).count, 1, "移動後の拍 14 に反映されていること")
+
+        // 編集 (ノーツ追加) で静的層を再構築 + タップ/ウィップ拍範囲カリング確認
+        notes.append(Note(beat: Beat(30, 0, 4), x: 100, w: 30, segs: []))
+        let rebuiltEdit = cache.sync(notes: notes, notesRevision: 4, selectedIDs: [slide.id])
+        XCTAssertTrue(rebuiltEdit)
+        XCTAssertEqual(cache.buildCount, 4)
         XCTAssertEqual(cache.tapCount, 2)
-        XCTAssertEqual(cache.visibleTapRange(loBeat: 8, hiBeat: 12).count, 1)
+        XCTAssertEqual(cache.visibleTapRange(loBeat: 13, hiBeat: 15).count, 1)
         XCTAssertEqual(cache.visibleTapRange(loBeat: 25, hiBeat: 35).count, 1)
         XCTAssertEqual(cache.visibleWipeRange(loBeat: 18, hiBeat: 22).count, 1)
         XCTAssertEqual(cache.visibleWipeRange(loBeat: 0, hiBeat: 5).count, 0)

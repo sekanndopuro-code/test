@@ -182,6 +182,14 @@ final class ChartDocument {
         }
     }
 
+    /// `chart.notes` をインプレースで一括更新する (ドラッグ移動・幅変更・反転などの高頻度編集用)。
+    /// `EditorState.chart` の computed `{ get set }` 経由で 1 要素ごとに代入すると
+    /// 毎回 `notes` 配列全体の Copy-on-Write コピーと `@Observable` 通知が走るため、
+    /// `ChartDocument` 側で直接 `&chart.notes` を渡して 1 回の更新に集約する。
+    func mutateNotesInPlace(_ body: (inout [Note]) -> Void) {
+        body(&chart.notes)
+    }
+
     /// 譜面の変更を確定する (TimeMap 再構築・総尺無効化・リビジョン更新・コールバック通知・自動保存予約)
     func commitChartChange() {
         timeMap = TimeMap(chart.times)

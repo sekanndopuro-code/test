@@ -454,9 +454,12 @@ extension EditorState {
         if delta == moveLastDelta && dx == moveLastDX { return }
         moveLastDelta = delta
         moveLastDX = dx
-        for t in moveTargets {
-            chart.notes[t.index].beat = movedBeat(t.orig.beat, by: delta)
-            chart.notes[t.index].x = t.orig.x + dx
+        let targets = moveTargets
+        document.mutateNotesInPlace { notes in
+            for t in targets {
+                notes[t.index].beat = movedBeat(t.orig.beat, by: delta)
+                notes[t.index].x = t.orig.x + dx
+            }
         }
     }
 
@@ -477,22 +480,35 @@ extension EditorState {
     private func applyCenteredMove(rawX: Double, delta: Beat) {
         moveLastDelta = delta
         moveLastDX = 0
-        for t in moveTargets {
-            let orig = t.orig
-            var head = centeredMoveX(from: orig.x, rawX: rawX, widthUnits: orig.w)
-            if !allowNoteOverflow {
-                // はみ出せない設定: 端が外枠を越えるなら、中心のグリッド吸着より端を外枠に合わせることを優先する
-                let span = segSpan(of: orig)
-                head = laneFittedHead(head, width: orig.w, relMin: span.min, relMax: span.max, origHead: orig.x)
-            } else if !orig.segs.isEmpty {
-                head = keepSegsInLane(head: head, orig: orig)
+        // currentNotes を mutateNotesInPlace 前に確実に解放し、in-place 更新時の不要な CoW コピーを防ぐ
+        let updates: [(index: Int, beat: Beat, x: Int)] = {
+            var list: [(index: Int, beat: Beat, x: Int)] = []
+            list.reserveCapacity(moveTargets.count)
+            let currentNotes = chart.notes
+            for t in moveTargets {
+                let orig = t.orig
+                var head = centeredMoveX(from: orig.x, rawX: rawX, widthUnits: orig.w)
+                if !allowNoteOverflow {
+                    // はみ出せない設定: 端が外枠を越えるなら、中心のグリッド吸着より端を外枠に合わせることを優先する
+                    let span = segSpan(of: orig)
+                    head = laneFittedHead(head, width: orig.w, relMin: span.min, relMax: span.max, origHead: orig.x)
+                } else if !orig.segs.isEmpty {
+                    head = keepSegsInLane(head: head, orig: orig)
+                }
+                let newBeat = movedBeat(orig.beat, by: delta)
+                let cur = currentNotes[t.index]
+                if cur.beat == newBeat && cur.x == head { continue } // 前の指の位置と結果が同じなら、書き込まない (高密度のスライドでも軽いように)
+                list.append((index: t.index, beat: newBeat, x: head))
             }
-            let newBeat = movedBeat(orig.beat, by: delta)
-            let cur = chart.notes[t.index]
-            if cur.beat == newBeat && cur.x == head { continue } // 前の指の位置と結果が同じなら、書き込まない (高密度のスライドでも軽いように)
-            chart.notes[t.index].beat = newBeat
-            chart.notes[t.index].x = head
-            // seg は始点からの相対値なので書き換えない (segs は動かす前のまま)
+            return list
+        }()
+        if updates.isEmpty { return }
+        document.mutateNotesInPlace { notes in
+            for u in updates {
+                notes[u.index].beat = u.beat
+                notes[u.index].x = u.x
+                // seg は始点からの相対値なので書き換えない (segs は動かす前のまま)
+            }
         }
     }
 
@@ -593,16 +609,23 @@ extension EditorState {
             pushUndo()                      // 変える前の状態を積む (指を離すまでの操作が Undo 1回分)
             widthUndoPushed = true
         }
-        for t in widthTargets {
-            chart.notes[t.index] = resized(t.orig, widthUnits: v)
+        let targets = widthTargets
+        document.mutateNotesInPlace { notes in
+            for t in targets {
+                notes[t.index] = resized(t.orig, widthUnits: v)
+            }
         }
     }
 
     /// 幅スライダーから指を離した瞬間 (何度呼んでも安全)
     func widthSliderEnded() {
-        if widthUndoPushed {
+        let pushed = widthUndoPushed
+        let targets = widthTargets
+        widthTargets = []
+        widthUndoPushed = false
+        if pushed {
             var changed = false
-            for t in widthTargets where t.index < chart.notes.count {
+            for t in targets where t.index < chart.notes.count {
                 let n = chart.notes[t.index]
                 if n.x != t.orig.x || n.w != t.orig.w { changed = true }
             }
@@ -612,8 +635,6 @@ extension EditorState {
                 dropLastUndo()              // 結局何も変わらなかった → Undo も積まない
             }
         }
-        widthTargets = []
-        widthUndoPushed = false
     }
 
     /// ノーツの幅を wu にしたノーツを返す (元のノーツは変えない)。seg の相対位置は動かさない。
@@ -1104,14 +1125,16 @@ extension EditorState {
             }
         }
         pushUndo()
-        for i in targets {
-            let headX = chart.notes[i].x
-            let newHead = flippedX(headX, onGrid: onGrid)
-            for j in chart.notes[i].segs.indices {
-                let absX = headX + chart.notes[i].segs[j].x      // seg の絶対 x (seg.x は始点からの相対値)
-                chart.notes[i].segs[j].x = flippedX(absX, onGrid: onGrid) - newHead
+        document.mutateNotesInPlace { notes in
+            for i in targets {
+                let headX = notes[i].x
+                let newHead = flippedX(headX, onGrid: onGrid)
+                for j in notes[i].segs.indices {
+                    let absX = headX + notes[i].segs[j].x      // seg の絶対 x (seg.x は始点からの相対値)
+                    notes[i].segs[j].x = flippedX(absX, onGrid: onGrid) - newHead
+                }
+                notes[i].x = newHead
             }
-            chart.notes[i].x = newHead
         }
         chartChanged()
     }
@@ -1405,7 +1428,10 @@ extension EditorState {
             pushUndo()                                  // 動かす前の状態を積む (指を離すまでが Undo 1回分)
             segDragUndoPushed = true
         }
-        chart.notes[i].segs[segDragIndex] = newSeg
+        let segIdx = segDragIndex
+        document.mutateNotesInPlace { notes in
+            notes[i].segs[segIdx] = newSeg
+        }
     }
 
     private func finishSegDrag() {

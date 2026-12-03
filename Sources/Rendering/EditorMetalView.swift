@@ -281,6 +281,7 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
         private var memoryObserver: NSObjectProtocol?
         private var activeObserver: NSObjectProtocol?
         private var pendingRedrawOnForeground = false
+        private var pendingRedrawAfterInflight = false
 
         private var laneSize: CGSize = .zero
         private var spillL: CGFloat = 0
@@ -415,8 +416,14 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
             } onChange: { [weak self] in
                 DispatchQueue.main.async {
                     guard let self = self, self.observingState else { return }
-                    self.requestRedraw(force: false)
                     self.observeStateOnce()
+                    if self.hasRenderedFrame && (self.state?.viewport.isPlaying ?? false) {
+                        return
+                    }
+                    if !self.redrawQueued {
+                        if !self.hasRenderedFrame { self.retryCount = 0 }
+                        self.renderNow()
+                    }
                 }
             }
         }
@@ -513,8 +520,18 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
                 return
             }
 
-            // メインスレッドを長時間ブロックしない (GPU 3 フレーム埋まっていたらこのフレームはスキップ)
-            guard inflightSem.wait(timeout: .now() + 0.004) == .success else { return }
+            // メインスレッドを長時間ブロックしない (GPU 3 フレーム埋まっていたらスキップし、直後に最新状態を必ず再描画)
+            guard inflightSem.wait(timeout: .now() + 0.004) == .success else {
+                if !pendingRedrawAfterInflight {
+                    pendingRedrawAfterInflight = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.008) { [weak self] in
+                        guard let self = self, self.pendingRedrawAfterInflight else { return }
+                        self.pendingRedrawAfterInflight = false
+                        self.requestRedraw(force: false)
+                    }
+                }
+                return
+            }
             var committed = false
             defer { if !committed { inflightSem.signal() } }
 
@@ -737,7 +754,7 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
             editorUniform: inout EditorUniforms,
             arena: MetalFrameArena
         ) {
-            let isDragging = (state.dragMode == .moving || state.dragMode == .segDrag)
+            let isDragging = (state.dragMode == .moving || state.dragMode == .segDrag || !state.tools.widthTargets.isEmpty)
             geometryCache.sync(
                 notes: state.chart.notes,
                 notesRevision: state.chart.notesRevision,
