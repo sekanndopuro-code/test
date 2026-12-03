@@ -299,13 +299,15 @@ struct OrderIcon: View {
         p.move(to: CGPoint(x: x1 - 3.4, y: -4.4))
         p.addLine(to: CGPoint(x: x1 + 1.0, y: -7.5))
         p.addLine(to: CGPoint(x: x1 + 1.0, y: 7.5))
-        // 「2」: 上の丸い弧 → 斜めの線 → 下の横棒 (高さ 15pt)
+        // 「2」: 別サブパスとして追加し、「1」の終点と「2」の始点が直線で繋がらないようにする
         let r: CGFloat = 4.2
         let arcY: CGFloat = -3.3
-        p.addArc(center: CGPoint(x: x2, y: arcY), radius: r,
-                 startAngle: .degrees(190), endAngle: .degrees(385), clockwise: false)
-        p.addLine(to: CGPoint(x: x2 - 4.2, y: 7.5))
-        p.addLine(to: CGPoint(x: x2 + 4.4, y: 7.5))
+        p.addPath(Path { p2 in
+            p2.addArc(center: CGPoint(x: x2, y: arcY), radius: r,
+                      startAngle: .degrees(190), endAngle: .degrees(385), clockwise: false)
+            p2.addLine(to: CGPoint(x: x2 - 4.2, y: 7.5))
+            p2.addLine(to: CGPoint(x: x2 + 4.4, y: 7.5))
+        })
         return p
     }()
 
