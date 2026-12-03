@@ -1,0 +1,78 @@
+name: Setup MalodySlideEditor Project
+description: Vendor (RubberBand / Lua 5.4.9) のキャッシュ復元・アプリアイコン生成・XcodeGen プロジェクト生成を行う
+
+outputs:
+  xcode-version:
+    description: "キャッシュキー用の Xcode バージョン文字列"
+    value: ${{ steps.xcode.outputs.version }}
+
+runs:
+  using: composite
+  steps:
+    - name: Xcode のバージョンを取得
+      id: xcode
+      shell: bash
+      run: |
+        xcodebuild -version
+        VER=$(xcodebuild -version | tr '\n' '-' | sed 's/[^A-Za-z0-9._-]/-/g')
+        echo "version=$VER" >> "$GITHUB_OUTPUT"
+
+    - name: Vendor (Rubber Band v4.0.0 / Lua 5.4.9) をキャッシュから復元
+      id: cache-vendor
+      uses: actions/cache@v4
+      with:
+        path: |
+          Vendor/CRubberBand
+          Vendor/CLua
+        key: vendor-rb4.0.0-lua5.4.9-${{ hashFiles('scripts/fetch-lua.sh') }}
+
+    - name: Rubber Band を取り込む (キャッシュ未ヒット時)
+      if: steps.cache-vendor.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        set -e
+        git clone --depth 1 --branch v4.0.0 https://github.com/breakfastquay/rubberband.git /tmp/rb
+        D=Vendor/CRubberBand
+        mkdir -p "$D/include"
+        cp -R /tmp/rb/src "$D/src"
+        cp -R /tmp/rb/rubberband "$D/rubberband"
+        cp -R /tmp/rb/single "$D/single"
+        cp /tmp/rb/COPYING "$D/COPYING"
+        cp /tmp/rb/rubberband/rubberband-c.h "$D/include/rubberband-c.h"
+        printf 'module CRubberBand {\n    header "rubberband-c.h"\n    export *\n}\n' > "$D/include/module.modulemap"
+
+    - name: Lua 5.4.9 を取り込む (キャッシュ未ヒット時)
+      if: steps.cache-vendor.outputs.cache-hit != 'true'
+      shell: bash
+      run: bash scripts/fetch-lua.sh
+
+    - name: Vendor ファイルのタイムスタンプを固定 (DerivedData 再利用のため)
+      shell: bash
+      run: |
+        find Vendor/CRubberBand Vendor/CLua -type f -exec touch -t 202501010000 {} +
+
+    - name: アプリアイコンを用意する
+      shell: bash
+      run: |
+        set -e
+        test -f AppIcon-1024.png || { echo "error: AppIcon-1024.png がリポジトリ直下にありません"; exit 1; }
+        D=Assets.xcassets/AppIcon.appiconset
+        mkdir -p "$D"
+        cp AppIcon-1024.png "$D/AppIcon-1024.png"
+        printf '{\n  "info" : {\n    "author" : "xcode",\n    "version" : 1\n  }\n}\n' > Assets.xcassets/Contents.json
+        printf '{\n  "images" : [\n    {\n      "filename" : "AppIcon-1024.png",\n      "idiom" : "universal",\n      "platform" : "ios",\n      "size" : "1024x1024"\n    }\n  ],\n  "info" : {\n    "author" : "xcode",\n    "version" : 1\n  }\n}\n' > "$D/Contents.json"
+        python3 -c "import json; json.load(open('$D/Contents.json')); print('Contents.json OK')"
+
+    - name: XcodeGen で Xcode プロジェクトを作る
+      shell: bash
+      env:
+        HOMEBREW_NO_AUTO_UPDATE: "1"
+        HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      run: |
+        set -e
+        if ! command -v xcodegen >/dev/null 2>&1; then
+          brew install xcodegen
+        fi
+        xcodegen --version
+        xcodegen generate
+        ls -la MalodySlideEditor.xcodeproj Generated

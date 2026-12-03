@@ -4,7 +4,7 @@
 # 動くタイミング:
 #   1) main ブランチに変更を保存 (Commit) したとき  2) Actions タブの「Run workflow」ボタンを押したとき
 # 結果:
-#   リポジトリの Releases に「latest」が作られ、MalodySlideEditor.ipa と MalodySlideEditor-simulator.zip が入ります。
+#   リポジトリの Releases に「latest」が作られ、MalodySlideEditor.ipa (および指定時は MalodySlideEditor-simulator.zip) が入ります。
 
 name: ipaを作る
 
@@ -12,62 +12,44 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      build_simulator:
+        description: "Appetize 確認用の iPhone シミュレータ版 (.zip) もビルドする"
+        required: false
+        default: false
+        type: boolean
+
+# 連続 push 時に古いビルドを自動キャンセルしてランナー待ち時間を削減
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: write        # Releases に ipa を載せるために必要
 
 jobs:
-  build:
-    runs-on: macos-15    # GitHub が貸してくれる Mac (Xcode 入り)
-    timeout-minutes: 60
-
+  # 1) 単体テスト (iOS Simulator) — 実機 IPA ビルドと並列実行
+  test:
+    name: 単体テスト (iOS Simulator)
+    runs-on: macos-15
+    timeout-minutes: 30
     steps:
       - name: ソースを取ってくる
         uses: actions/checkout@v4
 
-      - name: Xcode のバージョンを表示
-        run: xcodebuild -version
+      - name: プロジェクトをセットアップ
+        id: setup
+        uses: ./.github/actions/setup-project
 
-      # Rubber Band 本体を取得し、Swift から参照できる C++ モジュールを用意する。
-      - name: Rubber Band を取り込む
-        run: |
-          set -e
-          git clone --depth 1 --branch v4.0.0 https://github.com/breakfastquay/rubberband.git /tmp/rb
-          D=Vendor/CRubberBand
-          mkdir -p "$D/include"
-          cp -R /tmp/rb/src "$D/src"
-          cp -R /tmp/rb/rubberband "$D/rubberband"
-          cp -R /tmp/rb/single "$D/single"
-          cp /tmp/rb/COPYING "$D/COPYING"
-          cp /tmp/rb/rubberband/rubberband-c.h "$D/include/rubberband-c.h"
-          printf 'module CRubberBand {\n    header "rubberband-c.h"\n    export *\n}\n' > "$D/include/module.modulemap"
+      - name: DerivedData (テスト用) をキャッシュ
+        uses: actions/cache@v4
+        with:
+          path: build/test
+          key: dd-test-${{ runner.os }}-${{ steps.setup.outputs.xcode-version }}-${{ hashFiles('project.yml', 'scripts/fetch-lua.sh') }}-${{ github.sha }}
+          restore-keys: |
+            dd-test-${{ runner.os }}-${{ steps.setup.outputs.xcode-version }}-${{ hashFiles('project.yml', 'scripts/fetch-lua.sh') }}-
 
-      # 公式 Lua 5.4.9 (MIT) の C ソースを取得して Vendor/CLua/src に展開する (iOS で使えないファイルは除外される)。
-      - name: Lua 5.4.9 を取り込む
-        run: bash scripts/fetch-lua.sh
-
-      # リポジトリ直下の AppIcon-1024.png から、アイコン用のアセットカタログを作る。
-      - name: アプリアイコンを用意する
-        run: |
-          set -e
-          test -f AppIcon-1024.png || { echo "error: AppIcon-1024.png がリポジトリ直下にありません"; exit 1; }
-          D=Assets.xcassets/AppIcon.appiconset
-          mkdir -p "$D"
-          cp AppIcon-1024.png "$D/AppIcon-1024.png"
-          printf '{\n  "info" : {\n    "author" : "xcode",\n    "version" : 1\n  }\n}\n' > Assets.xcassets/Contents.json
-          printf '{\n  "images" : [\n    {\n      "filename" : "AppIcon-1024.png",\n      "idiom" : "universal",\n      "platform" : "ios",\n      "size" : "1024x1024"\n    }\n  ],\n  "info" : {\n    "author" : "xcode",\n    "version" : 1\n  }\n}\n' > "$D/Contents.json"
-          python3 -c "import json; json.load(open('$D/Contents.json')); print('Contents.json OK')"
-
-      - name: XcodeGen で Xcode プロジェクトを作る
-        run: |
-          set -e
-          brew install xcodegen
-          xcodegen --version
-          xcodegen generate
-          ls -la MalodySlideEditor.xcodeproj Generated
-
-      - name: 単体テストを実行する (iOS Simulator)
-        timeout-minutes: 30
+      - name: 単体テストをビルド＆実行する (iOS Simulator)
         run: |
           set -o pipefail
           SIM_ID=$(xcrun simctl list devices available -j | python3 -c '
@@ -83,10 +65,25 @@ jobs:
           sys.exit(1)
           ')
           echo "Using simulator: $SIM_ID"
-          xcrun simctl boot "$SIM_ID" || true
-          xcrun simctl bootstatus "$SIM_ID" -b
+
+          # ビルドと並行してシミュレータをバックグラウンド起動し、起動待ち時間を隠蔽する
+          (xcrun simctl boot "$SIM_ID" || true; xcrun simctl bootstatus "$SIM_ID" -b) &
+          BOOT_PID=$!
+
           # arm64 シミュレータは ad-hoc 署名 (-) が必要なため、ここでは CODE_SIGNING_ALLOWED=NO を付けない
-          xcodebuild test \
+          xcodebuild build-for-testing \
+            -project MalodySlideEditor.xcodeproj \
+            -scheme MalodySlideEditor \
+            -destination "platform=iOS Simulator,id=$SIM_ID" \
+            -derivedDataPath build/test \
+            ONLY_ACTIVE_ARCH=YES \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            DEBUG_INFORMATION_FORMAT=dwarf \
+            2>&1 | tee test-build.log
+
+          wait "$BOOT_PID"
+
+          xcodebuild test-without-building \
             -project MalodySlideEditor.xcodeproj \
             -scheme MalodySlideEditor \
             -destination "platform=iOS Simulator,id=$SIM_ID" \
@@ -96,15 +93,53 @@ jobs:
             -default-test-execution-time-allowance 60 \
             2>&1 | tee test.log
 
-      - name: ビルド (署名なし)
+      - name: 失敗したときの要点
+        if: failure()
+        run: |
+          if [ -f test-build.log ]; then
+            echo "=== test-build.log のエラー ==="
+            grep -n "error:" test-build.log | head -40 || true
+            tail -40 test-build.log || true
+          fi
+          if [ -f test.log ]; then
+            echo "=== test.log のエラー ==="
+            grep -n -E "error:|Test Case .* failed" test.log | head -50 || true
+            tail -40 test.log || true
+          fi
+
+  # 2) 実機用 IPA ビルド (署名なし) — 単体テストと並列実行
+  build-ipa:
+    name: 実機 IPA ビルド (署名なし)
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: ソースを取ってくる
+        uses: actions/checkout@v4
+
+      - name: プロジェクトをセットアップ
+        id: setup
+        uses: ./.github/actions/setup-project
+
+      - name: DerivedData (実機 Release 用) をキャッシュ
+        uses: actions/cache@v4
+        with:
+          path: build/ipa
+          key: dd-ipa-${{ runner.os }}-${{ steps.setup.outputs.xcode-version }}-${{ hashFiles('project.yml', 'scripts/fetch-lua.sh') }}-${{ github.sha }}
+          restore-keys: |
+            dd-ipa-${{ runner.os }}-${{ steps.setup.outputs.xcode-version }}-${{ hashFiles('project.yml', 'scripts/fetch-lua.sh') }}-
+
+      - name: ビルド (署名なし Release)
         run: |
           set -o pipefail
-          xcodebuild archive \
+          xcodebuild build \
             -project MalodySlideEditor.xcodeproj \
             -scheme MalodySlideEditor \
             -configuration Release \
+            -sdk iphoneos \
             -destination 'generic/platform=iOS' \
-            -archivePath build/MalodySlideEditor.xcarchive \
+            -derivedDataPath build/ipa \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            DEBUG_INFORMATION_FORMAT=dwarf \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
@@ -112,10 +147,10 @@ jobs:
 
       - name: .app を ipa にまとめる
         run: |
-          APP=build/MalodySlideEditor.xcarchive/Products/Applications/MalodySlideEditor.app
+          APP=build/ipa/Build/Products/Release-iphoneos/MalodySlideEditor.app
           if [ ! -d "$APP" ]; then
             echo "error: .app が見つかりません: $APP" | tee -a build.log
-            find build -maxdepth 4 | tee -a build.log || true
+            find build/ipa -maxdepth 5 -name "*.app" | tee -a build.log || true
             exit 1
           fi
           rm -rf Payload MalodySlideEditor.ipa
@@ -128,9 +163,44 @@ jobs:
           zip -qry MalodySlideEditor.ipa Payload
           ls -lh MalodySlideEditor.ipa
 
-      # Appetize (ブラウザで動く iPhone シミュレータ) 用のビルド。実機用の ipa とは別物で、署名も要らない。
-      - name: iPhone シミュレータ用にもビルド (Appetize 確認用)
-        continue-on-error: true
+      - name: ipa を Actions の成果物として保存
+        uses: actions/upload-artifact@v4
+        with:
+          name: MalodySlideEditor-ipa
+          path: MalodySlideEditor.ipa
+
+      - name: 失敗したときの要点
+        if: failure()
+        run: |
+          if [ -f build.log ]; then
+            echo "=== build.log のエラー ==="
+            grep -n "error:" build.log | head -40 || true
+            tail -40 build.log || true
+          fi
+
+  # 3) Appetize 確認用シミュレータビルド (手動実行で build_simulator=true のときのみ並列実行)
+  build-simulator:
+    name: シミュレータ版ビルド (Appetize 用)
+    if: github.event_name == 'workflow_dispatch' && inputs.build_simulator == true
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - name: ソースを取ってくる
+        uses: actions/checkout@v4
+
+      - name: プロジェクトをセットアップ
+        id: setup
+        uses: ./.github/actions/setup-project
+
+      - name: DerivedData (シミュレータ Release 用) をキャッシュ
+        uses: actions/cache@v4
+        with:
+          path: build/sim
+          key: dd-sim-${{ runner.os }}-${{ steps.setup.outputs.xcode-version }}-${{ hashFiles('project.yml', 'scripts/fetch-lua.sh') }}-${{ github.sha }}
+          restore-keys: |
+            dd-sim-${{ runner.os }}-${{ steps.setup.outputs.xcode-version }}-${{ hashFiles('project.yml', 'scripts/fetch-lua.sh') }}-
+
+      - name: iPhone シミュレータ用にビルド (Appetize 確認用)
         run: |
           set -o pipefail
           if ! xcodebuild build \
@@ -141,6 +211,8 @@ jobs:
             -destination 'generic/platform=iOS Simulator' \
             -derivedDataPath build/sim \
             ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            DEBUG_INFORMATION_FORMAT=dwarf \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
@@ -161,6 +233,34 @@ jobs:
           ditto -c -k --keepParent "$APP" MalodySlideEditor-simulator.zip
           ls -lh MalodySlideEditor-simulator.zip
 
+      - name: シミュレータ版を成果物として保存
+        uses: actions/upload-artifact@v4
+        with:
+          name: MalodySlideEditor-simulator
+          path: MalodySlideEditor-simulator.zip
+
+  # 4) テスト＆ビルド通過後に Releases (latest) を更新
+  release:
+    name: Releases に公開
+    needs: [test, build-ipa, build-simulator]
+    if: >-
+      always() &&
+      needs.test.result == 'success' &&
+      needs.build-ipa.result == 'success' &&
+      (needs.build-simulator.result == 'success' || needs.build-simulator.result == 'skipped')
+    runs-on: ubuntu-latest
+    steps:
+      - name: ipa 成果物を取得
+        uses: actions/download-artifact@v4
+        with:
+          name: MalodySlideEditor-ipa
+
+      - name: シミュレータ版成果物を取得 (ビルド時のみ)
+        if: needs.build-simulator.result == 'success'
+        uses: actions/download-artifact@v4
+        with:
+          name: MalodySlideEditor-simulator
+
       - name: Releases に載せる (ipa を直接ダウンロードできるようにする)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -169,28 +269,9 @@ jobs:
           if [ -f MalodySlideEditor-simulator.zip ]; then
             FILES="$FILES MalodySlideEditor-simulator.zip"
           fi
-          gh release delete latest --yes --cleanup-tag || true
+          gh release delete latest --yes --cleanup-tag --repo "$GITHUB_REPOSITORY" || true
           gh release create latest $FILES \
+            --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
             --title "最新ビルド" \
-            --notes "MalodySlideEditor.ipa: SideStore で入れる用 (署名なし)。MalodySlideEditor-simulator.zip: Appetize で iPhone 表示を確かめる用。"
-
-      - name: ipa を Actions の成果物としても保存 (予備)
-        uses: actions/upload-artifact@v4
-        with:
-          name: MalodySlideEditor-ipa
-          path: MalodySlideEditor.ipa
-
-      - name: 失敗したときの要点
-        if: failure()
-        run: |
-          if [ -f test.log ]; then
-            echo "=== test.log のエラー ==="
-            grep -n -E "error:|Test Case .* failed" test.log | head -50 || true
-            tail -40 test.log || true
-          fi
-          if [ -f build.log ]; then
-            echo "=== build.log のエラー ==="
-            grep -n "error:" build.log | head -40 || true
-            tail -40 build.log || true
-          fi
+            --notes "MalodySlideEditor.ipa: SideStore で入れる用 (署名なし)。MalodySlideEditor-simulator.zip: Appetize で iPhone 表示を確かめる用 (手動実行でオプション有効時)。"
