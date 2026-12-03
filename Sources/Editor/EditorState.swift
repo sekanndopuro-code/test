@@ -60,7 +60,8 @@ enum LanePhase {
 enum LaneDragMode {
     case idle
     case place          // 空きスペースから始めた → 従来どおり配置
-    case ignore         // 選択解除に使ったタッチ / 取り消されたタッチ (何もしない)
+    case ignore         // 取り消されたタッチ / 無視するタッチ (何もしない)
+    case pendingDeselect // 空きスペースに触れた直後 (動かさず単指で離したときだけ選択解除)
     case pendingMove    // ノーツに触れた直後 (動かせば移動、動かさず離せば選択のON/OFF)
     case moving         // 選択中のノーツを移動中
     case legacy         // Remove / Select range / Slide modify (タップだけ)
@@ -196,6 +197,7 @@ final class EditorState {
     @ObservationIgnored private var resumeAfterRouteResync = false
     @ObservationIgnored private var lastAudioClockRevision = 0
     @ObservationIgnored private var lifecycleObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private var isApplyingUndoRedo = false
 
     private static let keyLookahead = 0.25
     private static let playLead = 0.05
@@ -261,6 +263,8 @@ final class EditorState {
     var dragTouchedID: NoteID? { get { tools.dragTouchedID } set { tools.dragTouchedID = newValue } }
     var dragToggleOnTap: Bool { get { tools.dragToggleOnTap } set { tools.dragToggleOnTap = newValue } }
     var multiFingerTouchActive: Bool { get { tools.multiFingerTouchActive } set { tools.multiFingerTouchActive = newValue } }
+    var multiFingerConsumed: Bool { get { tools.multiFingerConsumed } set { tools.multiFingerConsumed = newValue } }
+    var stashedSelectedIDs: Set<NoteID> { get { tools.stashedSelectedIDs } set { tools.stashedSelectedIDs = newValue } }
     var selectionBeforeLaneTouch: Set<NoteID> { get { tools.selectionBeforeLaneTouch } set { tools.selectionBeforeLaneTouch = newValue } }
     var moveTargets: [(index: Int, orig: Note)] { get { tools.moveTargets } set { tools.moveTargets = newValue } }
     var moveAnchorBeat: Beat { get { tools.moveAnchorBeat } set { tools.moveAnchorBeat = newValue } }
@@ -419,7 +423,7 @@ final class EditorState {
         }
         document.onChartDidChange = { [weak self] in
             guard let self = self else { return }
-            self.pruneSelection()
+            self.pruneSelection(preserveInStash: self.isApplyingUndoRedo)
             self.keyDirty = true
             self.scheduleWarm()
         }
@@ -906,18 +910,25 @@ final class EditorState {
         document.mutate(recordUndo: recordUndo, body)
     }
 
-    func pushUndo() { document.pushUndo() }
+    func pushUndo() {
+        tools.stashedSelectedIDs.removeAll()
+        document.pushUndo()
+    }
     func dropLastUndo() { document.dropLastUndo() }
 
     func undo() {
         guard !pluginRunning else { return }
         tools.modifySegIndex = nil
+        isApplyingUndoRedo = true
+        defer { isApplyingUndoRedo = false }
         _ = document.undo()
     }
 
     func redo() {
         guard !pluginRunning else { return }
         tools.modifySegIndex = nil
+        isApplyingUndoRedo = true
+        defer { isApplyingUndoRedo = false }
         _ = document.redo()
     }
 
@@ -925,13 +936,29 @@ final class EditorState {
         document.commitChartChange()
     }
 
-    func pruneSelection() {
+    func pruneSelection(preserveInStash: Bool = false) {
         if let id = tools.modifySlideID, indexOfNote(id: id) == nil { tools.modifySlideID = nil }
         if let j = tools.modifySegIndex {
             if let i = modifySlideIndex, j < document.chart.notes[i].segs.count {} else { tools.modifySegIndex = nil }
         }
+        if preserveInStash && !tools.stashedSelectedIDs.isEmpty {
+            let existing = Set(document.chart.notes.map(\.id))
+            let restored = tools.stashedSelectedIDs.intersection(existing)
+            if !restored.isEmpty {
+                tools.selectedIDs.formUnion(restored)
+                tools.stashedSelectedIDs.subtract(restored)
+            }
+        } else if !preserveInStash && !tools.stashedSelectedIDs.isEmpty {
+            tools.stashedSelectedIDs.removeAll()
+        }
         if tools.selectedIDs.isEmpty && tools.orderIDs.isEmpty { return }
-        if !tools.selectedIDs.isEmpty, let alive = aliveSubset(of: tools.selectedIDs) { tools.selectedIDs = alive }
+        if !tools.selectedIDs.isEmpty, let alive = aliveSubset(of: tools.selectedIDs) {
+            if preserveInStash {
+                let missing = tools.selectedIDs.subtracting(alive)
+                tools.stashedSelectedIDs.formUnion(missing)
+            }
+            tools.selectedIDs = alive
+        }
         if !tools.orderIDs.isEmpty, let alive = aliveSubset(of: Set(tools.orderIDs)) {
             tools.orderIDs = tools.orderIDs.filter { alive.contains($0) }
         }

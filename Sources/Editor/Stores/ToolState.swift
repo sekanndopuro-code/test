@@ -30,6 +30,8 @@ final class ToolState {
     @ObservationIgnored var dragTouchedID: NoteID? = nil
     @ObservationIgnored var dragToggleOnTap: Bool = false
     @ObservationIgnored var multiFingerTouchActive: Bool = false
+    @ObservationIgnored var multiFingerConsumed: Bool = false
+    @ObservationIgnored var stashedSelectedIDs: Set<NoteID> = []
     @ObservationIgnored var selectionBeforeLaneTouch: Set<NoteID> = []
     @ObservationIgnored var moveTargets: [(index: Int, orig: Note)] = []
     @ObservationIgnored var moveAnchorBeat: Beat = .zero
@@ -60,7 +62,7 @@ final class ToolState {
     private func handleToolTransition(from oldValue: EditTool, to newValue: EditTool) {
         if newValue == oldValue { return }
         if oldValue == .slide { slideDraft = nil }
-        if newValue == .remove && !selectedIDs.isEmpty { selectedIDs = [] }
+        if newValue == .remove { stashedSelectedIDs.removeAll(); if !selectedIDs.isEmpty { selectedIDs = [] } }
         if oldValue == .selectRange { rangeStart = nil; rangeEnd = nil }
         if oldValue == .lasso { lassoPoints = [] }
         if oldValue == .slideModify { modifySlideID = nil }
@@ -75,6 +77,8 @@ final class ToolState {
     /// 譜面リロード時に選択・一時操作状態を全クリアする
     func resetForReload() {
         selectedIDs = []
+        stashedSelectedIDs = []
+        multiFingerConsumed = false
         orderIDs = []
         modifySlideID = nil
         modifySegIndex = nil

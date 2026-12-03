@@ -82,7 +82,21 @@ enum PhonePreview {
     }
 }
 
-/// アプリ全体を包む。プレビューがオフ (または iPad 以外) のときは、中身をそのまま出すだけで何も変えない
+private struct HostSafeAreaInsetsKey: EnvironmentKey {
+    static let defaultValue: EdgeInsets = EdgeInsets()
+}
+
+extension EnvironmentValues {
+    /// `PhonePreviewHost` が `.ignoresSafeArea()` 適用前に計測した、実機ウインドウの安全領域インセット
+    var hostSafeAreaInsets: EdgeInsets {
+        get { self[HostSafeAreaInsetsKey.self] }
+        set { self[HostSafeAreaInsetsKey.self] = newValue }
+    }
+}
+
+/// アプリ全体を包む。プレビューがオフ (または iPad 以外) のときは、全画面 (ホームバー領域含む) で描画する。
+/// 外側の `GeometryReader` で実機の `safeAreaInsets` を計測して Environment へ渡しつつ、
+/// 内側の `ZStack` に `.ignoresSafeArea()` を付けることで、`.clipShape(shape)` が SafeArea 境界 (iPad 下部 20pt 等) を切り落とさないようにする。
 struct PhonePreviewHost<Content: View>: View {
     @AppStorage(PhonePreview.deviceKey) private var deviceRaw = PhonePreviewDevice.off.rawValue
     @AppStorage(PhonePreview.realSizeKey) private var realSize = false
@@ -105,32 +119,38 @@ struct PhonePreviewHost<Content: View>: View {
 
         // if/else で content の構造的 Identity を変えると RootView の @State (mcScoped 等) が破棄されるため、
         // 常に単一のツリー構造を維持し修飾子のみ切り替える。
-        ZStack {
-            if activeDevice != nil {
-                Color(white: 0.14).ignoresSafeArea()
-            }
+        GeometryReader { hostGeo in
+            let hostInsets = hostGeo.safeAreaInsets
+            ZStack {
+                if activeDevice != nil {
+                    Color(white: 0.14).ignoresSafeArea()
+                }
 
-            content
-                .frame(width: size?.width, height: size?.height)
-                .background(activeDevice != nil ? Color.black : Color.clear)
-                // 枠の外へはみ出すもの (右からスライドして出るパネルの待機位置など) は、実機では画面の外なので切り取る
-                .clipShape(shape)
-                .overlay {
-                    if let device = activeDevice {
-                        PhoneBezelOverlay(device: device)
+                content
+                    .frame(width: size?.width, height: size?.height)
+                    .background(activeDevice != nil ? Color.black : Color.clear)
+                    // 枠の外へはみ出すもの (右からスライドして出るパネルの待機位置など) は、実機では画面の外なので切り取る
+                    .clipShape(shape)
+                    .overlay {
+                        if let device = activeDevice {
+                            PhoneBezelOverlay(device: device)
+                        }
                     }
-                }
-                .overlay {
-                    if activeDevice != nil {
-                        shape.stroke(Color.white.opacity(0.35), lineWidth: 2)
+                    .overlay {
+                        if activeDevice != nil {
+                            shape.stroke(Color.white.opacity(0.35), lineWidth: 2)
+                        }
                     }
+                    .scaleEffect(activeDevice != nil && realSize ? PhonePreview.realSizeScale : 1)
+                    .environment(\.phonePreviewDevice, activeDevice ?? .off)
+                    .environment(\.hostSafeAreaInsets, hostInsets)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .ignoresSafeArea()
+            .overlay(alignment: .top) {
+                if let device = activeDevice, let size = size {
+                    caption(device: device, size: size)
                 }
-                .scaleEffect(activeDevice != nil && realSize ? PhonePreview.realSizeScale : 1)
-                .environment(\.phonePreviewDevice, activeDevice ?? .off)
-        }
-        .overlay(alignment: .top) {
-            if let device = activeDevice, let size = size {
-                caption(device: device, size: size)
             }
         }
     }

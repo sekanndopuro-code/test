@@ -162,6 +162,14 @@ struct LaneView: View {
             }
             .onEnded { v in
                 state.holdCancel()
+                if state.multiFingerConsumed {
+                    _ = state.cancelLaneTouchForMultiFinger()
+                    session = .idle
+                    touchStart = nil
+                    scrollOrigin = nil
+                    panBlocked = false
+                    return
+                }
                 // onChanged が1回も届かないまま離された (指が触れてすぐ離れた短いタップ。メニューを閉じた直後などに起きる) とき。
                 // これまでは session が idle のままで、タップが丸ごと無視されていた (Time range の始点・LASSO のタップ解除が反応しない)。
                 // 編集ツールのときだけ、ここで「始まり → 終わり」を続けて処理する
@@ -1131,6 +1139,7 @@ struct DesignCanvas<Content: View>: View {
 struct EditorHostView: View {
     let state: EditorState
     @Environment(\.phonePreviewDevice) private var previewDevice
+    @Environment(\.hostSafeAreaInsets) private var hostSafeArea
     @State private var keyboard = KeyboardObserver()
 
     var body: some View {
@@ -1143,9 +1152,15 @@ struct EditorHostView: View {
                 width: safeGeo.size.width + insets.leading + insets.trailing,
                 height: safeGeo.size.height + insets.top + insets.bottom
             )
+            let effectiveInsets = EdgeInsets(
+                top: max(insets.top, hostSafeArea.top),
+                leading: max(insets.leading, hostSafeArea.leading),
+                bottom: max(insets.bottom, hostSafeArea.bottom),
+                trailing: max(insets.trailing, hostSafeArea.trailing)
+            )
             let metrics = EditorLayoutMetrics.make(
                 screenSize: fullSize,
-                safeAreaInsets: insets,
+                safeAreaInsets: effectiveInsets,
                 previewDevice: previewDevice
             )
             ZStack {

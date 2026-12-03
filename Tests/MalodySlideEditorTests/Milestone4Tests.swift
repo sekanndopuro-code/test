@@ -713,4 +713,69 @@ final class Milestone4Tests: XCTestCase {
         XCTAssertFalse(state.showTestDialog)
         XCTAssertEqual(state.testLaunch?.skipBeforeMs, 2000, "BPM 120 の 4.0 拍から開始したとき skipBeforeMs == 2000 であること")
     }
+
+    // MARK: - Edit Undo / Redo 時の選択状態保持テスト
+
+    func testUndoRedoPreservesSelectedNotesAndRestoresStashedSelection() {
+        let n1 = Note(beat: Beat(1, 0, 1), x: 64, w: 48)
+        let state = makeEditorState(notes: [n1])
+        state.editing = true
+        state.tool = .note
+
+        // 別のノーツを追加してから、n1 を選択状態にする (選択は Undo 履歴に含まれない)
+        let n2 = Note(beat: Beat(2, 0, 1), x: 180, w: 48)
+        state.addNote(n2)
+        state.selectedIDs = [n1.id, n2.id]
+
+        // 1) Undo (n2 が盤面から消える) → n1 は選択されたまま、n2 は退避される
+        state.undo()
+        XCTAssertEqual(state.chart.notes.map(\.id), [n1.id])
+        XCTAssertEqual(state.selectedIDs, [n1.id], "Undo 後も盤面に残る n1 の選択が解除されないこと")
+
+        // 2) Redo (n2 が盤面に戻る) → n1 に加えて n2 の選択も復帰する
+        state.redo()
+        XCTAssertEqual(Set(state.chart.notes.map(\.id)), [n1.id, n2.id])
+        XCTAssertEqual(state.selectedIDs, [n1.id, n2.id], "Redo で戻った n2 の選択も維持されること")
+    }
+
+    func testMultiFingerUndoRedoOnEmptySpaceOrSmallJitterPreservesSelection() {
+        let n1 = Note(beat: Beat(1, 0, 1), x: 64, w: 48)
+        let n2 = Note(beat: Beat(2, 0, 1), x: 180, w: 48)
+        let state = makeEditorState(notes: [n1])
+        state.editing = true
+        state.tool = .note
+        state.twoFingerUndoRedo = true
+
+        state.addNote(n2)
+        state.selectedIDs = [n1.id]
+
+        let size = CGSize(width: 800, height: 800)
+        let g = state.geo(size)
+        let emptyPt = CGPoint(x: g.px(220), y: g.py(4.0))
+
+        // 1) 空きスペースで 2 本指タップ Undo (1 本目の指が空きスペースに 14pt ずれて着地しても選択が消えない)
+        state.multiFingerSequenceBegan()
+        state.laneTouch(start: emptyPt, current: emptyPt, size: size, phase: .began)
+        XCTAssertEqual(state.selectedIDs, [n1.id], "空きスペースに触れた瞬間に選択が即解除されないこと")
+        state.laneTouch(start: emptyPt, current: CGPoint(x: emptyPt.x + 14, y: emptyPt.y), size: size, phase: .changed)
+        state.multiFingerSecondFingerLanded()
+        state.multiFingerTapped(fingers: 2)
+        XCTAssertEqual(state.chart.notes.map(\.id), [n1.id], "2 本指タップで Undo が実行されること")
+        XCTAssertEqual(state.selectedIDs, [n1.id], "10〜20pt 動いた 2 本指タップでも選択が維持されること")
+
+        // 2) 3 本指タップ Redo の途中で既存ノーツに触れてしまった場合も元の選択が保たれること
+        let n1Pt = CGPoint(x: g.px(Double(n1.x)), y: g.py(n1.beat.value))
+        state.multiFingerSequenceBegan()
+        state.laneTouch(start: n1Pt, current: n1Pt, size: size, phase: .began)
+        state.multiFingerSecondFingerLanded()
+        state.multiFingerTapped(fingers: 3)
+        XCTAssertEqual(Set(state.chart.notes.map(\.id)), [n1.id, n2.id], "3 本指タップで Redo が実行されること")
+        XCTAssertEqual(state.selectedIDs, [n1.id], "3 本指タップ Redo 後も n1 の選択状態が維持されること")
+
+        // 3) 通常の単指空きスペースタップではこれまで通り選択解除されること
+        state.multiFingerSequenceBegan()
+        state.laneTouch(start: emptyPt, current: emptyPt, size: size, phase: .began)
+        state.laneTouch(start: emptyPt, current: emptyPt, size: size, phase: .ended)
+        XCTAssertTrue(state.selectedIDs.isEmpty, "単指の空きスペースタップでは選択解除されること")
+    }
 }

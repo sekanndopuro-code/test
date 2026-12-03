@@ -207,6 +207,7 @@ extension EditorState {
                 if rangeStart == nil || rangeEnd != nil {
                     rangeStart = b
                     rangeEnd = nil
+                    stashedSelectedIDs.removeAll()
                     selectedIDs = []
                     showToast("始点を設定しました。終点をタップしてください")
                 } else if let s = rangeStart {
@@ -261,7 +262,15 @@ extension EditorState {
         case .pendingMove:
             // 動かさずに離した: 選択中のノーツだったなら、そのノーツだけ選択から外す
             if phase == .ended && dragToggleOnTap && !dragMoved, let id = dragTouchedID {
+                stashedSelectedIDs.removeAll()
                 selectedIDs.remove(id)
+            }
+        case .pendingDeselect:
+            // 空きスペースへの単指タップ (10pt 未満で離した) のときだけ選択解除する。
+            // 2 本 / 3 本指タップの 1 本目だった場合、触れた瞬間に選択が消えないようにする。
+            if phase == .ended && !dragMoved {
+                stashedSelectedIDs.removeAll()
+                selectedIDs = []
             }
         case .segDrag:
             if dragMoved { dragSeg(current: current, g: g) }
@@ -284,18 +293,19 @@ extension EditorState {
     /// 置く・選択を変える・タップで消す、などは何もしないで、指を置いた直前の選択に戻す。
     /// すでに動かし始めたもの (ノーツの移動・seg のドラッグ・プラグイン) と、10pt 以上動いたタッチは、取り消さない (false)
     func cancelLaneTouchForMultiFinger() -> Bool {
-        guard !dragMoved else { return false }
+        // すでにノーツ移動・seg 移動・プラグイン操作へ入っていなければ、
+        // MultiFingerTapStateMachine (20pt 以内) との閾値差 (10pt) で復元漏れしないよう dragMoved に関わらず巻き戻す。
         switch dragMode {
         case .moving, .segDrag, .plugin:
             return false
         case .lasso:
             lassoPoints = []
-        case .idle, .place, .ignore, .pendingMove, .legacy:
+        case .idle, .place, .ignore, .pendingMove, .pendingDeselect, .legacy:
             break
         }
         if selectedIDs != selectionBeforeLaneTouch {
             selectedIDs = selectionBeforeLaneTouch
-            pruneSelection()                // Undo で消えたノーツが、選択に戻らないように
+            pruneSelection(preserveInStash: true)
         }
         resetDragState()
         return true
@@ -321,13 +331,13 @@ extension EditorState {
                 if selectedIDs.contains(id) {
                     dragToggleOnTap = true          // 動かさず離したら、このノーツの選択を外す
                 } else {
+                    stashedSelectedIDs.removeAll()
                     selectedIDs.insert(id)          // 触れたノーツを選択に追加 (そのまま動かすこともできる)
                     dragToggleOnTap = false
                 }
                 dragMode = .pendingMove
             } else if !selectedIDs.isEmpty {
-                selectedIDs = []                    // ノーツの無い所に触れたら選択解除 (配置はしない)
-                dragMode = .ignore
+                dragMode = .pendingDeselect         // 離した時に単指タップなら選択解除 (2本指Undoで消さないため)
             } else {
                 dragMode = .place
             }
@@ -695,6 +705,7 @@ extension EditorState {
         pushUndo()                                      // 1回の削除が Undo 1回分
         chart.notes.removeAll(where: { ids.contains($0.id) })
         let removed = before - chart.notes.count
+        stashedSelectedIDs.removeAll()
         selectedIDs = []
         chartChanged()
         showToast("ノーツを \(removed) 個削除しました")
@@ -724,6 +735,7 @@ extension EditorState {
     }
 
     private func lassoTap(at p: CGPoint, g: LaneGeo) {
+        stashedSelectedIDs.removeAll()
         if let i = hitNote(at: p, g: g) {
             let id = chart.notes[i].id
             if selectedIDs.contains(id) { selectedIDs.remove(id) } else { selectedIDs.insert(id) }
@@ -783,6 +795,7 @@ extension EditorState {
             found += 1
             if ids.insert(n.id).inserted { added += 1 }
         }
+        stashedSelectedIDs.removeAll()
         selectedIDs = ids
         if found == 0 {
             showToast("範囲内にノーツがありません")
@@ -836,6 +849,7 @@ extension EditorState {
     private func holdFired() {
         // 押している間にツールを選んだ / 選択が無くなったときは何もしない
         guard !laneToolActive, !selectedIDs.isEmpty else { return }
+        stashedSelectedIDs.removeAll()
         selectedIDs = []
         showToast("選択を解除しました")
     }
@@ -1016,6 +1030,7 @@ extension EditorState {
         for n in chart.notes where n.beat >= lo && n.beat <= hi {
             ids.insert(n.id)
         }
+        stashedSelectedIDs.removeAll()
         selectedIDs = ids
         showToast(ids.isEmpty ? "範囲内にノーツがありません" : "\(ids.count) 個のノーツを選択しました")
     }
@@ -1079,6 +1094,7 @@ extension EditorState {
             pasted.insert(m.id)
             chart.notes.append(m)
         }
+        stashedSelectedIDs.removeAll()
         selectedIDs = pasted
         chartChanged()
         showToast("\(clip.count) 個を貼り付けました")
