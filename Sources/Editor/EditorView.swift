@@ -369,8 +369,8 @@ struct StripView: View {
     var body: some View {
         let tick = state.viewport.displayTick
         let trigger = StripCanvasTrigger(
-            viewBeat: state.viewport.viewBeat,
-            zoomLevel: state.viewport.zoomLevel,
+            viewBeat: state.bpmDetectMode ? state.bpmDetect.viewSec : state.viewport.viewBeat,
+            zoomLevel: state.bpmDetectMode ? state.bpmDetect.visibleSec : state.viewport.zoomLevel,
             snapDen: state.viewport.snapDen,
             compactLayout: state.viewport.compactLayout,
             stripWidth: state.settings.stripWidth,
@@ -388,13 +388,22 @@ struct StripView: View {
                         .onChanged { v in
                             if origin == nil {
                                 if state.isPlaying { state.pause() }
-                                origin = state.viewBeat
-                                // スクロール量はズームに比例させる。ドラッグ中に別の指でズームが変わっても飛ばないよう、始めた時点の値で固定する
-                                scrollBeats = state.stripScrollBeats
+                                if state.bpmDetectMode {
+                                    origin = state.bpmDetect.viewSec
+                                    scrollBeats = max(0.05, state.bpmDetect.visibleSec)
+                                } else {
+                                    origin = state.viewBeat
+                                    // スクロール量はズームに比例させる。ドラッグ中に別の指でズームが変わっても飛ばないよう、始めた時点の値で固定する
+                                    scrollBeats = state.stripScrollBeats
+                                }
                             }
                             let ppb = Double(proxy.size.height) / scrollBeats
                             if let o = origin, v.translation.height != 0 {
-                                state.scrollViewBeat(o + Double(v.translation.height) / ppb)
+                                if state.bpmDetectMode {
+                                    state.setBPMDetectViewSec(o + Double(v.translation.height) / ppb)
+                                } else {
+                                    state.scrollViewBeat(o + Double(v.translation.height) / ppb)
+                                }
                             }
                         }
                         .onEnded { _ in origin = nil }
@@ -590,8 +599,8 @@ struct SeekView: View {
     var body: some View {
         let tick = state.viewport.displayTick
         let trigger = SeekCanvasTrigger(
-            viewBeat: state.viewport.viewBeat,
-            zoomLevel: state.viewport.zoomLevel,
+            viewBeat: state.bpmDetectMode ? state.bpmDetect.viewSec : state.viewport.viewBeat,
+            zoomLevel: state.bpmDetectMode ? state.bpmDetect.visibleSec : state.viewport.zoomLevel,
             docRevision: state.document.revision,
             notesRevision: state.document.chart.notesRevision,
             clampToSongLength: state.settings.clampToSongLength,
@@ -708,7 +717,7 @@ struct TimeLabelView: View {
     var body: some View {
         let tick = state.viewport.displayTick
         let trigger = TimeLabelCanvasTrigger(
-            viewBeat: state.viewport.viewBeat,
+            viewBeat: state.bpmDetectMode ? state.bpmDetect.viewSec : state.viewport.viewBeat,
             docRevision: state.document.revision,
             notesRevision: state.document.chart.notesRevision,
             compactLayout: state.viewport.compactLayout,
