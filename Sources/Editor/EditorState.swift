@@ -45,10 +45,12 @@ final class DiskBaseline: @unchecked Sendable {
 
 enum EditTool: Equatable {
     case unselected                      // どのツールも選んでいない (レーンの上下スライド/ピンチだけできる)
-    case note, wipe, slide, remove, lasso, order, plugin, selectRange, slideModify
+    case note, wipe, slide, remove, lasso, order, plugin, selectRange, slideModify, addSegment
 
     /// Note / Wipe / Slide (配置 + 既存ノーツの選択・移動ができるツール)
     var isPlacement: Bool { self == .note || self == .wipe || self == .slide }
+    /// Slide modify / Add segment (選択中スライドの seg を直接編集するツール)
+    var isSlideEditTool: Bool { self == .slideModify || self == .addSegment }
 }
 
 /// レーンを触っている間の段階
@@ -329,6 +331,7 @@ final class EditorState {
     var gridCenterAlign: Bool { get { settings.gridCenterAlign } set { settings.gridCenterAlign = newValue } }
     var allowNoteOverflow: Bool { get { settings.allowNoteOverflow } set { settings.allowNoteOverflow = newValue } }
     var allowSegVerticalMove: Bool { get { settings.allowSegVerticalMove } set { settings.allowSegVerticalMove = newValue } }
+    var addSegPromoteHead: Bool { get { settings.addSegPromoteHead } set { settings.addSegPromoteHead = newValue } }
     var snapViewToLFB: Bool { get { settings.snapViewToLFB } set { settings.snapViewToLFB = newValue } }
     var clampToSongLength: Bool { get { settings.clampToSongLength } set { settings.clampToSongLength = newValue } }
     var twoFingerUndoRedo: Bool { get { settings.twoFingerUndoRedo } set { settings.twoFingerUndoRedo = newValue } }

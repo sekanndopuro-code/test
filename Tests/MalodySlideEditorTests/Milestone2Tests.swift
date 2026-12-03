@@ -199,15 +199,25 @@ final class Milestone2Tests: XCTestCase {
         XCTAssertNil(tools.rangeStart)
         XCTAssertNil(tools.rangeEnd)
 
-        // .slideModify 突入で単一選択スライドが自動ターゲット化され、離脱でクリアされる
+        // .slideModify 突入で単一選択スライドが自動ターゲット化され、.addSegment 切替時は保持、離脱でクリアされる
         tools.isSlideNote = { $0 == 42 }
         tools.selectedIDs = [42]
         tools.tool = .slideModify
         XCTAssertEqual(tools.modifySlideID, 42)
         tools.modifySegIndex = 1
+        tools.tool = .addSegment
+        XCTAssertEqual(tools.modifySlideID, 42, ".slideModify -> .addSegment でターゲットが維持されること")
+        XCTAssertNil(tools.modifySegIndex)
         tools.tool = .unselected
         XCTAssertNil(tools.modifySlideID)
         XCTAssertNil(tools.modifySegIndex)
+
+        // .addSegment への直接突入でも単一選択スライドが自動ターゲット化される
+        tools.selectedIDs = [42]
+        tools.tool = .addSegment
+        XCTAssertEqual(tools.modifySlideID, 42)
+        tools.tool = .unselected
+        XCTAssertNil(tools.modifySlideID)
     }
 
     // MARK: - 4. EditorSettings (Isolated UserDefaults + Migration + Debounce Flush)
@@ -219,6 +229,10 @@ final class Milestone2Tests: XCTestCase {
 
         let settings = EditorSettings(defaults: ud)
         XCTAssertTrue(settings.allowUnorderedSeg, "旧キー allowNegativeSeg から引き継がれること")
+        XCTAssertFalse(settings.addSegPromoteHead, "addSegPromoteHead の初期値は false")
+        settings.addSegPromoteHead = true
+        let reloadedPromote = EditorSettings(defaults: ud)
+        XCTAssertTrue(reloadedPromote.addSegPromoteHead, "addSegPromoteHead が UserDefaults に永続化されること")
         XCTAssertEqual(settings.musicVolume, 1.0, accuracy: 1e-9)
         XCTAssertEqual(settings.noteVolume, 0.8, accuracy: 1e-9)
         XCTAssertEqual(settings.advPanelWidth, 196, accuracy: 1e-9)

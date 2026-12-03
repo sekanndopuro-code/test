@@ -65,10 +65,12 @@ final class ToolState {
         if newValue == .remove { stashedSelectedIDs.removeAll(); if !selectedIDs.isEmpty { selectedIDs = [] } }
         if oldValue == .selectRange { rangeStart = nil; rangeEnd = nil }
         if oldValue == .lasso { lassoPoints = [] }
-        if oldValue == .slideModify { modifySlideID = nil }
+        let wasSlideEdit = oldValue.isSlideEditTool
+        let isSlideEdit = newValue.isSlideEditTool
+        if wasSlideEdit && !isSlideEdit { modifySlideID = nil }
         if oldValue == .plugin && newValue != .plugin { onLeaveInteractivePlugin?() }
         if oldValue == .slideModify || newValue == .slideModify { modifySegIndex = nil }
-        if newValue == .slideModify, selectedIDs.count == 1, let id = selectedIDs.first,
+        if isSlideEdit, modifySlideID == nil, selectedIDs.count == 1, let id = selectedIDs.first,
            isSlideNote?(id) == true {
             modifySlideID = id
         }

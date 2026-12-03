@@ -807,6 +807,7 @@ enum SettingItemID: String, CaseIterable, Identifiable {
     // 編集 (Edit)
     case allowUnorderedSeg
     case allowSegVerticalMove
+    case addSegPromoteHead
     case gridCenterAlign
     case resnapExistingNotes
     case copyKeepsRangeOffset
@@ -839,7 +840,7 @@ enum SettingItemID: String, CaseIterable, Identifiable {
         switch self {
         case .musicVolume, .noteVolume, .noteSound, .sharpStretch:
             return .audio
-        case .allowUnorderedSeg, .allowSegVerticalMove, .gridCenterAlign,
+        case .allowUnorderedSeg, .allowSegVerticalMove, .addSegPromoteHead, .gridCenterAlign,
              .resnapExistingNotes, .copyKeepsRangeOffset, .allowNoteOverflow,
              .holdDeselectSec, .twoFingerUndoRedo:
             return .edit
@@ -861,6 +862,7 @@ enum SettingItemID: String, CaseIterable, Identifiable {
         case .sharpStretch: return "音の立ち上がりをはっきり"
         case .allowUnorderedSeg: return "時系列外の seg 配置を許可"
         case .allowSegVerticalMove: return "Slide modify で seg の縦移動を許可"
+        case .addSegPromoteHead: return "Add segment で始点より前を始点に繰り上げ"
         case .gridCenterAlign: return "Grid align 時にノーツ中心を吸着"
         case .resnapExistingNotes: return "既存ノーツを LFB に再スナップ"
         case .copyKeepsRangeOffset: return "Time range コピペで始点ズレを保存"
@@ -895,6 +897,8 @@ enum SettingItemID: String, CaseIterable, Identifiable {
             return "オフのとき (初期値): 直前に置いた seg (終点) より前の時間には、seg を置けません。Slide ツールでは、そこをタップすると「完」と同じく配置を終えます。Slide modify では、そこをタップすると選択が外れます。seg を縦にドラッグしても、前後の seg の時間を越えません。オンにすると、時間を行ったり来たりする seg や、始点より前 (beat がマイナス) の seg も置けます。"
         case .allowSegVerticalMove:
             return "オフのとき (初期値): Slide modify で seg を動かしても、横 (x) にだけ動きます。時間 (拍) は変わりません。オンにすると、縦にも動かせます (1/n 拍に吸着)。"
+        case .addSegPromoteHead:
+            return "オフのとき (初期値): Add segment で始点より前の拍をタップすると、「時系列外の seg 配置を許可」がオフなら追加せず通知します (オンなら先頭にマイナス拍の seg を挿入します)。オンにすると、タップした位置を新しい始点に繰り上げ、元の始点と既存 seg の相対位置を自動でずらします。"
         case .gridCenterAlign:
             return "オンのとき (初期値・本家と同じ): ノーツを動かすと、動かした先でいちばん近いグリッド線に中心が吸着します。置いたときと同じ座標になるので、グリッドに乗っていないノーツを動かして、置いたノーツに重ねても中心が必ずそろいます。スライドは始点と各 seg の中心がそれぞれ吸着します。オフにすると、動かす前の位置から「グリッド1マスの整数倍」だけずらす固定変位になります。"
         case .resnapExistingNotes:
@@ -940,6 +944,7 @@ enum SettingItemID: String, CaseIterable, Identifiable {
         case .sharpStretch: return ["立ち上がり", "ドラム", "伸ばす", "窓", "stretch", "再生速度"]
         case .allowUnorderedSeg: return ["seg", "スライド", "slide", "時系列", "マイナス", "beat"]
         case .allowSegVerticalMove: return ["seg", "スライド", "slide", "modify", "縦", "移動"]
+        case .addSegPromoteHead: return ["seg", "segment", "add", "スライド", "slide", "中継点", "始点", "繰り上げ"]
         case .gridCenterAlign: return ["grid", "グリッド", "align", "中心", "吸着", "スナップ"]
         case .resnapExistingNotes: return ["スナップ", "lfb", "再スナップ", "ズレ", "移動"]
         case .copyKeepsRangeOffset: return ["time range", "コピペ", "copy", "paste", "始点", "ズレ", "同時押し"]
@@ -1317,6 +1322,8 @@ private struct SettingWindowContent: View {
             return state.allowUnorderedSeg != EditorSettings.defaultAllowUnorderedSeg
         case .allowSegVerticalMove:
             return state.allowSegVerticalMove != EditorSettings.defaultAllowSegVerticalMove
+        case .addSegPromoteHead:
+            return state.addSegPromoteHead != EditorSettings.defaultAddSegPromoteHead
         case .gridCenterAlign:
             return state.gridCenterAlign != EditorSettings.defaultGridCenterAlign
         case .resnapExistingNotes:
@@ -1388,6 +1395,8 @@ private struct SettingWindowContent: View {
             checkItem(id: id, isOn: $state.allowUnorderedSeg)
         case .allowSegVerticalMove:
             checkItem(id: id, isOn: $state.allowSegVerticalMove)
+        case .addSegPromoteHead:
+            checkItem(id: id, isOn: $state.addSegPromoteHead)
         case .gridCenterAlign:
             checkItem(id: id, isOn: $state.gridCenterAlign)
         case .resnapExistingNotes:

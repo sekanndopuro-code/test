@@ -10,7 +10,7 @@ import SwiftUI
 // 同じく本家に無い「Lasso」は、点線の輪と、そこから垂れる縄 (パスで描いている)。
 
 enum MoreMenuIconKind {
-    case copy, paste, timeRange, lasso, flip, grid, slideModify, slideToWipe, wipeToSlide
+    case copy, paste, timeRange, lasso, flip, grid, slideModify, addSegment, slideToWipe, wipeToSlide
 }
 
 struct MoreMenuIcon: View {
@@ -31,6 +31,7 @@ struct MoreMenuIcon: View {
             case .flip:        VectorIconPath.draw(MoreMenuIconData.flipPath, in: ctx, at: center, color: color)
             case .grid:        VectorIconPath.draw(MoreMenuIconData.gridPath, in: ctx, at: center, color: color)
             case .slideModify: VectorIconPath.draw(MoreMenuIconData.slideModifyPath, in: ctx, at: center, color: color)
+            case .addSegment:  Self.drawAddSegment(ctx, center: center, color: color)
             case .slideToWipe: VectorIconPath.draw(MoreMenuIconData.slideToWipePath, in: ctx, at: center, color: color)
             case .wipeToSlide: VectorIconPath.draw(MoreMenuIconData.wipeToSlidePath, in: ctx, at: center, color: color)
             }
@@ -70,6 +71,29 @@ struct MoreMenuIcon: View {
     /// Time range: 角の丸い正方形 (外形 29pt) の中に、上向きの矢印。線の太さは本家のアイコンと同じ 約 3.6pt
     private static func drawTimeRange(_ ctx: GraphicsContext, center c: CGPoint, color: Color) {
         VectorIconPath.stroke(Self.timeRangePath, in: ctx, at: c, color: color, style: Self.timeRangeStyle)
+    }
+
+    private static let addSegmentStyle = StrokeStyle(lineWidth: 3.3, lineCap: .round, lineJoin: .round)
+    private static let addSegmentPath: Path = {
+        var p = Path()
+        // スライドの線 (左下 → 中央の丸 → 右上)
+        p.move(to: CGPoint(x: -11.5, y: 11.5))
+        p.addLine(to: CGPoint(x: -3.5, y: 3.5))
+        p.move(to: CGPoint(x: 3.5, y: -3.5))
+        p.addLine(to: CGPoint(x: 11.5, y: -11.5))
+        // 中継点の丸
+        p.addEllipse(in: CGRect(x: -4.5, y: -4.5, width: 9, height: 9))
+        // 右下の「+」記号
+        p.move(to: CGPoint(x: 4.0, y: 8.5))
+        p.addLine(to: CGPoint(x: 13.0, y: 8.5))
+        p.move(to: CGPoint(x: 8.5, y: 4.0))
+        p.addLine(to: CGPoint(x: 8.5, y: 13.0))
+        return p
+    }()
+
+    /// Add segment: スライド線の中央に中継点の丸と、右下に「+」記号
+    private static func drawAddSegment(_ ctx: GraphicsContext, center c: CGPoint, color: Color) {
+        VectorIconPath.stroke(Self.addSegmentPath, in: ctx, at: c, color: color, style: Self.addSegmentStyle)
     }
 }
 

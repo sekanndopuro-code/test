@@ -1447,7 +1447,7 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
         }
 
         private func appendSlideModify(into verts: inout [SolidVertex], g: LaneGeo, ox: Float, state: EditorState) {
-            guard state.tool == .slideModify, let id = state.modifySlideID,
+            guard state.tool.isSlideEditTool, let id = state.modifySlideID,
                   let ni = state.indexOfNote(id: id) else { return }
             let n = state.chart.notes[ni]
             for j in n.segs.indices {

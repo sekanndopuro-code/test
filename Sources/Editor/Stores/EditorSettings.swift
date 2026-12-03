@@ -45,6 +45,7 @@ final class EditorSettings {
     static let defaultGridCenterAlign: Bool = true
     static let defaultAllowNoteOverflow: Bool = false
     static let defaultAllowSegVerticalMove: Bool = false
+    static let defaultAddSegPromoteHead: Bool = false
     static let defaultSnapViewToLFB: Bool = true
     static let defaultClampToSongLength: Bool = true
     static let defaultTwoFingerUndoRedo: Bool = false
@@ -250,6 +251,12 @@ final class EditorSettings {
             persistImmediate(allowSegVerticalMove, forKey: "editor.allowSegVerticalMove")
         }
     }
+    var addSegPromoteHead: Bool = false {
+        didSet {
+            guard !isLoading else { return }
+            persistImmediate(addSegPromoteHead, forKey: "editor.addSegPromoteHead")
+        }
+    }
     var snapViewToLFB: Bool = true {
         didSet {
             guard !isLoading else { return }
@@ -334,6 +341,7 @@ final class EditorSettings {
             allowUnorderedSeg = v
         }
         if let v = ud.object(forKey: "editor.allowSegVerticalMove") as? Bool { allowSegVerticalMove = v }
+        if let v = ud.object(forKey: "editor.addSegPromoteHead") as? Bool { addSegPromoteHead = v }
         if let v = ud.object(forKey: "editor.snapViewToLFB") as? Bool { snapViewToLFB = v }
         if let v = ud.object(forKey: "editor.clampToSongLength") as? Bool { clampToSongLength = v }
         if let v = ud.object(forKey: "editor.twoFingerUndoRedo") as? Bool { twoFingerUndoRedo = v }

@@ -1045,7 +1045,7 @@ struct RightPanel: View {
             }
             .frame(height: pitch)
             PanelButton(glyph: "•••",
-                        active: state.popup == .more || state.tool == .selectRange || state.tool == .lasso || state.tool == .slideModify,
+                        active: state.popup == .more || state.tool == .selectRange || state.tool == .lasso || state.tool.isSlideEditTool,
                         icon: { PanelIconView(kind: .more, color: $0) }) {
                 state.popup = state.popup == .more ? .none : .more
             }
@@ -1379,7 +1379,7 @@ private struct PopupOverlay: View {
     private static let morePad: CGFloat = 2
     private static let moreTextX: CGFloat = 54.5
     private static let moreTopAboveButton: CGFloat = 263
-    private static let moreRowCount = 9
+    private static let moreRowCount = 10
     private static let reviewWidth: CGFloat = 310
     private static let reviewRowHeight: CGFloat = 58
     private static let reviewPad: CGFloat = 4
@@ -1570,6 +1570,13 @@ private struct PopupOverlay: View {
             moreItem("Slide modify", icon: .slideModify, active: state.tool == .slideModify) {
                 state.popup = .none
                 state.tool = .slideModify
+            }
+            moreItem("Add segment", icon: .addSegment, active: state.tool == .addSegment) {
+                state.popup = .none
+                state.toggleTool(.addSegment)
+                if state.tool == .addSegment && state.modifySlideID == nil {
+                    state.showToast("中継点を追加するスライドをタップして選択してください")
+                }
             }
             moreItem("Slide to Wipe", icon: .slideToWipe) { state.popup = .none; state.slideToWipe() }
             moreItem("Wipe to Slide", icon: .wipeToSlide) { state.popup = .none; state.wipeToSlide() }

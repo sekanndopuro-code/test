@@ -778,4 +778,84 @@ final class Milestone4Tests: XCTestCase {
         state.laneTouch(start: emptyPt, current: emptyPt, size: size, phase: .ended)
         XCTAssertTrue(state.selectedIDs.isEmpty, "単指の空きスペースタップでは選択解除されること")
     }
+
+    func testAddSegmentToolInsertionAndHeadPromotion() {
+        let slide = Note(
+            beat: Beat(1, 0, 1),
+            x: 64,
+            w: 48,
+            segs: [Seg(beat: Beat(3, 0, 1), x: 128)] // 絶対拍 4, 絶対 x 192
+        )
+        let state = makeEditorState(notes: [slide])
+        state.editing = true
+        state.selectedIDs = [slide.id]
+        state.tool = .addSegment
+        XCTAssertEqual(state.modifySlideID, slide.id, "Add segment 突入で単一選択スライドが自動ターゲット化されること")
+
+        // 1) 中間への時系列挿入 (beat 2, x 160)
+        XCTAssertTrue(state.insertSegAt(note: 0, beat: Beat(2, 0, 1), x: 160))
+        XCTAssertEqual(state.chart.notes[0].segs.count, 2)
+        XCTAssertEqual(state.chart.notes[0].segs[0].beat, Beat(1, 0, 1))
+        XCTAssertEqual(state.chart.notes[0].segs[0].x, 96)
+        XCTAssertEqual(state.chart.notes[0].segs[1].beat, Beat(3, 0, 1))
+        XCTAssertEqual(state.chart.notes[0].segs[1].x, 128)
+
+        // 2) 同一拍・異なる X の挿入を許可 (beat 2, x 200 -> 既存 beat 2 の直後)
+        XCTAssertTrue(state.insertSegAt(note: 0, beat: Beat(2, 0, 1), x: 200))
+        XCTAssertEqual(state.chart.notes[0].segs.count, 3)
+        XCTAssertEqual(state.chart.notes[0].segs[1].beat, Beat(1, 0, 1))
+        XCTAssertEqual(state.chart.notes[0].segs[1].x, 136)
+
+        // 3) 完全一致の重複位置は拒否 (Undo も積まれない)
+        let undoBeforeDup = state.undoCount
+        XCTAssertFalse(state.insertSegAt(note: 0, beat: Beat(2, 0, 1), x: 160))
+        XCTAssertEqual(state.undoCount, undoBeforeDup)
+        XCTAssertEqual(state.chart.notes[0].segs.count, 3)
+
+        // 4) 終点より後ろへの追記 (beat 5, x 80)
+        XCTAssertTrue(state.insertSegAt(note: 0, beat: Beat(5, 0, 1), x: 80))
+        XCTAssertEqual(state.chart.notes[0].segs.count, 4)
+        XCTAssertEqual(state.chart.notes[0].segs.last?.beat, Beat(4, 0, 1))
+        XCTAssertEqual(state.chart.notes[0].segs.last?.x, 16)
+
+        // 5) 始点より前: 初期設定 (addSegPromoteHead=false, allowUnorderedSeg=false) では拒否
+        XCTAssertFalse(state.addSegPromoteHead)
+        XCTAssertFalse(state.allowUnorderedSeg)
+        XCTAssertFalse(state.insertSegAt(note: 0, beat: Beat(0, 2, 4), x: 32))
+        XCTAssertEqual(state.chart.notes[0].segs.count, 4)
+
+        // 6) 始点より前: allowUnorderedSeg=true なら先頭にマイナス拍の seg を挿入
+        state.allowUnorderedSeg = true
+        XCTAssertTrue(state.insertSegAt(note: 0, beat: Beat(0, 2, 4), x: 32))
+        XCTAssertEqual(state.chart.notes[0].segs.count, 5)
+        XCTAssertEqual(state.chart.notes[0].segs[0].beat, Beat(0, 2, 4) - Beat(1, 0, 1))
+        XCTAssertEqual(state.chart.notes[0].segs[0].x, -32)
+        state.undo()
+        XCTAssertEqual(state.chart.notes[0].segs.count, 4)
+
+        // 7) 始点より前: addSegPromoteHead=true なら新始点へ繰り上げ、既存点の絶対座標を保存
+        state.allowUnorderedSeg = false
+        state.addSegPromoteHead = true
+        let origAbsPoints: [(Beat, Int)] = [(state.chart.notes[0].beat, state.chart.notes[0].x)]
+            + state.chart.notes[0].segs.map { (state.chart.notes[0].beat + $0.beat, state.chart.notes[0].x + $0.x) }
+        XCTAssertTrue(state.insertSegAt(note: 0, beat: Beat(0, 2, 4), x: 32))
+        let promoted = state.chart.notes[0]
+        XCTAssertEqual(promoted.beat, Beat(0, 2, 4))
+        XCTAssertEqual(promoted.x, 32)
+        XCTAssertEqual(promoted.segs.count, 5)
+        let shiftedAbsPoints = promoted.segs.map { (promoted.beat + $0.beat, promoted.x + $0.x) }
+        for (expected, actual) in zip(origAbsPoints, shiftedAbsPoints) {
+            XCTAssertEqual(actual.0, expected.0, "始点繰り上げ後も絶対拍が一致すること")
+            XCTAssertEqual(actual.1, expected.1, "始点繰り上げ後も絶対 X が一致すること")
+        }
+        state.undo()
+        XCTAssertEqual(state.chart.notes[0].beat, Beat(1, 0, 1))
+        XCTAssertEqual(state.chart.notes[0].x, 64)
+        XCTAssertEqual(state.chart.notes[0].segs.count, 4)
+
+        // 8) Add segment 中の Remove ボタンはスライドを削除せず Remove ツールへ切り替えるだけ
+        state.removeButtonTapped()
+        XCTAssertEqual(state.tool, .remove)
+        XCTAssertEqual(state.chart.notes.count, 1)
+    }
 }
