@@ -1395,12 +1395,20 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
             let calc = state.bpmDetect.computed()
             let activeSeg = state.bpmDetectActiveSegment()
 
-            // 2) 仮グリッド（仮クリック ON 時）
+            // 2) 仮グリッド（仮クリック ON 時: 選択中は画面全体、未選択時は全区間を区間範囲でクリップ描画）
             if state.bpmDetect.previewClick {
-                let targetSegs: [BPMDetectSegment] = activeSeg.map { [$0] } ?? calc.segments
+                let hasSel = !state.bpmDetect.selectedIDs.isEmpty
+                let targetSegs: [BPMDetectSegment] = (hasSel && activeSeg != nil) ? [activeSeg!] : calc.segments
                 let gridCol = RGBA8(r: 80, g: 245, b: 190, a: 155)
-                for seg in targetSegs {
-                    let times = seg.previewBeatTimes(clampedTo: max(0.0, loSec)...max(0.0, hiSec))
+                for (i, seg) in targetSegs.enumerated() {
+                    let segLo = hasSel
+                        ? max(0.0, loSec)
+                        : max(0.0, max(loSec, seg.fromMs / 1000.0))
+                    let segHi = (hasSel || i == targetSegs.count - 1)
+                        ? max(0.0, hiSec)
+                        : min(max(0.0, hiSec), seg.toMs / 1000.0)
+                    if segHi < segLo { continue }
+                    let times = seg.previewBeatTimes(clampedTo: segLo...segHi, maxCount: 512, allowStride: true)
                     for t in times {
                         let y = Float(g.py(t))
                         if y < -2 || y > Float(g.H) + 2 { continue }

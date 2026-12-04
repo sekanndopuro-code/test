@@ -217,8 +217,8 @@ final class EditorState {
     var totalSec: Double { document.totalSec }
     var ignoredBeatCount: Int { document.ignoredBeatCount }
     var maxBeat: Double { document.maxBeat }
-    var undoCount: Int { document.undoCount }
-    var redoCount: Int { document.redoCount }
+    var undoCount: Int { bpmDetect.active ? bpmDetect.undoCount : document.undoCount }
+    var redoCount: Int { bpmDetect.active ? bpmDetect.redoCount : document.redoCount }
     var saveState: SaveState { get { document.saveState } set { document.saveState = newValue } }
     var saveStatus: String { document.saveStatus }
     var diskConflict: Bool { get { document.diskConflict } set { document.diskConflict = newValue } }
@@ -958,6 +958,13 @@ final class EditorState {
     func dropLastUndo() { document.dropLastUndo() }
 
     func undo() {
+        if bpmDetect.active {
+            if bpmDetect.undo() {
+                saveBPMDetect()
+                markKeySoundsDirty()
+            }
+            return
+        }
         guard !pluginRunning else { return }
         tools.modifySegIndex = nil
         isApplyingUndoRedo = true
@@ -966,6 +973,13 @@ final class EditorState {
     }
 
     func redo() {
+        if bpmDetect.active {
+            if bpmDetect.redo() {
+                saveBPMDetect()
+                markKeySoundsDirty()
+            }
+            return
+        }
         guard !pluginRunning else { return }
         tools.modifySegIndex = nil
         isApplyingUndoRedo = true

@@ -302,6 +302,9 @@ extension EditorState {
     /// 置く・選択を変える・タップで消す、などは何もしないで、指を置いた直前の選択に戻す。
     /// すでに動かし始めたもの (ノーツの移動・seg のドラッグ・プラグイン) と、10pt 以上動いたタッチは、取り消さない (false)
     func cancelLaneTouchForMultiFinger() -> Bool {
+        if bpmDetect.active {
+            return cancelBPMDetectTouchForMultiFinger()
+        }
         // すでにノーツ移動・seg 移動・プラグイン操作へ入っていなければ、
         // MultiFingerTapStateMachine (20pt 以内) との閾値差 (10pt) で復元漏れしないよう dragMoved に関わらず巻き戻す。
         switch dragMode {

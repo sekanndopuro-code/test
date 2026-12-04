@@ -12,8 +12,7 @@ extension EditorState {
         overlay.popup = .none
         overlay.metaOpen = false
         overlay.closeSidePanel()
-        tools.editing = false
-        tools.tool = .unselected
+        if tools.editing { leaveEdit() }
         tools.lassoPoints = []
         setFX(false)
 
@@ -27,6 +26,7 @@ extension EditorState {
 
     /// BPM特定モードを終了して通常エディターへ戻る（マーカーはローカル保存して保持）。
     func leaveBPMDetectMode() {
+        guard bpmDetect.active else { return }
         if viewport.isPlaying { pause() }
         overlay.popup = .none
         overlay.closeSidePanel()
@@ -44,15 +44,18 @@ extension EditorState {
         let pathKey = document.mcURL.standardizedFileURL.path
         if bpmDetect.loadedForChartPath == pathKey { return }
         bpmDetect.loadedForChartPath = pathKey
+        bpmDetect.clearHistory()
         if let saved = BPMDetectPersistence.load(for: document.mcURL, directory: directory) {
             bpmDetect.anchor = saved.anchor
             bpmDetect.markers = saved.markers
             bpmDetect.previewClick = saved.previewClick
+            bpmDetect.snapFirstMarker = saved.snapFirstMarker
             bpmDetect.selectedIDs = []
         } else {
             bpmDetect.anchor = BPMDetectAnchor(.zero)
             bpmDetect.markers = []
             bpmDetect.previewClick = false
+            bpmDetect.snapFirstMarker = false
             bpmDetect.selectedIDs = []
         }
     }
@@ -62,13 +65,15 @@ extension EditorState {
         let data = BPMDetectStoreData(
             anchor: bpmDetect.anchor,
             markers: bpmDetect.markers,
-            previewClick: bpmDetect.previewClick
+            previewClick: bpmDetect.previewClick,
+            snapFirstMarker: bpmDetect.snapFirstMarker
         )
         BPMDetectPersistence.save(data, for: document.mcURL, directory: directory)
     }
 
-    /// 2本指ピンチ開始時に、進行中の単指タッチ（誤配置・途中ドラッグ）を元に戻してキャンセルする
+    /// 2本指ピンチ開始時に、進行中の単指タッチ（誤配置・途中ドラッグ・スクロール）を元に戻してキャンセルする。
     func cancelBPMDetectTouchForPinch() {
+        holdCancel()
         if bpmDetect.dragMode == .moving && bpmDetect.dragMoved && !bpmDetect.moveTargets.isEmpty {
             for t in bpmDetect.moveTargets {
                 if let idx = bpmDetect.markers.firstIndex(where: { $0.id == t.id }) {
@@ -76,14 +81,46 @@ extension EditorState {
                     bpmDetect.markers[idx].x = t.origX
                 }
             }
+            bpmDetect.anchor = bpmDetect.dragOrigAnchor
+            if bpmDetect.dragSnapshotPushed {
+                bpmDetect.dropLastUndo()
+            }
             markKeySoundsDirty()
+        } else if bpmDetect.dragMode == .pendingPanOrTap && bpmDetect.dragMoved {
+            bpmDetect.viewSec = bpmDetect.dragOrigScrollSec
         }
         tools.lassoPoints = []
-        bpmDetect.dragMode = .idle
-        bpmDetect.dragMoved = false
-        bpmDetect.dragTouchedID = nil
-        bpmDetect.dragToggleOnTap = false
-        bpmDetect.moveTargets = []
+        bpmDetect.resetTransientTools()
+    }
+
+    /// 2本 / 3本指タップ（Undo / Redo）発生時に、1本目の指の未確定タッチを取り消して元の選択へ戻す。
+    func cancelBPMDetectTouchForMultiFinger() -> Bool {
+        if bpmDetect.tool == .lasso {
+            tools.lassoPoints = []
+            if let before = bpmDetect.selectionBeforeLaneTouch, bpmDetect.selectedIDs != before {
+                bpmDetect.selectedIDs = before
+            }
+            bpmDetect.resetTransientTools()
+            return true
+        }
+        switch bpmDetect.dragMode {
+        case .moving:
+            if bpmDetect.dragMoved {
+                return false
+            }
+        case .pendingPanOrTap:
+            if bpmDetect.dragMoved {
+                return false
+            }
+        case .idle:
+            bpmDetect.selectionBeforeLaneTouch = nil
+            return true
+        }
+        if let before = bpmDetect.selectionBeforeLaneTouch, bpmDetect.selectedIDs != before {
+            bpmDetect.selectedIDs = before
+        }
+        bpmDetect.resetTransientTools()
+        return true
     }
 
     // MARK: ビューポート操作 (実時間 sec 軸)
@@ -100,7 +137,7 @@ extension EditorState {
         bpmDetect.viewSec = clampedBPMDetectSec(s)
     }
 
-    // MARK: ツール切替・削除・仮クリック
+    // MARK: ツール切替・削除・仮クリック・基準スナップ
 
     func toggleBPMDetectTool(_ t: EditTool) {
         overlay.popup = .none
@@ -130,16 +167,48 @@ extension EditorState {
     func removeSelectedBPMMarkers() -> Int {
         let ids = bpmDetect.selectedIDs
         guard !ids.isEmpty else { return 0 }
+        let prevCalc = bpmDetect.computed()
+        let prevFirstID = prevCalc.ordered.first?.id
+        bpmDetect.pushUndo()
         let before = bpmDetect.markers.count
         bpmDetect.markers.removeAll { ids.contains($0.id) }
         bpmDetect.selectedIDs = []
         let removed = before - bpmDetect.markers.count
         if removed > 0 {
-            reanchorIfNeededAfterRemoval()
+            reanchorAfterBPMRemoval(prevBeatsByID: prevCalc.beatsByID, prevFirstID: prevFirstID)
             saveBPMDetect()
             markKeySoundsDirty()
+        } else {
+            bpmDetect.dropLastUndo()
         }
         return removed
+    }
+
+    /// すべての測定マーカーを一括削除する（専用 Undo で復元可能）。
+    func clearAllBPMMarkers() {
+        guard !bpmDetect.markers.isEmpty else { return }
+        bpmDetect.pushUndo()
+        bpmDetect.markers = []
+        bpmDetect.selectedIDs = []
+        bpmDetect.anchor = BPMDetectAnchor(.zero)
+        saveBPMDetect()
+        markKeySoundsDirty()
+        showToast("すべての測定ノーツを削除しました")
+    }
+
+    /// 先頭マーカーが削除されたとき、新しく先頭になったマーカーが直前に持っていた Beat をアンカーへ引き継ぐ。
+    private func reanchorAfterBPMRemoval(prevBeatsByID: [UUID: Beat], prevFirstID: UUID?) {
+        if bpmDetect.markers.isEmpty {
+            bpmDetect.anchor = BPMDetectAnchor(.zero)
+            return
+        }
+        let newOrdered = BPMDetectCalculator.sortedMarkers(bpmDetect.markers)
+        if let newFirst = newOrdered.first,
+           let oldFirstID = prevFirstID,
+           newFirst.id != oldFirstID,
+           let prevBeat = prevBeatsByID[newFirst.id] {
+            bpmDetect.anchor = BPMDetectAnchor(prevBeat)
+        }
     }
 
     func beginBPMDetectSelectRange() {
@@ -157,22 +226,32 @@ extension EditorState {
         markKeySoundsDirty()
     }
 
-    // MARK: アクティブマーカー・アクティブ区間・拍数変更・確定
+    func toggleBPMDetectSnapFirstMarker() {
+        bpmDetect.snapFirstMarker.toggle()
+        saveBPMDetect()
+        showToast(
+            bpmDetect.snapFirstMarker
+                ? "1個目の既存BPM自動スナップ: ON"
+                : "1個目の既存BPM自動スナップ: OFF (自由配置)"
+        )
+    }
 
-    /// フローティングバーに表示する対象マーカー（選択中があればその最後、なければ先頭/末尾）
-    func bpmDetectFocusedMarker() -> (marker: BPMDetectMarker, beat: Beat)? {
+    // MARK: アクティブマーカー・アクティブ区間・微調整・拍数変更・確定
+
+    /// フローティングバーに表示する対象マーカー（選択中があればその最後、なければ現在時刻に最も近いマーカー）
+    func bpmDetectFocusedMarker() -> (marker: BPMDetectMarker, beat: Beat, isFirst: Bool)? {
         let calc = bpmDetect.computed()
-        guard !calc.ordered.isEmpty else { return nil }
+        guard let firstID = calc.ordered.first?.id else { return nil }
         if !bpmDetect.selectedIDs.isEmpty {
             if let lastSel = calc.ordered.last(where: { bpmDetect.selectedIDs.contains($0.id) }),
                let b = calc.beatsByID[lastSel.id] {
-                return (lastSel, b)
+                return (lastSel, b, lastSel.id == firstID)
             }
         }
         let curMs = currentSec() * 1000.0
         if let nearest = calc.ordered.min(by: { abs($0.timeMs - curMs) < abs($1.timeMs - curMs) }),
            let b = calc.beatsByID[nearest.id] {
-            return (nearest, b)
+            return (nearest, b, nearest.id == firstID)
         }
         return nil
     }
@@ -213,6 +292,7 @@ extension EditorState {
             return false
         }
         guard let idx = bpmDetect.markers.firstIndex(where: { $0.id == toMarkerID }) else { return false }
+        bpmDetect.pushUndo()
         bpmDetect.markers[idx].beatsFromPrev = trimmed
         bpmDetect.defaultBeatsFromPrev = trimmed
         saveBPMDetect()
@@ -220,29 +300,76 @@ extension EditorState {
         return true
     }
 
-    /// 選択中（アクティブ）の1区間だけを `BPM list` へ確定反映する（Undo 対応）
+    /// 1個目の基準 Beat（アンカー）を手動変更する。
     @discardableResult
-    func commitSelectedBPMSegment() -> Bool {
+    func updateBPMDetectAnchorBeat(_ beatText: String) -> Bool {
+        guard let parsed = BPMBeatSpan.parseAnchorBeat(beatText) else {
+            showToast("基準Beatの形式が不正です (例: 0, 32, 16:1/2)")
+            return false
+        }
+        bpmDetect.pushUndo()
+        bpmDetect.anchor = BPMDetectAnchor(parsed)
+        saveBPMDetect()
+        markKeySoundsDirty()
+        showToast("基準Beatを \(bpmDetect.anchor.beat.label) に設定しました")
+        return true
+    }
+
+    /// フォーカス中マーカーの時刻を指定 ms だけ微調整する（±1ms / ±5ms）。
+    @discardableResult
+    func nudgeFocusedBPMMarker(_ deltaMs: Double) -> Bool {
+        guard let focused = bpmDetectFocusedMarker() else { return false }
+        return setBPMMarkerMs(focused.marker.id, rawMs: focused.marker.timeMs + deltaMs)
+    }
+
+    /// フォーカス中マーカーの時刻を直接 ms 指定で設定する。
+    @discardableResult
+    func setFocusedBPMMarkerMs(_ timeMs: Double) -> Bool {
+        guard let focused = bpmDetectFocusedMarker() else { return false }
+        return setBPMMarkerMs(focused.marker.id, rawMs: timeMs)
+    }
+
+    @discardableResult
+    private func setBPMMarkerMs(_ markerID: UUID, rawMs: Double) -> Bool {
+        guard rawMs.isFinite else { return false }
+        guard let idx = bpmDetect.markers.firstIndex(where: { $0.id == markerID }) else { return false }
+        let clamped = max(0.0, rawMs)
+        bpmDetect.pushUndo()
+        bpmDetect.markers[idx].timeMs = clamped
+        bpmDetect.selectedIDs = [markerID]
+        saveBPMDetect()
+        markKeySoundsDirty()
+        return true
+    }
+
+    /// 選択中（アクティブ）の1区間だけを `BPM list` へ確定反映する（メイン譜面の Undo 対応）。
+    @discardableResult
+    func commitSelectedBPMSegment(overrideBpm: Double? = nil) -> Bool {
         guard let seg = bpmDetectActiveSegment() else {
             showToast("測定ノーツを2つ以上置いてください")
             return false
         }
-        guard let bpm = seg.bpm, bpm.isFinite else {
+        let rawBpm = overrideBpm ?? seg.bpm
+        guard let bpm = rawBpm, bpm.isFinite else {
             showToast("この区間のBPMを計算できません (時刻差や拍数を確認してください)")
             return false
         }
-        addOrReplaceBPM(beat: seg.fromBeat, bpm: bpm)
-        showToast(String(format: "%@ に %.3f BPM を反映しました", seg.fromBeat.label, max(10, min(3000, bpm))))
+        let clamped = max(10.0, min(3000.0, bpm))
+        addOrReplaceBPM(beat: seg.fromBeat, bpm: clamped)
+        showToast(String(format: "%@ に %.3f BPM を反映しました", seg.fromBeat.label, clamped))
         return true
     }
 
-    /// 有効な全区間をまとめて `BPM list` へ確定反映する（1回の Undo で戻せる）
+    /// 有効な全区間をまとめて `BPM list` へ確定反映する（メイン譜面の1回の Undo で戻せる）。
     @discardableResult
-    func commitAllBPMSegments() -> Int {
+    func commitAllBPMSegments(useRounded: Bool = false) -> Int {
         let calc = bpmDetect.computed()
         let valid = calc.segments.compactMap { seg -> (Beat, Double)? in
-            guard let bpm = seg.bpm, bpm.isFinite, seg.fromBeat.value >= 0 else { return nil }
-            return (seg.fromBeat, max(10, min(3000, bpm)))
+            guard var bpm = seg.bpm, bpm.isFinite, seg.fromBeat.value >= 0 else { return nil }
+            if useRounded, let cand = BPMDetectCalculator.roundedCandidate(bpm) {
+                bpm = cand.value
+            }
+            return (seg.fromBeat, max(10.0, min(3000.0, bpm)))
         }
         guard !valid.isEmpty else {
             showToast("反映できる有効な区間がありません")
@@ -264,25 +391,19 @@ extension EditorState {
         return valid.count
     }
 
-    // MARK: 1ノーツ目スナップ & レーンタッチ処理
+    // MARK: マーカー追加 & レーンタッチ処理
 
-    private func reanchorIfNeededAfterRemoval() {
-        // マーカーが空になったらアンカーを初期化
-        if bpmDetect.markers.isEmpty {
-            bpmDetect.anchor = BPMDetectAnchor(.zero)
-        }
-    }
-
-    /// マーカーを追加する。最初の1ノーツ目（または既存先頭より前に置いた場合）は既存BPM＋オフセットに自動スナップする。
+    /// マーカーを追加する。`snapFirstMarker` が ON のときのみ、先頭マーカーを既存BPM＋オフセットへ自動スナップする。
     @discardableResult
     func addBPMDetectMarker(atSec rawSec: Double, rawX: Double) -> BPMDetectMarker {
         let clampedSec = max(0.0, rawSec)
         let snappedX = snapNote(centerX: rawX, widthUnits: widthUnits)
         let ordered = BPMDetectCalculator.sortedMarkers(bpmDetect.markers)
-
         let isFirstAnchor = ordered.isEmpty || (clampedSec * 1000.0 < ordered[0].timeMs - 1e-3)
+
+        bpmDetect.pushUndo()
         let marker: BPMDetectMarker
-        if isFirstAnchor {
+        if isFirstAnchor && bpmDetect.snapFirstMarker {
             let snapped = BPMDetectCalculator.snapFirstMarker(
                 timeSec: clampedSec,
                 timeMap: timeMap,
@@ -296,6 +417,13 @@ extension EditorState {
                 beatsFromPrev: bpmDetect.defaultBeatsFromPrev
             )
         } else {
+            // 先頭配置時（初回、または既存1個目より前への自由配置時）は現在位置の最寄り Beat をアンカーにする
+            if isFirstAnchor {
+                let nearestBeat = Beat.nearest(max(0.0, timeMap.beat(atSec: clampedSec)), den: max(1, snapDen)).reduced
+                if ordered.isEmpty || nearestBeat < bpmDetect.anchor.beat {
+                    bpmDetect.anchor = BPMDetectAnchor(nearestBeat)
+                }
+            }
             marker = BPMDetectMarker(
                 timeMs: clampedSec * 1000.0,
                 x: snappedX.x,
@@ -330,20 +458,30 @@ extension EditorState {
     /// BPM特定モード中のレーンタッチ処理（Tap / Remove / Lasso / Time range）
     func bpmDetectLaneTouch(start: CGPoint, current: CGPoint, size: CGSize, phase: LanePhase) {
         let g = geo(size)
+        if phase == .began {
+            bpmDetect.selectionBeforeLaneTouch = bpmDetect.selectedIDs
+        }
         switch bpmDetect.tool {
         case .lasso:
             bpmDetectLassoTouch(current: current, g: g, ended: phase == .ended)
         case .selectRange:
             if phase == .ended {
                 bpmDetectRangeTap(at: current, g: g)
+                bpmDetect.selectionBeforeLaneTouch = nil
             }
         case .remove:
-            if phase == .ended, let hitID = hitBPMDetectMarker(at: current, g: g) {
-                bpmDetect.markers.removeAll { $0.id == hitID }
-                bpmDetect.selectedIDs.remove(hitID)
-                reanchorIfNeededAfterRemoval()
-                saveBPMDetect()
-                markKeySoundsDirty()
+            if phase == .ended {
+                if let hitID = hitBPMDetectMarker(at: current, g: g) {
+                    let prevCalc = bpmDetect.computed()
+                    let prevFirstID = prevCalc.ordered.first?.id
+                    bpmDetect.pushUndo()
+                    bpmDetect.markers.removeAll { $0.id == hitID }
+                    bpmDetect.selectedIDs.remove(hitID)
+                    reanchorAfterBPMRemoval(prevBeatsByID: prevCalc.beatsByID, prevFirstID: prevFirstID)
+                    saveBPMDetect()
+                    markKeySoundsDirty()
+                }
+                bpmDetect.selectionBeforeLaneTouch = nil
             }
         case .note:
             bpmDetectNoteTouch(start: start, current: current, g: g, phase: phase)
@@ -358,7 +496,14 @@ extension EditorState {
             bpmDetect.dragMoved = false
             bpmDetect.dragTouchedID = nil
             bpmDetect.dragToggleOnTap = false
+            bpmDetect.dragSnapshotPushed = false
+            bpmDetect.dragOrigAnchor = bpmDetect.anchor
+            bpmDetect.dragOrigScrollSec = bpmDetect.viewSec
             bpmDetect.moveTargets = []
+
+            let ordered = BPMDetectCalculator.sortedMarkers(bpmDetect.markers)
+            bpmDetect.dragOrigFirstID = ordered.first?.id
+
             if let hitID = hitBPMDetectMarker(at: start, g: g) {
                 bpmDetect.dragTouchedID = hitID
                 if bpmDetect.selectedIDs.contains(hitID) {
@@ -374,26 +519,39 @@ extension EditorState {
                     return (id: m.id, origMs: m.timeMs, origX: m.x, origW: m.w)
                 }
             } else {
-                bpmDetect.dragMode = .pendingDeselect
+                // Note ツール選択中でも、空きタップは配置/解除、空きドラッグは上下スクロールに対応
+                bpmDetect.dragMode = .pendingPanOrTap
             }
 
         case .changed:
             let dist = hypot(current.x - start.x, current.y - start.y)
             if dist > 6 { bpmDetect.dragMoved = true }
+
+            if bpmDetect.dragMode == .pendingPanOrTap {
+                guard bpmDetect.dragMoved else { return }
+                if isPlaying { pause() }
+                let dy = Double(current.y - start.y)
+                setBPMDetectViewSec(bpmDetect.dragOrigScrollSec + dy / g.ppb)
+                return
+            }
+
             guard bpmDetect.dragMode == .moving, bpmDetect.dragMoved, !bpmDetect.moveTargets.isEmpty else { return }
+
+            if !bpmDetect.dragSnapshotPushed {
+                bpmDetect.pushUndo()
+                bpmDetect.dragSnapshotPushed = true
+            }
 
             let curSec = g.beatOf(current.y)
             let rawDeltaMs = (curSec - bpmDetect.moveAnchorSec) * 1000.0
             let rawDX = g.xOf(current.x) - bpmDetect.moveAnchorX
             let dx = Int(rawDX.rounded())
 
-            // 先頭マーカー（アンカー）が移動対象に含まれる場合は既存BPM＋オフセットに揃える
-            let ordered = BPMDetectCalculator.sortedMarkers(bpmDetect.markers)
-            let firstID = ordered.first?.id
-            let anchorTarget = bpmDetect.moveTargets.first(where: { $0.id == firstID })
-
+            // ドラッグ開始時の先頭マーカー ID に固定してスナップ（ドラッグ中の順序入れ替わりで暴走させない）
             var effectiveDeltaMs = rawDeltaMs
-            if let anchorT = anchorTarget {
+            if bpmDetect.snapFirstMarker,
+               let firstID = bpmDetect.dragOrigFirstID,
+               let anchorT = bpmDetect.moveTargets.first(where: { $0.id == firstID }) {
                 let snapped = BPMDetectCalculator.snapFirstMarker(
                     timeSec: max(0.0, (anchorT.origMs + rawDeltaMs) / 1000.0),
                     timeMap: timeMap,
@@ -422,24 +580,23 @@ extension EditorState {
             markKeySoundsDirty()
 
         case .ended:
-            defer {
-                bpmDetect.dragMode = .idle
-                bpmDetect.dragMoved = false
-                bpmDetect.dragTouchedID = nil
-                bpmDetect.dragToggleOnTap = false
-                bpmDetect.moveTargets = []
-            }
-            if bpmDetect.dragMode == .moving {
-                if bpmDetect.dragMoved {
+            let mode = bpmDetect.dragMode
+            let moved = bpmDetect.dragMoved
+            let toggleOnTap = bpmDetect.dragToggleOnTap
+            let touchedID = bpmDetect.dragTouchedID
+            bpmDetect.resetTransientTools()
+
+            if mode == .moving {
+                if moved {
                     saveBPMDetect()
                     markKeySoundsDirty()
-                } else if bpmDetect.dragToggleOnTap, let id = bpmDetect.dragTouchedID {
+                } else if toggleOnTap, let id = touchedID {
                     bpmDetect.selectedIDs.remove(id)
                 }
                 return
             }
-            // 空きタップ: 選択があれば解除、なければ新規マーカーを配置
-            if !bpmDetect.dragMoved {
+
+            if mode == .pendingPanOrTap && !moved {
                 if !bpmDetect.selectedIDs.isEmpty {
                     bpmDetect.selectedIDs = []
                 } else {
@@ -461,6 +618,7 @@ extension EditorState {
         }
         let poly = tools.lassoPoints
         tools.lassoPoints = []
+        bpmDetect.selectionBeforeLaneTouch = nil
         if poly.count < 3 {
             if !bpmDetect.selectedIDs.isEmpty {
                 bpmDetect.selectedIDs = []
@@ -488,7 +646,7 @@ extension EditorState {
             let pi = polygon[i]
             let pj = polygon[j]
             if ((pi.y > p.y) != (pj.y > p.y)) &&
-                (p.x < (pj.x - pi.x) * (p.y - pi.y) / max(1e-6, (pj.y - pi.y)) + pi.x) {
+                (p.x < (pj.x - pi.x) * (p.y - pi.y) / (abs(pj.y - pi.y) > 1e-6 ? (pj.y - pi.y) : 1e-6) + pi.x) {
                 inside.toggle()
             }
             j = i
@@ -519,9 +677,11 @@ extension EditorState {
         showToast("\(ids.count) 個の測定ノーツを選択しました")
     }
 
-    // MARK: ノーツ幅スライダー連携
+    // MARK: ノーツ幅スライダー連携（専用 Undo 対応）
 
     func bpmDetectWidthSliderBegan() {
+        bpmDetectWidthSliderEnded()
+        bpmDetect.widthUndoPushed = false
         bpmDetect.widthTargets = bpmDetect.markers.compactMap { m in
             guard bpmDetect.selectedIDs.contains(m.id) else { return nil }
             return (id: m.id, origX: m.x, origW: m.w)
@@ -532,6 +692,10 @@ extension EditorState {
         widthUnits = v
         guard !bpmDetect.widthTargets.isEmpty else { return }
         let newW = snapWidth(v)
+        if !bpmDetect.widthUndoPushed {
+            bpmDetect.pushUndo()
+            bpmDetect.widthUndoPushed = true
+        }
         for t in bpmDetect.widthTargets {
             guard let idx = bpmDetect.markers.firstIndex(where: { $0.id == t.id }) else { continue }
             bpmDetect.markers[idx].w = newW
@@ -542,36 +706,57 @@ extension EditorState {
     }
 
     func bpmDetectWidthSliderEnded() {
-        if !bpmDetect.widthTargets.isEmpty {
-            bpmDetect.widthTargets = []
+        let targets = bpmDetect.widthTargets
+        let pushed = bpmDetect.widthUndoPushed
+        bpmDetect.widthTargets = []
+        bpmDetect.widthUndoPushed = false
+        guard !targets.isEmpty else { return }
+
+        var changed = false
+        for t in targets {
+            if let m = bpmDetect.markers.first(where: { $0.id == t.id }),
+               (m.w != t.origW || m.x != t.origX) {
+                changed = true
+                break
+            }
+        }
+        if changed {
             saveBPMDetect()
+        } else if pushed {
+            bpmDetect.dropLastUndo()
         }
     }
 
     // MARK: SEスケジュール用の発音時刻生成
 
-    /// BPM特定モード中のノーツSE（＋仮クリックON時は仮拍SE）の発音時刻配列（秒）を生成する
+    /// BPM特定モード中のノーツSE（＋仮クリックON時は仮拍SE）の発音時刻配列（秒）を生成する。
+    /// 未選択時は全有効区間を連続スケジュールし、選択時は選択区間のみ（短い区間は4拍延長）スケジュールする。
     func bpmDetectKeySoundTimes() -> [Double] {
         var out: [Double] = []
-        out.reserveCapacity(bpmDetect.markers.count + 64)
+        out.reserveCapacity(bpmDetect.markers.count + 128)
         for m in bpmDetect.markers {
             out.append(m.timeSec)
         }
         if bpmDetect.previewClick {
             let calc = bpmDetect.computed()
-            let targets: [BPMDetectSegment]
-            if let activeSeg = bpmDetectActiveSegment() {
-                targets = [activeSeg]
+            if !bpmDetect.selectedIDs.isEmpty {
+                if let activeSeg = bpmDetectActiveSegment(), let bpm = activeSeg.bpm, bpm > 0 {
+                    let spb = 60.0 / bpm
+                    let lo = max(0.0, activeSeg.fromMs / 1000.0)
+                    let hi = max(activeSeg.toMs / 1000.0, lo + spb * 4.0)
+                    out.append(contentsOf: activeSeg.previewBeatTimes(clampedTo: lo...hi, maxCount: 4096, allowStride: false))
+                }
             } else {
-                targets = calc.segments
-            }
-            for seg in targets {
-                guard let bpm = seg.bpm, bpm > 0 else { continue }
-                let spb = 60.0 / bpm
-                let lo = max(0.0, seg.fromMs / 1000.0)
-                // 1拍未満の短い区間のときは後ろへ4拍ぶん延長して耳確認しやすくする
-                let hi = max(seg.toMs / 1000.0, lo + spb * 4.0)
-                out.append(contentsOf: seg.previewBeatTimes(clampedTo: lo...hi))
+                for (i, seg) in calc.segments.enumerated() {
+                    guard let bpm = seg.bpm, bpm > 0 else { continue }
+                    let spb = 60.0 / bpm
+                    let lo = max(0.0, seg.fromMs / 1000.0)
+                    let isLast = (i == calc.segments.count - 1)
+                    let hi = isLast
+                        ? max(seg.toMs / 1000.0, lo + spb * 4.0)
+                        : seg.toMs / 1000.0
+                    out.append(contentsOf: seg.previewBeatTimes(clampedTo: lo...hi, maxCount: 4096, allowStride: false))
+                }
             }
         }
         return out

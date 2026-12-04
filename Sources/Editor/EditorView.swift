@@ -212,7 +212,7 @@ struct LaneView: View {
                 if !state.bpmDetectMode && state.laneToolActive { return }
                 // 2 本指のタップ (Undo) のとき、指の間隔がほんの少し揺れただけでズームが動かないように、
                 // 「2 本 / 3 本指で Undo / Redo」がオンのあいだは、5% 以上の変化があるまで、ピンチを始めない
-                if pinchStart == nil && !state.bpmDetectMode && state.twoFingerUndoRedo && abs(scale - 1) < 0.05 { return }
+                if pinchStart == nil && state.twoFingerUndoRedo && abs(scale - 1) < 0.05 { return }
                 state.holdCancel()                      // ピンチは長押しではない
                 if !panBlocked { panBlocked = true }    // ピンチ中は上下スクロールしない
                 if pinchStart == nil {
@@ -952,7 +952,10 @@ struct RightPanel: View {
     }
 
     private var metaLabels: [String] { ["Back", "Information", "More", "Review", "BPM detect", "Quit"] }
-    private var bpmDetectLabels: [String] { ["Back", "Note", "Remove", "More", "Setting"] }
+    private var bpmDetectLabels: [String] {
+        let head = ["Back", "Note", "Remove", "More"]
+        return state.twoFingerUndoRedo ? head + ["Setting"] : head + ["Undo / Redo", "Setting"]
+    }
 
     @ViewBuilder
     private func labelColumn(pitch: CGFloat, compact: Bool, edgeMargin: CGFloat) -> some View {
@@ -1064,6 +1067,15 @@ struct RightPanel: View {
                 state.popup = state.popup == .more ? .none : .more
             }
             .frame(height: pitch)
+            if !state.twoFingerUndoRedo {
+                HStack(spacing: 0) {
+                    PanelButton(glyph: "↶", dimmed: state.undoCount == 0) { state.undo() }
+                        .disabled(state.undoCount == 0)
+                    PanelButton(glyph: "↷", dimmed: state.redoCount == 0) { state.redo() }
+                        .disabled(state.redoCount == 0)
+                }
+                .frame(height: pitch)
+            }
             PanelButton(glyph: "⚙︎", icon: { PanelIconView(kind: .setting, color: $0) }) {
                 state.openSidePanel(.setting)
             }
@@ -1539,7 +1551,7 @@ private struct PopupOverlay: View {
             base = listHeight(EditorState.divides.count + 1)
             room = screenHeight - RightPanel.popupBottomInset - 4
         case .more:
-            let rows = state.bpmDetectMode ? 3 : Self.moreRowCount
+            let rows = state.bpmDetectMode ? 4 : Self.moreRowCount
             base = Self.moreRowHeight * CGFloat(rows) + Self.morePad * 2
             room = screenHeight - 8
         case .review:
@@ -1559,7 +1571,7 @@ private struct PopupOverlay: View {
                                                       hideUndoRedo: hideUR, edgeMargin: layout.edgeMargin)
         let centerY = RightPanel.moreCenterY(forHeight: height, compact: layout.isCompact, iconScale: iconScale,
                                              hideUndoRedo: hideUR, edgeMargin: layout.edgeMargin, bpmDetect: isBPM)
-        let rows = isBPM ? 3 : Self.moreRowCount
+        let rows = isBPM ? 4 : Self.moreRowCount
         let menuHeight = (Self.moreRowHeight * CGFloat(rows) + Self.morePad * 2) * scale
         let top = isBPM ? (centerY - menuHeight / 2) : (centerY - Self.moreTopAboveButton)
         return max(4, min(top, height - menuHeight - 4))
@@ -1640,6 +1652,10 @@ private struct PopupOverlay: View {
                 moreItem("Grid settings", icon: .grid) {
                     state.popup = .none
                     state.showGridDialog = true
+                }
+                moreItem("Clear all", icon: .clearAll, dim: state.bpmDetect.markers.isEmpty) {
+                    state.popup = .none
+                    state.clearAllBPMMarkers()
                 }
             } else {
             moreItem("Copy", icon: .copy, dim: state.selectedIDs.isEmpty) { state.popup = .none; state.copySelection() }

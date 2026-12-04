@@ -56,7 +56,7 @@ enum BPMBeatSpan {
         // 小数点以下の桁数に応じて 10^k で正確に変換を試み、大きすぎる場合は 1024 分割に丸める
         if let dot = s.firstIndex(of: ".") {
             let decStr = String(s[s.index(after: dot)...])
-            if decStr.count <= 6, let decInt = Int(decStr) {
+            if decStr.count <= 6, let decInt = Int(decStr), decInt >= 0 {
                 var pow10 = 1
                 for _ in 0..<decStr.count { pow10 *= 10 }
                 if let r = normalizePositive(m: whole, n: decInt, d: pow10) {
@@ -96,7 +96,42 @@ enum BPMBeatSpan {
         return Beat.ticks(ticks, den: 1024).reduced
     }
 
-    private static func normalize(_ text: String) -> String {
+    /// 基準 Beat 文字列を解釈する（0 を許容: "0", "32", "16:1/2", "1/2" および全角文字対応）
+    static func parseAnchorBeat(_ text: String) -> Beat? {
+        let s = normalize(text)
+        guard !s.isEmpty else { return nil }
+        if s == "0" { return .zero }
+
+        // 1) 帯分数 "m:n/d"
+        if let colon = s.firstIndex(of: ":") {
+            let mPart = String(s[..<colon]).trimmingCharacters(in: .whitespaces)
+            let fracPart = String(s[s.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
+            guard let m = Int(mPart), m >= 0,
+                  let slash = fracPart.firstIndex(of: "/") else { return nil }
+            let nPart = String(fracPart[..<slash]).trimmingCharacters(in: .whitespaces)
+            let dPart = String(fracPart[fracPart.index(after: slash)...]).trimmingCharacters(in: .whitespaces)
+            guard let n = Int(nPart), let d = Int(dPart), n >= 0, d > 0 else { return nil }
+            return Beat(m, n, d).reduced
+        }
+
+        // 2) 分数 "n/d"
+        if let slash = s.firstIndex(of: "/") {
+            let nPart = String(s[..<slash]).trimmingCharacters(in: .whitespaces)
+            let dPart = String(s[s.index(after: slash)...]).trimmingCharacters(in: .whitespaces)
+            guard let n = Int(nPart), let d = Int(dPart), n >= 0, d > 0 else { return nil }
+            return Beat(0, n, d).reduced
+        }
+
+        // 3) 非負整数
+        if let m = Int(s), m >= 0 {
+            return Beat(m, 0, 1)
+        }
+
+        return nil
+    }
+
+    /// 全角数字・記号を半角へ正規化する（時刻 ms 入力などでも共用可能）
+    static func normalize(_ text: String) -> String {
         var out = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let map: [(String, String)] = [
             ("０", "0"), ("１", "1"), ("２", "2"), ("３", "3"), ("４", "4"),
@@ -110,7 +145,7 @@ enum BPMBeatSpan {
     }
 
     private static func normalizePositive(m: Int, n: Int, d: Int) -> (m: Int, n: Int, d: Int)? {
-        guard d > 0 else { return nil }
+        guard m >= 0, n >= 0, d > 0 else { return nil }
         let q = n / d
         let r = n % d
         let mm = m + q
@@ -177,9 +212,17 @@ struct BPMDetectSegment: Equatable, Identifiable, Sendable {
     let bpm: Double?
 
     /// 仮グリッド／仮クリック用の拍時刻（秒）を生成する。
-    /// `fromSec` を原点として `60 / bpm` 秒間隔で `[minSec, maxSec]` の範囲を返す。
-    /// 拍数が 1 未満（例: 1/2 拍）のときは、確認しやすいよう 1拍間隔を前後へ延長する。
-    func previewBeatTimes(clampedTo range: ClosedRange<Double>) -> [Double] {
+    /// `fromSec` を原点として `60 / bpm` 秒間隔で `range` 内の時刻を返す。
+    /// - Parameters:
+    ///   - range: 生成する秒範囲 `[lo, hi]`
+    ///   - maxCount: 安全上限（デフォルト 512）。`allowStride` が true の場合は上限超過時に間引いて描画を維持し、
+    ///               false の場合は上限で打ち切る（長区間や高BPMで無表示・無音にならないよう保護）。
+    ///   - allowStride: 描画用の間引き許可フラグ（SE用途では false を指定）
+    func previewBeatTimes(
+        clampedTo range: ClosedRange<Double>,
+        maxCount: Int = 512,
+        allowStride: Bool = true
+    ) -> [Double] {
         guard let bpm = bpm, bpm.isFinite, bpm >= 10, bpm <= 3000 else { return [] }
         let spb = 60.0 / bpm
         guard spb > 1e-4 else { return [] }
@@ -192,20 +235,40 @@ struct BPMDetectSegment: Equatable, Identifiable, Sendable {
         let kEnd = Int(floor((hi - origin) / spb + 1e-9))
         guard kEnd >= kStart else { return [] }
 
-        // 極端な本数を防ぐ安全上限 (1画面/1区間あたり最大512拍)
-        let count = kEnd - kStart + 1
-        guard count <= 512 else { return [] }
+        let totalCount = kEnd - kStart + 1
+        let limit = max(1, maxCount)
+        let step: Int
+        let effectiveEnd: Int
+        if totalCount <= limit {
+            step = 1
+            effectiveEnd = kEnd
+        } else if allowStride {
+            // 画面描画で上限を超える高BPM/広ズーム時は等間隔に間引いて視認性を維持する
+            step = max(2, Int(ceil(Double(totalCount) / Double(limit))))
+            effectiveEnd = kEnd
+        } else {
+            step = 1
+            effectiveEnd = kStart + limit - 1
+        }
 
         var out: [Double] = []
-        out.reserveCapacity(count)
-        for k in kStart...kEnd {
+        out.reserveCapacity(min(totalCount, limit))
+        var k = kStart
+        while k <= effectiveEnd {
             let t = origin + Double(k) * spb
             if t >= lo - 1e-6 && t <= hi + 1e-6 {
                 out.append(t)
             }
+            k += step
         }
         return out
     }
+}
+
+/// 算出BPMに対する整数 / 0.5刻みの丸め候補。
+struct BPMRoundedCandidate: Equatable, Sendable {
+    let value: Double
+    let label: String
 }
 
 /// BPM特定モードの純粋な計算ロジック。
@@ -277,6 +340,20 @@ enum BPMDetectCalculator {
 
         return (ordered, beatsByID, segments)
     }
+
+    /// 人間の合わせ誤差による端数が出ているとき、最寄りの整数 (±0.45) または 0.5 刻み (±0.25) の丸め候補を返す。
+    static func roundedCandidate(_ bpm: Double) -> BPMRoundedCandidate? {
+        guard bpm.isFinite, bpm >= 10, bpm <= 3000 else { return nil }
+        let nearestInt = bpm.rounded()
+        if abs(bpm - nearestInt) > 0.001 && abs(bpm - nearestInt) <= 0.45 {
+            return BPMRoundedCandidate(value: nearestInt, label: String(Int(nearestInt)))
+        }
+        let nearestHalf = (bpm * 2.0).rounded() / 2.0
+        if abs(bpm - nearestHalf) > 0.001 && abs(bpm - nearestHalf) <= 0.25 {
+            return BPMRoundedCandidate(value: nearestHalf, label: String(format: "%.1f", nearestHalf))
+        }
+        return nil
+    }
 }
 
 /// 譜面ごとのローカル補助データ（JSON 保存用）。
@@ -285,14 +362,42 @@ struct BPMDetectStoreData: Codable, Equatable, Sendable {
     var anchor: BPMDetectAnchor
     var markers: [BPMDetectMarker]
     var previewClick: Bool = false
+    /// 1個目のノーツを既存BPM＋オフセットへ自動スナップするかどうか（デフォルト OFF）
+    var snapFirstMarker: Bool = false
+
+    enum CodingKeys: String, CodingKey {
+        case version, anchor, markers, previewClick, snapFirstMarker
+    }
 
     init(anchor: BPMDetectAnchor = BPMDetectAnchor(.zero),
          markers: [BPMDetectMarker] = [],
-         previewClick: Bool = false) {
+         previewClick: Bool = false,
+         snapFirstMarker: Bool = false) {
         self.version = 1
         self.anchor = anchor
         self.markers = markers
         self.previewClick = previewClick
+        self.snapFirstMarker = snapFirstMarker
+    }
+
+    /// 既存バージョンの JSON（`snapFirstMarker` キー無し）も壊さずに読み込める後方互換デコーダ。
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.version = try c.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        self.anchor = try c.decodeIfPresent(BPMDetectAnchor.self, forKey: .anchor) ?? BPMDetectAnchor(.zero)
+        let rawMarkers = try c.decodeIfPresent([BPMDetectMarker].self, forKey: .markers) ?? []
+        self.markers = rawMarkers.compactMap { m in
+            guard m.timeMs.isFinite else { return nil }
+            return BPMDetectMarker(
+                id: m.id,
+                timeMs: max(0.0, m.timeMs),
+                x: m.x,
+                w: max(1, m.w),
+                beatsFromPrev: m.beatsFromPrev.isEmpty ? "4" : m.beatsFromPrev
+            )
+        }
+        self.previewClick = try c.decodeIfPresent(Bool.self, forKey: .previewClick) ?? false
+        self.snapFirstMarker = try c.decodeIfPresent(Bool.self, forKey: .snapFirstMarker) ?? false
     }
 }
 

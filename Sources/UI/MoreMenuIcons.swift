@@ -10,7 +10,7 @@ import SwiftUI
 // 同じく本家に無い「Lasso」は、点線の輪と、そこから垂れる縄 (パスで描いている)。
 
 enum MoreMenuIconKind {
-    case copy, paste, timeRange, lasso, flip, grid, slideModify, addSegment, slideToWipe, wipeToSlide
+    case copy, paste, timeRange, lasso, flip, grid, slideModify, addSegment, slideToWipe, wipeToSlide, clearAll
 }
 
 struct MoreMenuIcon: View {
@@ -34,6 +34,7 @@ struct MoreMenuIcon: View {
             case .addSegment:  Self.drawAddSegment(ctx, center: center, color: color)
             case .slideToWipe: VectorIconPath.draw(MoreMenuIconData.slideToWipePath, in: ctx, at: center, color: color)
             case .wipeToSlide: VectorIconPath.draw(MoreMenuIconData.wipeToSlidePath, in: ctx, at: center, color: color)
+            case .clearAll:    Self.drawClearAll(ctx, center: center, color: color)
             }
         }
     }
@@ -49,6 +50,34 @@ struct MoreMenuIcon: View {
         rope.addQuadCurve(to: CGPoint(x: -3, y: 13), control: CGPoint(x: -11, y: 9))
         return rope
     }()
+
+    private static let clearAllPath: Path = {
+        var p = Path()
+        // フタ（上部の横線 + 取っ手）
+        p.move(to: CGPoint(x: -11, y: -8))
+        p.addLine(to: CGPoint(x: 11, y: -8))
+        p.move(to: CGPoint(x: -4, y: -8))
+        p.addLine(to: CGPoint(x: -4, y: -12))
+        p.addLine(to: CGPoint(x: 4, y: -12))
+        p.addLine(to: CGPoint(x: 4, y: -8))
+        // 本体（台形ボックス）
+        p.move(to: CGPoint(x: -8.5, y: -8))
+        p.addLine(to: CGPoint(x: -7, y: 12))
+        p.addLine(to: CGPoint(x: 7, y: 12))
+        p.addLine(to: CGPoint(x: 8.5, y: -8))
+        // 中の縦線2本
+        p.move(to: CGPoint(x: -3, y: -3))
+        p.addLine(to: CGPoint(x: -2.5, y: 7.5))
+        p.move(to: CGPoint(x: 3, y: -3))
+        p.addLine(to: CGPoint(x: 2.5, y: 7.5))
+        return p
+    }()
+
+    private static func drawClearAll(_ ctx: GraphicsContext, center: CGPoint, color: Color) {
+        var c = ctx
+        c.translateBy(x: center.x, y: center.y)
+        c.stroke(clearAllPath, with: .color(color), style: timeRangeStyle)
+    }
 
     private static let timeRangePath: Path = {
         let lw: CGFloat = 3.6
