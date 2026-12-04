@@ -10,7 +10,14 @@ struct BPMDetectOverlay: View {
         case none, span, ms, anchor
     }
 
+    private typealias FocusedInfo = (marker: BPMDetectMarker, beat: Beat, isFirst: Bool)
+
     private static let spanPresets: [String] = ["1/4", "1/2", "3/4", "1", "2", "4", "8", "16"]
+    private static let mintColor = Color(red: 0.40, green: 1.0, blue: 0.82)
+    private static let mintBright = Color(red: 0.39, green: 1.0, blue: 0.85)
+    private static let goldColor = Color(red: 1.0, green: 0.84, blue: 0.25)
+    private static let goldText = Color(red: 1.0, green: 0.90, blue: 0.50)
+    private static let darkText = Color(red: 0.04, green: 0.08, blue: 0.07)
 
     @State private var popover: ActivePopover = .none
     @State private var spanInput: String = ""
@@ -23,7 +30,6 @@ struct BPMDetectOverlay: View {
         let focused = state.bpmDetectFocusedMarker()
         let activeSeg = state.bpmDetectActiveSegment()
         let validSegmentCount = calc.segments.filter { $0.bpm != nil }.count
-
         let displayMs = max(0.0, focused?.marker.timeMs ?? (state.currentSec() * 1000.0))
         let displayBeatLabel: String = {
             if let f = focused {
@@ -31,261 +37,22 @@ struct BPMDetectOverlay: View {
             }
             return state.snapBeat(state.timeMap.beat(atSec: max(0.0, state.currentSec()))).label
         }()
-
         let rawBpm = activeSeg?.bpm
         let roundedCand = rawBpm.flatMap { BPMDetectCalculator.roundedCandidate($0) }
-        let effectiveCommitBpm: Double? = {
-            if useRounded, let cand = roundedCand { return cand.value }
-            return rawBpm
-        }()
+        let effectiveCommitBpm: Double? = (useRounded && roundedCand != nil) ? roundedCand?.value : rawBpm
 
         VStack(spacing: 6) {
-            // メイン 2段フローティング HUD（狭い画面でもはみ出さないよう横スクロール許容）
-            VStack(alignment: .leading, spacing: 5) {
-                // Row 1: ms + ±1/±5ms ナッジ + Beat(アンカー編集) + 基準スナップ ON/OFF
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        // 時刻 (ms) タップで直接入力
-                        Button {
-                            openMsPopover(focused: focused)
-                        } label: {
-                            Text(String(format: "%.1f ms", displayMs))
-                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 4)
-                                .background(popover == .ms
-                                            ? Color(red: 0.39, green: 1.0, blue: 0.85).opacity(0.22)
-                                            : Color.white.opacity(0.10))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 5)
-                                        .stroke(popover == .ms
-                                                ? Color(red: 0.39, green: 1.0, blue: 0.85)
-                                                : Color.white.opacity(0.28), lineWidth: 0.9)
-                                )
-                                .cornerRadius(5)
-                        }
-                        .buttonStyle(.plain)
-
-                        // ±5ms / ±1ms ナッジボタン
-                        HStack(spacing: 3) {
-                            ForEach([-5.0, -1.0, 1.0, 5.0], id: \.self) { delta in
-                                Button {
-                                    state.nudgeFocusedBPMMarker(delta)
-                                } label: {
-                                    Text(delta > 0 ? "+\(Int(delta))" : "\(Int(delta))")
-                                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                                        .foregroundColor(.white)
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 4)
-                                        .background(Color.white.opacity(0.10))
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 5)
-                                                .stroke(Color.white.opacity(0.24), lineWidth: 0.8)
-                                        )
-                                        .cornerRadius(5)
-                                }
-                                .buttonStyle(.plain)
-                                .disabled(focused == nil)
-                                .opacity(focused != nil ? 1.0 : 0.35)
-                            }
-                        }
-
-                        rowDivider
-
-                        // Beat（タップで1個目の基準 Beat 編集）
-                        Button {
-                            openAnchorPopover()
-                        } label: {
-                            Text("Beat \(displayBeatLabel)")
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                .foregroundColor(Color(red: 1.0, green: 0.90, blue: 0.50))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 4)
-                                .background(popover == .anchor
-                                            ? Color(red: 1.0, green: 0.84, blue: 0.25).opacity(0.22)
-                                            : Color.white.opacity(0.08))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 5)
-                                        .stroke(popover == .anchor
-                                                ? Color(red: 1.0, green: 0.84, blue: 0.25)
-                                                : Color(red: 1.0, green: 0.84, blue: 0.25).opacity(0.40),
-                                                lineWidth: 0.9)
-                                )
-                                .cornerRadius(5)
-                        }
-                        .buttonStyle(.plain)
-
-                        // 1個目の基準スナップ ON/OFF トグル（デフォルト OFF）
-                        Button {
-                            state.toggleBPMDetectSnapFirstMarker()
-                        } label: {
-                            Text(state.bpmDetect.snapFirstMarker ? "基準スナップ ON" : "基準スナップ OFF")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundColor(state.bpmDetect.snapFirstMarker
-                                                 ? Color.black
-                                                 : Color.white.opacity(0.82))
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 4)
-                                .background(state.bpmDetect.snapFirstMarker
-                                            ? Color(red: 1.0, green: 0.84, blue: 0.25).opacity(0.92)
-                                            : Color.white.opacity(0.10))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 5)
-                                        .stroke(state.bpmDetect.snapFirstMarker
-                                                ? Color(red: 1.0, green: 0.84, blue: 0.25)
-                                                : Color.white.opacity(0.24), lineWidth: 0.8)
-                                )
-                                .cornerRadius(5)
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-
-                // Row 2: 拍数 + 算出BPM(+丸め候補) + 仮クリック + 確定 / 全確定
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 6) {
-                        // 拍数ボタン（プリセット + 自由入力）
-                        Button {
-                            openSpanPopover(activeSeg: activeSeg)
-                        } label: {
-                            HStack(alignment: .firstTextBaseline, spacing: 4) {
-                                Text("拍数")
-                                    .font(.system(size: 9.5, weight: .medium))
-                                    .foregroundColor(Color.white.opacity(0.68))
-                                Text(activeSeg.map { "\($0.spanText) 拍" } ?? "-- 拍")
-                                    .font(.system(size: 12.5, weight: .bold, design: .monospaced))
-                                    .foregroundColor(activeSeg != nil ? Color.laneCyan : Color.white.opacity(0.45))
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(popover == .span
-                                        ? Color.laneCyan.opacity(0.18)
-                                        : Color.white.opacity(0.10))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6)
-                                    .stroke(popover == .span ? Color.laneCyan : Color.white.opacity(0.28), lineWidth: 0.9)
-                            )
-                            .cornerRadius(6)
-                        }
-                        .buttonStyle(.plain)
-
-                        // 算出 BPM + 丸め候補トグル
-                        HStack(alignment: .firstTextBaseline, spacing: 5) {
-                            Text("BPM")
-                                .font(.system(size: 9.5, weight: .medium))
-                                .foregroundColor(Color.white.opacity(0.65))
-                            Text(effectiveCommitBpm.map { String(format: "%.3f", $0) } ?? "---.---")
-                                .font(.system(size: 15, weight: .bold, design: .monospaced))
-                                .foregroundColor(rawBpm != nil
-                                                 ? Color(red: 0.40, green: 1.0, blue: 0.82)
-                                                 : Color.white.opacity(0.40))
-                                .lineLimit(1)
-
-                            if let cand = roundedCand {
-                                Button {
-                                    useRounded.toggle()
-                                } label: {
-                                    Text(useRounded ? "丸め中 \(cand.label)" : "≈\(cand.label)")
-                                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                                        .foregroundColor(useRounded
-                                                         ? Color(red: 0.04, green: 0.08, blue: 0.07)
-                                                         : Color(red: 0.40, green: 1.0, blue: 0.82))
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 3)
-                                        .background(useRounded
-                                                    ? Color(red: 0.40, green: 1.0, blue: 0.82)
-                                                    : Color(red: 0.40, green: 1.0, blue: 0.82).opacity(0.15))
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 5)
-                                                .stroke(Color(red: 0.40, green: 1.0, blue: 0.82), lineWidth: 0.9)
-                                        )
-                                        .cornerRadius(5)
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-
-                        rowDivider
-
-                        // 仮クリック / 仮グリッド ON/OFF
-                        Button {
-                            state.toggleBPMDetectPreviewClick()
-                        } label: {
-                            Text(state.bpmDetect.previewClick ? "仮クリック ON" : "仮クリック OFF")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundColor(state.bpmDetect.previewClick
-                                                 ? Color(red: 0.04, green: 0.08, blue: 0.07)
-                                                 : Color.white)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .background(state.bpmDetect.previewClick
-                                            ? Color(red: 0.40, green: 1.0, blue: 0.82)
-                                            : Color.white.opacity(0.12))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 6)
-                                        .stroke(state.bpmDetect.previewClick
-                                                ? Color(red: 0.40, green: 1.0, blue: 0.82)
-                                                : Color.white.opacity(0.28), lineWidth: 0.9)
-                                )
-                                .cornerRadius(6)
-                        }
-                        .buttonStyle(.plain)
-
-                        // 1区間確定
-                        Button {
-                            state.commitSelectedBPMSegment(overrideBpm: effectiveCommitBpm)
-                        } label: {
-                            Text("確定")
-                                .font(.system(size: 11.5, weight: .bold))
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 5)
-                                .background(rawBpm != nil ? Color.panelBlue : Color.white.opacity(0.14))
-                                .cornerRadius(6)
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(rawBpm == nil)
-                        .opacity(rawBpm != nil ? 1.0 : 0.55)
-
-                        // 全確定（有効区間が2つ以上のとき）
-                        if validSegmentCount >= 2 {
-                            Button {
-                                state.commitAllBPMSegments(useRounded: useRounded)
-                            } label: {
-                                Text("全確定(\(validSegmentCount))")
-                                    .font(.system(size: 11, weight: .bold))
-                                    .foregroundColor(.white)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 5)
-                                    .background(Color.panelBlue.opacity(0.68))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 6)
-                                            .stroke(Color.panelBlue, lineWidth: 1)
-                                    )
-                                    .cornerRadius(6)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
-            }
-            .fixedSize(horizontal: false, vertical: true)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(Color(red: 0.04, green: 0.05, blue: 0.06).opacity(0.86))
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.white.opacity(0.30), lineWidth: 1))
-            .cornerRadius(10)
-            .shadow(color: Color.black.opacity(0.45), radius: 8, y: 3)
-
-            // インラインポップオーバー群（開いたまま別操作されても自動で値同期）
-            if popover == .span, let seg = activeSeg {
-                spanPopoverView(activeSeg: seg)
-            } else if popover == .ms, focused != nil {
-                msPopoverView
-            } else if popover == .anchor {
-                anchorPopoverView
-            }
+            hudCard(
+                focused: focused,
+                activeSeg: activeSeg,
+                validSegmentCount: validSegmentCount,
+                displayMs: displayMs,
+                displayBeatLabel: displayBeatLabel,
+                rawBpm: rawBpm,
+                roundedCand: roundedCand,
+                effectiveCommitBpm: effectiveCommitBpm
+            )
+            popoverSection(activeSeg: activeSeg, hasFocused: focused != nil)
         }
         .padding(.top, 8)
         .padding(.horizontal, 8)
@@ -323,7 +90,292 @@ struct BPMDetectOverlay: View {
         }
     }
 
+    // MARK: - メイン HUD カード
+
+    @ViewBuilder
+    private func hudCard(
+        focused: FocusedInfo?,
+        activeSeg: BPMDetectSegment?,
+        validSegmentCount: Int,
+        displayMs: Double,
+        displayBeatLabel: String,
+        rawBpm: Double?,
+        roundedCand: BPMRoundedCandidate?,
+        effectiveCommitBpm: Double?
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            row1View(focused: focused, displayMs: displayMs, displayBeatLabel: displayBeatLabel)
+            row2View(
+                activeSeg: activeSeg,
+                validSegmentCount: validSegmentCount,
+                rawBpm: rawBpm,
+                roundedCand: roundedCand,
+                effectiveCommitBpm: effectiveCommitBpm
+            )
+        }
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(Color(red: 0.04, green: 0.05, blue: 0.06).opacity(0.86))
+        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.white.opacity(0.30), lineWidth: 1))
+        .cornerRadius(10)
+        .shadow(color: Color.black.opacity(0.45), radius: 8, y: 3)
+    }
+
+    @ViewBuilder
+    private func row1View(focused: FocusedInfo?, displayMs: Double, displayBeatLabel: String) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                msButton(focused: focused, displayMs: displayMs)
+                nudgeButtons(enabled: focused != nil)
+                rowDivider
+                anchorButton(displayBeatLabel: displayBeatLabel)
+                snapToggleButton
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func row2View(
+        activeSeg: BPMDetectSegment?,
+        validSegmentCount: Int,
+        rawBpm: Double?,
+        roundedCand: BPMRoundedCandidate?,
+        effectiveCommitBpm: Double?
+    ) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                spanButton(activeSeg: activeSeg)
+                bpmReadoutView(rawBpm: rawBpm, roundedCand: roundedCand, effectiveCommitBpm: effectiveCommitBpm)
+                rowDivider
+                previewClickButton
+                commitButtons(
+                    rawBpm: rawBpm,
+                    effectiveCommitBpm: effectiveCommitBpm,
+                    validSegmentCount: validSegmentCount
+                )
+            }
+        }
+    }
+
+    // MARK: - Row 1 部品
+
+    private func msButton(focused: FocusedInfo?, displayMs: Double) -> some View {
+        let isOpen = popover == .ms
+        return Button {
+            openMsPopover(focused: focused)
+        } label: {
+            Text(String(format: "%.1f ms", displayMs))
+                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                .foregroundColor(.white)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .background(isOpen ? Self.mintBright.opacity(0.22) : Color.white.opacity(0.10))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 5)
+                        .stroke(isOpen ? Self.mintBright : Color.white.opacity(0.28), lineWidth: 0.9)
+                )
+                .cornerRadius(5)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func nudgeButtons(enabled: Bool) -> some View {
+        HStack(spacing: 3) {
+            ForEach([-5.0, -1.0, 1.0, 5.0], id: \.self) { delta in
+                Button {
+                    state.nudgeFocusedBPMMarker(delta)
+                } label: {
+                    Text(delta > 0 ? "+\(Int(delta))" : "\(Int(delta))")
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 4)
+                        .background(Color.white.opacity(0.10))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 5)
+                                .stroke(Color.white.opacity(0.24), lineWidth: 0.8)
+                        )
+                        .cornerRadius(5)
+                }
+                .buttonStyle(.plain)
+                .disabled(!enabled)
+                .opacity(enabled ? 1.0 : 0.35)
+            }
+        }
+    }
+
+    private func anchorButton(displayBeatLabel: String) -> some View {
+        let isOpen = popover == .anchor
+        return Button {
+            openAnchorPopover()
+        } label: {
+            Text("Beat \(displayBeatLabel)")
+                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                .foregroundColor(Self.goldText)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .background(isOpen ? Self.goldColor.opacity(0.22) : Color.white.opacity(0.08))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 5)
+                        .stroke(isOpen ? Self.goldColor : Self.goldColor.opacity(0.40), lineWidth: 0.9)
+                )
+                .cornerRadius(5)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var snapToggleButton: some View {
+        let isOn = state.bpmDetect.snapFirstMarker
+        return Button {
+            state.toggleBPMDetectSnapFirstMarker()
+        } label: {
+            Text(isOn ? "基準スナップ ON" : "基準スナップ OFF")
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundColor(isOn ? Color.black : Color.white.opacity(0.82))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .background(isOn ? Self.goldColor.opacity(0.92) : Color.white.opacity(0.10))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 5)
+                        .stroke(isOn ? Self.goldColor : Color.white.opacity(0.24), lineWidth: 0.8)
+                )
+                .cornerRadius(5)
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Row 2 部品
+
+    private func spanButton(activeSeg: BPMDetectSegment?) -> some View {
+        let isOpen = popover == .span
+        return Button {
+            openSpanPopover(activeSeg: activeSeg)
+        } label: {
+            HStack(alignment: .firstTextBaseline, spacing: 4) {
+                Text("拍数")
+                    .font(.system(size: 9.5, weight: .medium))
+                    .foregroundColor(Color.white.opacity(0.68))
+                Text(activeSeg.map { "\($0.spanText) 拍" } ?? "-- 拍")
+                    .font(.system(size: 12.5, weight: .bold, design: .monospaced))
+                    .foregroundColor(activeSeg != nil ? Color.laneCyan : Color.white.opacity(0.45))
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(isOpen ? Color.laneCyan.opacity(0.18) : Color.white.opacity(0.10))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .stroke(isOpen ? Color.laneCyan : Color.white.opacity(0.28), lineWidth: 0.9)
+            )
+            .cornerRadius(6)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func bpmReadoutView(
+        rawBpm: Double?,
+        roundedCand: BPMRoundedCandidate?,
+        effectiveCommitBpm: Double?
+    ) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 5) {
+            Text("BPM")
+                .font(.system(size: 9.5, weight: .medium))
+                .foregroundColor(Color.white.opacity(0.65))
+            Text(effectiveCommitBpm.map { String(format: "%.3f", $0) } ?? "---.---")
+                .font(.system(size: 15, weight: .bold, design: .monospaced))
+                .foregroundColor(rawBpm != nil ? Self.mintColor : Color.white.opacity(0.40))
+                .lineLimit(1)
+
+            if let cand = roundedCand {
+                Button {
+                    useRounded.toggle()
+                } label: {
+                    Text(useRounded ? "丸め中 \(cand.label)" : "≈\(cand.label)")
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundColor(useRounded ? Self.darkText : Self.mintColor)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(useRounded ? Self.mintColor : Self.mintColor.opacity(0.15))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 5)
+                                .stroke(Self.mintColor, lineWidth: 0.9)
+                        )
+                        .cornerRadius(5)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private var previewClickButton: some View {
+        let isOn = state.bpmDetect.previewClick
+        return Button {
+            state.toggleBPMDetectPreviewClick()
+        } label: {
+            Text(isOn ? "仮クリック ON" : "仮クリック OFF")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(isOn ? Self.darkText : Color.white)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(isOn ? Self.mintColor : Color.white.opacity(0.12))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .stroke(isOn ? Self.mintColor : Color.white.opacity(0.28), lineWidth: 0.9)
+                )
+                .cornerRadius(6)
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func commitButtons(rawBpm: Double?, effectiveCommitBpm: Double?, validSegmentCount: Int) -> some View {
+        Button {
+            state.commitSelectedBPMSegment(overrideBpm: effectiveCommitBpm)
+        } label: {
+            Text("確定")
+                .font(.system(size: 11.5, weight: .bold))
+                .foregroundColor(.white)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(rawBpm != nil ? Color.panelBlue : Color.white.opacity(0.14))
+                .cornerRadius(6)
+        }
+        .buttonStyle(.plain)
+        .disabled(rawBpm == nil)
+        .opacity(rawBpm != nil ? 1.0 : 0.55)
+
+        if validSegmentCount >= 2 {
+            Button {
+                state.commitAllBPMSegments(useRounded: useRounded)
+            } label: {
+                Text("全確定(\(validSegmentCount))")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(Color.panelBlue.opacity(0.68))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(Color.panelBlue, lineWidth: 1)
+                    )
+                    .cornerRadius(6)
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
     // MARK: - ポップオーバー本体
+
+    @ViewBuilder
+    private func popoverSection(activeSeg: BPMDetectSegment?, hasFocused: Bool) -> some View {
+        if popover == .span, let seg = activeSeg {
+            spanPopoverView(activeSeg: seg)
+        } else if popover == .ms, hasFocused {
+            msPopoverView
+        } else if popover == .anchor {
+            anchorPopoverView
+        }
+    }
 
     private func spanPopoverView(activeSeg: BPMDetectSegment) -> some View {
         VStack(alignment: .leading, spacing: 7) {
@@ -408,7 +460,7 @@ struct BPMDetectOverlay: View {
         .background(Color(red: 0.05, green: 0.07, blue: 0.09).opacity(0.96))
         .overlay(
             RoundedRectangle(cornerRadius: 10)
-                .stroke(Color(red: 0.39, green: 1.0, blue: 0.85).opacity(0.55), lineWidth: 1)
+                .stroke(Self.mintBright.opacity(0.55), lineWidth: 1)
         )
         .cornerRadius(10)
         .shadow(color: Color.black.opacity(0.6), radius: 10, y: 4)
@@ -418,7 +470,7 @@ struct BPMDetectOverlay: View {
         HStack(spacing: 6) {
             Text("1個目の基準Beat")
                 .font(.system(size: 11, weight: .semibold))
-                .foregroundColor(Color(red: 1.0, green: 0.90, blue: 0.50))
+                .foregroundColor(Self.goldText)
 
             TextField("例: 0, 32, 16:1/2", text: $anchorInput)
                 .font(.system(size: 12, design: .monospaced))
@@ -440,7 +492,7 @@ struct BPMDetectOverlay: View {
         .background(Color(red: 0.05, green: 0.07, blue: 0.09).opacity(0.96))
         .overlay(
             RoundedRectangle(cornerRadius: 10)
-                .stroke(Color(red: 1.0, green: 0.84, blue: 0.25).opacity(0.55), lineWidth: 1)
+                .stroke(Self.goldColor.opacity(0.55), lineWidth: 1)
         )
         .cornerRadius(10)
         .shadow(color: Color.black.opacity(0.6), radius: 10, y: 4)
@@ -495,7 +547,7 @@ struct BPMDetectOverlay: View {
         popover = .span
     }
 
-    private func openMsPopover(focused: (marker: BPMDetectMarker, beat: Beat, isFirst: Bool)?) {
+    private func openMsPopover(focused: FocusedInfo?) {
         guard let f = focused else {
             state.showToast("測定ノーツを置くと時刻を微調整できます")
             return
