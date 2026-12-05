@@ -14,9 +14,20 @@ import UIKit
 
 final class GameSession: ObservableObject {
     @Published var paused = false
+    /// ポーズ中にウィンドウと暗転を隠して譜面をじっくり見るモード
+    @Published var pauseMenuHidden = false
+    /// テストプレイの再生速度 (倍速)。毎回 1.0 倍速から開始する
+    @Published var playbackRate: Double = 1.0 {
+        didSet {
+            if paused { view?.updatePlaybackRate(playbackRate) }
+        }
+    }
     /// スクロール速度 n (整数。速度係数 = exp(n × 0.05)。本家の「速度」設定の整数。既定 10 は本家の画面収録の実測から)
     @Published var speedN: Int {
-        didSet { UserDefaults.standard.set(speedN, forKey: "slide.speedN") }
+        didSet {
+            UserDefaults.standard.set(speedN, forKey: "slide.speedN")
+            if paused { view?.redrawPausedFrame() }
+        }
     }
     /// 判定レベル 0...4 (窓のずれ +20/+10/0/−8/−16 ms とスコア倍率 78/85/100/110/120 %。既定 2 = 標準)
     @Published var judgeLevel: Int {
@@ -37,6 +48,7 @@ final class GameSession: ObservableObject {
     var quit: () -> Void = {}
 
     static let speedRange = 1...30
+    static let playbackRates: [Double] = [1.0, 0.75, 0.5, 0.25]
 
     init() {
         let ud = UserDefaults.standard
@@ -52,8 +64,16 @@ final class GameSession: ObservableObject {
     func pause() { view?.pause() }
     func resume() { view?.resume() }
     func retry() { view?.retry() }
+    func hidePauseMenu() {
+        view?.redrawPausedFrame()
+        pauseMenuHidden = true
+    }
+    func showPauseMenu() {
+        pauseMenuHidden = false
+    }
     func quitGame() {
         paused = false
+        pauseMenuHidden = false
         quit()
     }
 }
@@ -104,6 +124,16 @@ struct PauseOverlay: View {
                         .toggleStyle(CheckboxToggleStyle())
 
                     VStack(alignment: .leading, spacing: 6) {
+                        Text("再生速度 (倍速)")
+                        Picker("再生速度 (倍速)", selection: $session.playbackRate) {
+                            ForEach(GameSession.playbackRates, id: \.self) { rate in
+                                Text(rate == 1.0 ? "1" : String(format: "%g", rate)).tag(rate)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                    }
+
+                    VStack(alignment: .leading, spacing: 6) {
                         HStack {
                             Text("スクロール速度")
                             Spacer()
@@ -141,6 +171,15 @@ struct PauseOverlay: View {
                             .font(.caption)
                             .foregroundColor(.gray)
                     }
+
+                    Button {
+                        session.hidePauseMenu()
+                    } label: {
+                        Label("ウィンドウを非表示", systemImage: "eye.slash")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.large)
 
                     HStack(spacing: 12) {
                         Button("終了") { session.quitGame() }
@@ -210,7 +249,7 @@ struct TestPlayScreen: View {
                               startAt: launch.startSec, skipBeforeMs: launch.skipBeforeMs,
                               background: launch.background, bgDim: launch.bgDim)
                 .ignoresSafeArea()
-            if session.paused {
+            if session.paused && !session.pauseMenuHidden {
                 PauseOverlay(session: session)
             }
         }
@@ -222,6 +261,8 @@ struct TestPlayScreen: View {
         .rhythmGameEdgeProtection()
         .onAppear {
             session.paused = false
+            session.pauseMenuHidden = false
+            session.playbackRate = 1.0
             session.quit = onClose
         }
     }

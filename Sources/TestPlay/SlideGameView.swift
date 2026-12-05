@@ -207,7 +207,15 @@ final class GameView: UIView, MTKViewDelegate {
         addSubview(resultLabel)
     }
 
-    @objc private func pauseTapped() { pause() }
+    @objc private func pauseTapped() {
+        if session.paused {
+            if session.pauseMenuHidden {
+                session.showPauseMenu()
+            }
+            return
+        }
+        pause()
+    }
 
     override func layoutSubviews() {
         super.layoutSubviews()
@@ -316,6 +324,7 @@ final class GameView: UIView, MTKViewDelegate {
         clearScheduledKeySounds(futureOnly: false)
         let off = chart.offset - session.offsetMs / 1000
         if let a = audio {
+            a.setRate(session.playbackRate)
             a.begin(chartTime: tc, offsetTotal: off)
             lastAudioClockRevision = a.clockRevision
         } else {
@@ -329,12 +338,13 @@ final class GameView: UIView, MTKViewDelegate {
         autoKeyMinStartMs = Int.min
         running = true
         link?.isPaused = false
+        if session.pauseMenuHidden { session.pauseMenuHidden = false }
         if session.paused { session.paused = false }
     }
 
     private func chartTime(at h: Double) -> Double {
         if let a = audio { return a.chartTime(atUptime: h) }
-        return silentChart + (h - silentHost)
+        return silentChart + (h - silentHost) * session.playbackRate
     }
 
     func pause() {
@@ -345,7 +355,19 @@ final class GameView: UIView, MTKViewDelegate {
         engine.releaseAllTouches()
         clearScheduledKeySounds(futureOnly: false)
         audio?.halt()
+        session.pauseMenuHidden = false
         session.paused = true
+    }
+
+    func redrawPausedFrame() {
+        guard !running, bounds.width > 1, bounds.height > 1 else { return }
+        let nowMs = pausedT * 1000.0
+        curTViewMs = nowMs
+        curNowMs = nowMs
+        updateLogicAndHUD(nowMs: nowMs, wall: uptime())
+        if MetalContext.isForegroundDrawable(for: mtkView) {
+            mtkView.draw()
+        }
     }
 
     func resume() {
@@ -353,7 +375,13 @@ final class GameView: UIView, MTKViewDelegate {
         begin(at: pausedT)
     }
 
+    func updatePlaybackRate(_ rate: Double) {
+        guard !running else { return }
+        audio?.setRate(rate)
+    }
+
     func retry() {
+        audio?.halt()
         engine.setLevel(session.judgeLevel)         // reset はレベルを引き継ぐので、先に変えておく
         engine.reset(startAtMs: startAtMs)
         drawHead = 0
@@ -388,7 +416,7 @@ final class GameView: UIView, MTKViewDelegate {
             guard a.isClockCommitted else { return }
             horizonMs = a.renderChartTime(atRenderHost: now + Self.autoKeyLookahead) * 1000.0
         } else {
-            horizonMs = (silentChart + (now + Self.autoKeyLookahead - silentHost)) * 1000.0
+            horizonMs = (silentChart + (now + Self.autoKeyLookahead - silentHost) * session.playbackRate) * 1000.0
         }
 
         let notes = slide.notes
@@ -416,7 +444,7 @@ final class GameView: UIView, MTKViewDelegate {
             if let a = audio {
                 host = a.renderHost(atChartTime: tSec)
             } else {
-                host = silentHost + (tSec - silentChart)
+                host = silentHost + (tSec - silentChart) / session.playbackRate
             }
             if host > now - 0.08 {
                 KeySound.shared.play(atTime: host, count: count)
