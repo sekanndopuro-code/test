@@ -478,7 +478,8 @@ struct BPMDetectOverlay: View {
                 .keyboardType(.decimalPad)
                 .submitLabel(.done)
                 .onSubmit { applyMs() }
-                .frame(width: sz(102), minHeight: btnMinH)
+                .frame(width: sz(102))
+                .frame(minHeight: btnMinH)
                 .padding(.horizontal, sz(8))
                 .padding(.vertical, sz(4.5))
                 .background(Color.white.opacity(0.10))
@@ -510,7 +511,8 @@ struct BPMDetectOverlay: View {
                 .keyboardType(.numbersAndPunctuation)
                 .submitLabel(.done)
                 .onSubmit { applyAnchor() }
-                .frame(width: sz(112), minHeight: btnMinH)
+                .frame(width: sz(112))
+                .frame(minHeight: btnMinH)
                 .padding(.horizontal, sz(8))
                 .padding(.vertical, sz(4.5))
                 .background(Color.white.opacity(0.10))
