@@ -121,9 +121,9 @@ final class GameView: UIView, MTKViewDelegate {
     private var frameSlot = 0
     private var bgTexture: MTLTexture?
 
-    // 最前面 UIView (タップ可能なポーズボタン & 結果表示ラベル)
+    // 最前面 UIView (タップ可能なポーズボタン。終了画面は SwiftUI FinishOverlay で表示)
     private let pauseButton = UIButton(type: .custom)
-    private let resultLabel = UILabel()
+    private var finishTriggered = false
 
     // キー音先読み予約状態 (オートプレイ & wipe 曲同期 SE)
     private var lastAudioClockRevision = 0
@@ -227,12 +227,7 @@ final class GameView: UIView, MTKViewDelegate {
         pauseButton.addTarget(self, action: #selector(pauseTapped), for: .touchUpInside)
         addSubview(pauseButton)
 
-        resultLabel.font = UIFont.monospacedDigitSystemFont(ofSize: 28, weight: .bold)
-        resultLabel.textColor = .white
-        resultLabel.textAlignment = .center
-        resultLabel.numberOfLines = 3
-        resultLabel.isHidden = true
-        addSubview(resultLabel)
+
     }
 
     @objc private func pauseTapped() {
@@ -255,7 +250,6 @@ final class GameView: UIView, MTKViewDelegate {
             plane = SlidePlane(width: Double(w), height: Double(h))
             let u = CGFloat(plane.unit)
             pauseButton.frame = CGRect(x: 0, y: 8 * u, width: 120 * u, height: 100 * u)
-            resultLabel.frame = CGRect(x: 0, y: h * 0.42, width: w, height: 110)
             engine.areaWidth = Float(w)
             engine.fieldWidth = Float(w)
             refreshHUDCaches(wall: uptime(), force: true)
@@ -414,7 +408,8 @@ final class GameView: UIView, MTKViewDelegate {
         engine.reset(startAtMs: startAtMs)
         drawHead = 0
         clearEffects()
-        resultLabel.isHidden = true
+        finishTriggered = false
+        if session.finishSummary != nil { session.finishSummary = nil }
         judgeGrade = -1
         scoreFrom = 0; scoreTo = 0; accFrom = 0; accTo = 0
         refreshHUDCaches(wall: uptime(), force: true)
@@ -578,7 +573,7 @@ final class GameView: UIView, MTKViewDelegate {
         }
 
         // 終了画面表示＋全エフェクト・フェード・HUD 追従完了後は 120Hz ループを自動停止
-        if !resultLabel.isHidden && fxLive.isEmpty && holdFX.isEmpty {
+        if finishTriggered && fxLive.isEmpty && holdFX.isEmpty {
             let judgeDone = judgeGrade < 0 || (now - judgeBorn) >= 0.35
             let hudDone = (now - scoreBorn) >= 0.35 && (now - accBorn) >= 0.35
             if judgeDone && hudDone {
@@ -663,7 +658,7 @@ final class GameView: UIView, MTKViewDelegate {
                 if y >= -80 && y <= 1080 + 80 {
                     Self.append3SliceNote(
                         &wipeVerts,
-                        cx: Float(Double(note.x) * toLX),
+                        cx: Float(Double(engine.displayX(note.x)) * toLX),
                         cy: Float(1080.0 - y),
                         width: Float(Double(note.w) * toLX),
                         height: Float(SlideFrame.wipeHeight),
@@ -679,7 +674,7 @@ final class GameView: UIView, MTKViewDelegate {
                 if y >= -80 && y <= 1080 + 80 {
                     Self.append3SliceNote(
                         &tapVerts,
-                        cx: Float(Double(note.x) * toLX),
+                        cx: Float(Double(engine.displayX(note.x)) * toLX),
                         cy: Float(1080.0 - y),
                         width: Float(Double(note.w) * toLX),
                         height: 24.0,
@@ -696,12 +691,19 @@ final class GameView: UIView, MTKViewDelegate {
         pruneEffects(wall: wall)
         refreshHUDCaches(wall: wall, force: false)
 
-        if engine.isFinished(now: nowMs) && resultLabel.isHidden {
+        if engine.isFinished(now: nowMs) && !finishTriggered {
+            finishTriggered = true
             let s = engine.score
-            let ranks = ["-", "SS", "S", "A", "B", "C"]
-            resultLabel.text = "FINISH   RANK \(ranks[min(max(s.rank, 0), 5)])\nSCORE \(s.total)\nACC " +
-                String(format: "%.2f%%", Double(s.accPercent)) + "   MAX COMBO \(s.maxCombo)"
-            resultLabel.isHidden = false
+            session.finishSummary = SlideFinishSummary(
+                score: s.total,
+                maxCombo: s.maxCombo,
+                acc: Double(s.accPercent),
+                rank: s.rank,
+                n2: s.n2,
+                n4: s.n4,
+                n8: s.n8,
+                n1: s.n1
+            )
         }
     }
 

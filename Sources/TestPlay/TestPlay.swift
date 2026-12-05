@@ -12,10 +12,28 @@ import UIKit
 
 // MARK: - ゲーム設定(ポーズ画面で変える値。次回起動時も保存される)
 
+struct SlideFinishSummary: Equatable {
+    let score: Int
+    let maxCombo: Int
+    let acc: Double
+    let rank: Int
+    let n2: Int
+    let n4: Int
+    let n8: Int
+    let n1: Int
+
+    var rankLabel: String {
+        let ranks = ["-", "SS", "S", "A", "B", "C"]
+        return ranks[min(max(rank, 0), ranks.count - 1)]
+    }
+}
+
 final class GameSession: ObservableObject {
     @Published var paused = false
     /// ポーズ中にウィンドウと暗転を隠して譜面をじっくり見るモード
     @Published var pauseMenuHidden = false
+    /// 曲終了時のリザルト表示データ (Web 版 FINISH バナーと統一)
+    @Published var finishSummary: SlideFinishSummary? = nil
     /// テストプレイの再生速度 (倍速)。毎回 1.0 倍速から開始する
     @Published var playbackRate: Double = 1.0 {
         didSet {
@@ -74,6 +92,7 @@ final class GameSession: ObservableObject {
     func quitGame() {
         paused = false
         pauseMenuHidden = false
+        finishSummary = nil
         quit()
     }
 }
@@ -249,6 +268,9 @@ struct TestPlayScreen: View {
                               startAt: launch.startSec, skipBeforeMs: launch.skipBeforeMs,
                               background: launch.background, bgDim: launch.bgDim)
                 .ignoresSafeArea()
+            if let summary = session.finishSummary, !session.paused {
+                FinishOverlay(summary: summary, onRetry: { session.retry() }, onQuit: { session.quitGame() })
+            }
             if session.paused && !session.pauseMenuHidden {
                 PauseOverlay(session: session)
             }
@@ -262,8 +284,62 @@ struct TestPlayScreen: View {
         .onAppear {
             session.paused = false
             session.pauseMenuHidden = false
+            session.finishSummary = nil
             session.playbackRate = 1.0
             session.quit = onClose
+        }
+    }
+}
+
+struct FinishOverlay: View {
+    let summary: SlideFinishSummary
+    let onRetry: () -> Void
+    let onQuit: () -> Void
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.65).ignoresSafeArea()
+            VStack(spacing: 14) {
+                Text("FINISH   RANK \(summary.rankLabel)")
+                    .font(.title2.bold())
+                Text("\(summary.score)")
+                    .font(.system(size: 30, weight: .bold).monospacedDigit())
+                    .foregroundColor(Color(red: 0.0, green: 0.647, blue: 0.878))
+                Text(String(format: "ACC %.2f%%   MAX COMBO %d", summary.acc, summary.maxCombo))
+                    .font(.subheadline)
+                    .foregroundColor(.white.opacity(0.85))
+                HStack(spacing: 16) {
+                    Text("BEST: \(summary.n2)")
+                    Text("COOL: \(summary.n4)")
+                    Text("GOOD: \(summary.n8)")
+                    Text("MISS: \(summary.n1)")
+                }
+                .font(.footnote.monospacedDigit())
+                .foregroundColor(.white.opacity(0.75))
+
+                HStack(spacing: 12) {
+                    Button("リトライ") { onRetry() }
+                        .buttonStyle(.bordered)
+                        .frame(maxWidth: .infinity)
+                    Button("エディタへ戻る") { onQuit() }
+                        .buttonStyle(.borderedProminent)
+                        .frame(maxWidth: .infinity)
+                }
+                .controlSize(.large)
+                .padding(.top, 6)
+            }
+            .foregroundColor(.white)
+            .padding(24)
+            .frame(maxWidth: 420)
+            .background(
+                RoundedRectangle(cornerRadius: 18)
+                    .fill(Color(white: 0.13))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 18)
+                            .stroke(Color.white.opacity(0.25), lineWidth: 1.5)
+                    )
+            )
+            .padding(20)
         }
     }
 }

@@ -326,6 +326,15 @@ final class SlideCoreTests: XCTestCase {
         XCTAssertFalse(GameView.shouldCoalesceHitFX(existingX: 120, existingBorn: 1.0, newX: 120, newWall: 1.05))
     }
 
+    func testSlideFinishSummaryRankLabels() {
+        let ss = SlideFinishSummary(score: 100000, maxCombo: 50, acc: 100.0, rank: 1, n2: 50, n4: 0, n8: 0, n1: 0)
+        XCTAssertEqual(ss.rankLabel, "SS")
+        let none = SlideFinishSummary(score: 0, maxCombo: 0, acc: 0.0, rank: 0, n2: 0, n4: 0, n8: 0, n1: 10)
+        XCTAssertEqual(none.rankLabel, "-")
+        let clamped = SlideFinishSummary(score: 0, maxCombo: 0, acc: 72.0, rank: 99, n2: 0, n4: 0, n8: 0, n1: 0)
+        XCTAssertEqual(clamped.rankLabel, "C")
+    }
+
     func testMidSlideStartInitializesAndAutoPlaysWithoutMiss() {
         var raw = SlideRawChart()
         raw.times = [SlideRawChart.Time(beat: SlideBeat(0), bpm: 120)]
