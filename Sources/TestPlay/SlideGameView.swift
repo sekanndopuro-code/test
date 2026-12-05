@@ -73,6 +73,15 @@ final class GameView: UIView, MTKViewDelegate {
         }
         return rawY
     }
+
+    /// ヒット光の同時表示上限と近接統合しきい値 (GPU オーバードロー削減)
+    static let maxLiveHitFX = 8
+    static let hitFXCoalesceX = 18
+    static let hitFXCoalesceSec = 0.04
+
+    nonisolated static func shouldCoalesceHitFX(existingX: Int, existingBorn: Double, newX: Int, newWall: Double) -> Bool {
+        abs(existingX - newX) <= hitFXCoalesceX && (newWall - existingBorn) < hitFXCoalesceSec
+    }
     private static let autoKeyLookahead = 0.25 // 秒: オートプレイ時のキー音先読み時間 (エディタと同じ)
     private static let wipeKeyLookahead = 0.08 // 秒: wipe 先読み SE 予約の窓
     // ----------------
@@ -131,6 +140,10 @@ final class GameView: UIView, MTKViewDelegate {
     private var planeSolidVerts: [SolidVertex] = []
     private var flatSolidVerts: [SolidVertex] = []
     private var scratchTexVerts: [TexturedVertex] = []
+    private var holdingSet = Set<ObjectIdentifier>()
+    private var numBuckets: [[TexturedVertex]] = Array(repeating: [], count: 13)
+    private var comboBuckets: [[TexturedVertex]] = Array(repeating: [], count: 10)
+    private var fxBuckets: [[TexturedVertex]] = Array(repeating: [], count: 16)
 
     // 描画の状態
     private var drawHead = 0                  // まだ退場していない先頭のノーツ
@@ -623,7 +636,7 @@ final class GameView: UIView, MTKViewDelegate {
         wipeVerts.removeAll(keepingCapacity: true)
         headVerts.removeAll(keepingCapacity: true)
 
-        var holding = Set<ObjectIdentifier>()
+        holdingSet.removeAll(keepingCapacity: true)
         let notes = slide.notes
         var i = drawHead
         while i < notes.count {
@@ -640,7 +653,7 @@ final class GameView: UIView, MTKViewDelegate {
                 continue
             }
             if note.isSlide {
-                collectSlide(note, pNow: pNow, scale: scale, toLX: toLX, holding: &holding)
+                collectSlide(note, pNow: pNow, scale: scale, toLX: toLX, holding: &holdingSet)
             } else if note.isType4 {
                 if note.hit { if i - 1 == drawHead && note.judged { drawHead += 1 }; continue }
                 let rawY = dist * scale
@@ -679,7 +692,7 @@ final class GameView: UIView, MTKViewDelegate {
             }
         }
 
-        updateHold(holding: holding, nowMs: nowMs, wall: wall)
+        updateHold(holding: holdingSet, nowMs: nowMs, wall: wall)
         pruneEffects(wall: wall)
         refreshHUDCaches(wall: wall, force: false)
 
@@ -838,6 +851,29 @@ final class GameView: UIView, MTKViewDelegate {
     }
 
     private func spawnHit(x: Int, loop: Bool, note: SlideNote?, wall: Double) {
+        if !loop {
+            for existing in fxLive {
+                if Self.shouldCoalesceHitFX(existingX: existing.x, existingBorn: existing.born, newX: x, newWall: wall) {
+                    existing.x = x
+                    existing.born = wall
+                    return
+                }
+            }
+            if fxLive.count >= Self.maxLiveHitFX {
+                var oldestIdx = 0
+                var oldestBorn = fxLive[0].born
+                for i in 1..<fxLive.count where fxLive[i].born < oldestBorn {
+                    oldestBorn = fxLive[i].born
+                    oldestIdx = i
+                }
+                let reused = fxLive[oldestIdx]
+                reused.x = x
+                reused.born = wall
+                reused.loop = false
+                reused.note = nil
+                return
+            }
+        }
         let fx = makeFX()
         fx.born = wall
         fx.x = x
@@ -949,6 +985,7 @@ final class GameView: UIView, MTKViewDelegate {
         let fw = Float(plane.fieldWidth)
         let u = Float(plane.unit)
         let skin = SlideSkinMetal.shared
+        let snap = skin.snapshot()
 
         var ortho = MatrixUniform(matrix: MetalContext.orthoMatrix(width: w, height: h))
         var proj3D = MatrixUniform(matrix: plane.metalProjectionMatrix)
@@ -996,7 +1033,7 @@ final class GameView: UIView, MTKViewDelegate {
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
 
         // 2-b) 左右の枠 (bar0)
-        if let barTex = skin.texture("bar0") {
+        if let barTex = snap.bar0 ?? skin.texture("bar0") {
             let barW = Float(SlideFrame.barWidth)
             let inset = Float(SlideFrame.barInset)
             scratchTexVerts.removeAll(keepingCapacity: true)
@@ -1024,7 +1061,7 @@ final class GameView: UIView, MTKViewDelegate {
         enc.setRenderPipelineState(ctx.texturedPremulPipeline)
         enc.setVertexBytes(&proj3D, length: MemoryLayout<MatrixUniform>.stride, index: 1)
         enc.setFragmentSamplerState(ctx.linearSampler, index: 0)
-        if let judgeTex = skin.texture("judge") {
+        if let judgeTex = snap.judgeLine ?? skin.texture("judge") {
             scratchTexVerts.removeAll(keepingCapacity: true)
             Self.appendTexturedQuad(&scratchTexVerts, x0: 0, y0: 1080 - 14, x1: fw, y1: 1080 + 14, u0: 0, v0: 0, u1: 1, v1: 1, tint: .white)
             enc.setVertexBytes(scratchTexVerts, length: scratchTexVerts.count * MemoryLayout<TexturedVertex>.stride, index: 0)
@@ -1033,24 +1070,24 @@ final class GameView: UIView, MTKViewDelegate {
         }
 
         // 2-e) ノーツ (タップ / ウィップ / スライド頭: 種類ごとに 1 ドローコール)
-        if !tapVerts.isEmpty, let tex = skin.texture("note0"), let slice = arena.write(tapVerts, slot: slot) {
+        if !tapVerts.isEmpty, let tex = snap.note0 ?? skin.texture("note0"), let slice = arena.write(tapVerts, slot: slot) {
             enc.setVertexBuffer(slice.buffer, offset: slice.offset, index: 0)
             enc.setFragmentTexture(tex, index: 0)
             enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: tapVerts.count)
         }
-        if !wipeVerts.isEmpty, let tex = skin.texture("note1"), let slice = arena.write(wipeVerts, slot: slot) {
+        if !wipeVerts.isEmpty, let tex = snap.note1 ?? skin.texture("note1"), let slice = arena.write(wipeVerts, slot: slot) {
             enc.setVertexBuffer(slice.buffer, offset: slice.offset, index: 0)
             enc.setFragmentTexture(tex, index: 0)
             enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: wipeVerts.count)
         }
-        if !headVerts.isEmpty, let tex = skin.texture("note3"), let slice = arena.write(headVerts, slot: slot) {
+        if !headVerts.isEmpty, let tex = snap.note3 ?? skin.texture("note3"), let slice = arena.write(headVerts, slot: slot) {
             enc.setVertexBuffer(slice.buffer, offset: slice.offset, index: 0)
             enc.setFragmentTexture(tex, index: 0)
             enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: headVerts.count)
         }
 
         // 2-f) 判定文字 (score0...3: 3D 平面上の (fw/2, 1080 - 100))
-        if judgeGrade >= 0, let jtTex = skin.judge(judgeGrade) {
+        if judgeGrade >= 0, let jtTex = (judgeGrade < snap.judges.count ? snap.judges[judgeGrade] : nil) ?? skin.judge(judgeGrade) {
             let age = max(0.0, curWall - judgeBorn)
             let hold = 0.165, fade = 0.165
             let alpha = age < hold ? 1.0 : max(0.0, 1.0 - (age - hold) / fade)
@@ -1070,14 +1107,14 @@ final class GameView: UIView, MTKViewDelegate {
         }
 
         // 3) ヒット光 light2 (横に流れる光: 3D 平面上・HUD の奥・GPU ネイティブ Screen Blend)
-        drawHitLights(enc: enc, ctx: ctx, skin: skin, matrix: &proj3D, isHex: false, u: u)
+        drawHitLights(enc: enc, ctx: ctx, skin: skin, snap: snap, arena: arena, slot: slot, matrix: &proj3D, isHex: false, u: u)
 
         // 4) HUD (flat: HP バー + Score 青 / Combo 白 / Acc 赤)
         enc.setRenderPipelineState(ctx.texturedPremulPipeline)
         enc.setVertexBytes(&ortho, length: MemoryLayout<MatrixUniform>.stride, index: 1)
         enc.setFragmentSamplerState(ctx.linearSampler, index: 0)
 
-        if let hp0 = skin.texture("hp0") {
+        if let hp0 = snap.hp0 ?? skin.texture("hp0") {
             let fwHP = 538 * u
             let fhHP = 54 * u
             let cx = w - fwHP * 0.5
@@ -1089,7 +1126,7 @@ final class GameView: UIView, MTKViewDelegate {
             enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
         }
         let hpRatio = Float(min(max(engine.score.gaugeB, 0), 1))
-        if hpRatio > 0.001, let hp1 = skin.texture("hp1") {
+        if hpRatio > 0.001, let hp1 = snap.hp1 ?? skin.texture("hp1") {
             let full = 469 * u
             let barW = full * hpRatio
             let barH = 28 * u
@@ -1108,30 +1145,48 @@ final class GameView: UIView, MTKViewDelegate {
             enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
         }
 
-        // Score (青 #6ECAEE)
-        drawGlyphRow(
-            enc: enc, skin: skin, indices: scoreGlyphs.indices,
+        // Score (青 #6ECAEE) + Acc (赤 #C24954): 同一数字テクスチャごとにバッチ描画
+        for b in numBuckets.indices { numBuckets[b].removeAll(keepingCapacity: true) }
+        appendGlyphRow(
+            to: &numBuckets, indices: scoreGlyphs.indices,
             centerX: w * 0.5, centerY: Float(SlideHUD.scoreY) * u,
             unit: u, isCombo: false,
             tint: RGBA8(r: 0x6E, g: 0xCA, b: 0xEE, a: 255)
         )
-        // Combo (白)
-        drawGlyphRow(
-            enc: enc, skin: skin, indices: comboGlyphs.indices,
-            centerX: w * 0.5, centerY: Float(SlideHUD.comboY) * u,
-            unit: u, isCombo: true,
-            tint: .white
-        )
-        // Acc (赤 #C24954)
-        drawGlyphRow(
-            enc: enc, skin: skin, indices: accGlyphs.indices,
+        appendGlyphRow(
+            to: &numBuckets, indices: accGlyphs.indices,
             centerX: w * 0.5, centerY: Float(SlideHUD.accY) * u,
             unit: u, isCombo: false,
             tint: RGBA8(r: 0xC2, g: 0x49, b: 0x54, a: 255)
         )
+        for gIdx in numBuckets.indices where !numBuckets[gIdx].isEmpty {
+            guard let tex = snap.numbers[gIdx] ?? skin.number(gIdx),
+                  let slice = arena.write(numBuckets[gIdx], slot: slot) else { continue }
+            enc.setVertexBuffer(slice.buffer, offset: slice.offset, index: 0)
+            enc.setFragmentTexture(tex, index: 0)
+            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: numBuckets[gIdx].count)
+        }
+
+        // Combo (白): 同一数字テクスチャごとにバッチ描画
+        if !comboGlyphs.indices.isEmpty {
+            for b in comboBuckets.indices { comboBuckets[b].removeAll(keepingCapacity: true) }
+            appendGlyphRow(
+                to: &comboBuckets, indices: comboGlyphs.indices,
+                centerX: w * 0.5, centerY: Float(SlideHUD.comboY) * u,
+                unit: u, isCombo: true,
+                tint: .white
+            )
+            for gIdx in comboBuckets.indices where !comboBuckets[gIdx].isEmpty {
+                guard let tex = snap.combos[gIdx] ?? skin.combo(gIdx),
+                      let slice = arena.write(comboBuckets[gIdx], slot: slot) else { continue }
+                enc.setVertexBuffer(slice.buffer, offset: slice.offset, index: 0)
+                enc.setFragmentTexture(tex, index: 0)
+                enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: comboBuckets[gIdx].count)
+            }
+        }
 
         // 5) ヒット光 light (六角形: 2D 最前面・GPU ネイティブ Screen Blend)
-        drawHitLights(enc: enc, ctx: ctx, skin: skin, matrix: &ortho, isHex: true, u: u)
+        drawHitLights(enc: enc, ctx: ctx, skin: skin, snap: snap, arena: arena, slot: slot, matrix: &ortho, isHex: true, u: u)
 
         enc.endEncoding()
         cmdBuf.present(drawable)
@@ -1142,9 +1197,8 @@ final class GameView: UIView, MTKViewDelegate {
         committed = true
     }
 
-    private func drawGlyphRow(
-        enc: MTLRenderCommandEncoder,
-        skin: SlideSkinMetal,
+    private func appendGlyphRow(
+        to buckets: inout [[TexturedVertex]],
         indices: [Int],
         centerX: Float,
         centerY: Float,
@@ -1161,19 +1215,15 @@ final class GameView: UIView, MTKViewDelegate {
         let count = indices.count
 
         for (i, gIdx) in indices.enumerated() {
-            guard let tex = isCombo ? skin.combo(gIdx) : skin.number(gIdx) else { continue }
+            guard gIdx >= 0, gIdx < buckets.count else { continue }
             let gx = centerX + Float(SlideHUD.glyphCenterX(index: i, count: count, font: font)) * u
-            scratchTexVerts.removeAll(keepingCapacity: true)
             Self.appendTexturedQuad(
-                &scratchTexVerts,
+                &buckets[gIdx],
                 x0: gx - gw * 0.5, y0: centerY - gh * 0.5,
                 x1: gx + gw * 0.5, y1: centerY + gh * 0.5,
                 u0: 0, v0: 0, u1: 1, v1: 1,
                 tint: tint
             )
-            enc.setVertexBytes(scratchTexVerts, length: scratchTexVerts.count * MemoryLayout<TexturedVertex>.stride, index: 0)
-            enc.setFragmentTexture(tex, index: 0)
-            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
         }
     }
 
@@ -1181,14 +1231,16 @@ final class GameView: UIView, MTKViewDelegate {
         enc: MTLRenderCommandEncoder,
         ctx: MetalContext,
         skin: SlideSkinMetal,
+        snap: SlideSkinMetal.Snapshot,
+        arena: MetalFrameArena,
+        slot: Int,
         matrix: inout MatrixUniform,
         isHex: Bool,
         u: Float
     ) {
         if fxLive.isEmpty && holdFX.isEmpty { return }
-        enc.setRenderPipelineState(ctx.texturedScreenPipeline)
-        enc.setVertexBytes(&matrix, length: MemoryLayout<MatrixUniform>.stride, index: 1)
-        enc.setFragmentSamplerState(ctx.linearSampler, index: 0)
+        let bucketCount = isHex ? SlideHitLight.count : SlideHitLight.count2
+        for b in 0..<bucketCount { fxBuckets[b].removeAll(keepingCapacity: true) }
 
         let fw = plane.fieldWidth
         let wall = curWall
@@ -1200,35 +1252,31 @@ final class GameView: UIView, MTKViewDelegate {
         let hLight2 = Float(SlideHitLight.size2.h)
         let lyJudge = Float(SlidePlane.planeHeight) // 3D 平面上の Y = 0 (判定線)
 
-        func emit(_ fx: HitFX) {
+        func collect(_ fx: HitFX) {
             let age = max(0, (wall - fx.born) * 1000)
-            let tex: MTLTexture?
+            let frameIdx: Int
             if isHex {
-                let f1: Int
                 if fx.loop {
                     let span = SlideHitLight.count - SlideHitLight.holdLoopFrom
-                    f1 = SlideHitLight.holdLoopFrom + Int(age / SlideHitLight.frameMs) % span
+                    frameIdx = SlideHitLight.holdLoopFrom + Int(age / SlideHitLight.frameMs) % span
                 } else {
                     // light0 は微細ドットのみで六角形がないため、単発ヒットは light1 から即座に開始する
-                    f1 = 1 + Int(age / SlideHitLight.frameMs)
+                    frameIdx = 1 + Int(age / SlideHitLight.frameMs)
                 }
-                guard f1 < SlideHitLight.count else { return }
-                tex = skin.light(f1)
+                guard frameIdx < SlideHitLight.count else { return }
             } else {
                 var f2 = Int(age / SlideHitLight.frameMs2)
                 if fx.loop { f2 %= SlideHitLight.count2 }
                 guard f2 < SlideHitLight.count2 else { return }
-                tex = skin.light2(f2)
+                frameIdx = f2
             }
-            guard let t = tex else { return }
 
-            scratchTexVerts.removeAll(keepingCapacity: true)
             if isHex {
                 let p = plane.screen(Double(fx.x) * fw / 255.0, 0)
                 let px = Float(p.x)
                 let py = Float(p.y) + yOffHex
                 Self.appendTexturedQuad(
-                    &scratchTexVerts,
+                    &fxBuckets[frameIdx],
                     x0: px - wHex * 0.5, y0: py - hHex * 0.5,
                     x1: px + wHex * 0.5, y1: py + hHex * 0.5,
                     u0: 0, v0: 0, u1: 1, v1: 1,
@@ -1238,20 +1286,34 @@ final class GameView: UIView, MTKViewDelegate {
                 // 3D 平面上の (X, Y = 0) に配置することで、輝線の下方オフセットと消失点への傾斜が本家と一致する
                 let lx = Float(Double(fx.x) * fw / 255.0)
                 Self.appendTexturedQuad(
-                    &scratchTexVerts,
+                    &fxBuckets[frameIdx],
                     x0: lx - wLight2 * 0.5, y0: lyJudge - hLight2 * 0.5,
                     x1: lx + wLight2 * 0.5, y1: lyJudge + hLight2 * 0.5,
                     u0: 0, v0: 0, u1: 1, v1: 1,
                     tint: .white
                 )
             }
-            enc.setVertexBytes(scratchTexVerts, length: scratchTexVerts.count * MemoryLayout<TexturedVertex>.stride, index: 0)
-            enc.setFragmentTexture(t, index: 0)
-            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
         }
 
-        for fx in fxLive { emit(fx) }
-        for fx in holdFX.values { emit(fx) }
+        for fx in fxLive { collect(fx) }
+        for fx in holdFX.values { collect(fx) }
+
+        var boundPipeline = false
+        for frameIdx in 0..<bucketCount where !fxBuckets[frameIdx].isEmpty {
+            let tex: MTLTexture? = isHex
+                ? (snap.lights[frameIdx] ?? skin.light(frameIdx))
+                : (snap.light2s[frameIdx] ?? skin.light2(frameIdx))
+            guard let t = tex, let slice = arena.write(fxBuckets[frameIdx], slot: slot) else { continue }
+            if !boundPipeline {
+                enc.setRenderPipelineState(ctx.texturedScreenPipeline)
+                enc.setVertexBytes(&matrix, length: MemoryLayout<MatrixUniform>.stride, index: 1)
+                enc.setFragmentSamplerState(ctx.linearSampler, index: 0)
+                boundPipeline = true
+            }
+            enc.setVertexBuffer(slice.buffer, offset: slice.offset, index: 0)
+            enc.setFragmentTexture(t, index: 0)
+            enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: fxBuckets[frameIdx].count)
+        }
     }
 
     // MARK: - 頂点構築ヘルパ

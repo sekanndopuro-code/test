@@ -319,6 +319,13 @@ final class SlideCoreTests: XCTestCase {
         )
     }
 
+    func testHitFXCoalescingAndCapConstants() {
+        XCTAssertEqual(GameView.maxLiveHitFX, 8)
+        XCTAssertTrue(GameView.shouldCoalesceHitFX(existingX: 120, existingBorn: 1.0, newX: 138, newWall: 1.02))
+        XCTAssertFalse(GameView.shouldCoalesceHitFX(existingX: 120, existingBorn: 1.0, newX: 139, newWall: 1.0))
+        XCTAssertFalse(GameView.shouldCoalesceHitFX(existingX: 120, existingBorn: 1.0, newX: 120, newWall: 1.05))
+    }
+
     func testMidSlideStartInitializesAndAutoPlaysWithoutMiss() {
         var raw = SlideRawChart()
         raw.times = [SlideRawChart.Time(beat: SlideBeat(0), bpm: 120)]
