@@ -338,7 +338,7 @@ final class BPMDetectTests: XCTestCase {
         let temp = state.addBPMDetectMarker(atSec: 2.0, rawX: 128)
         state.bpmDetect.tool = .remove
         let g = state.geo(size)
-        let hitPt = CGPoint(x: g.px(temp.x), y: g.py(2.0) - 7.5 * g.noteScale)
+        let hitPt = CGPoint(x: g.px(Double(temp.x)), y: g.py(2.0) - 7.5 * g.noteScale)
         state.laneTouch(start: hitPt, current: CGPoint(x: hitPt.x + 60, y: hitPt.y), size: size, phase: .ended)
         XCTAssertEqual(state.bpmDetect.markers.count, 1)
         state.laneTouch(start: hitPt, current: hitPt, size: size, phase: .ended)
