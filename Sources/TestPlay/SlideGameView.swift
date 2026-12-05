@@ -58,6 +58,21 @@ private struct CachedGlyphRow {
 final class GameView: UIView, MTKViewDelegate {
     // ---- 調整用 ----
     private static let countIn = 0.0          // 秒: 待機時間なし (即座に開始)
+
+    /// 譜面オフセット (曲内時間) とポーズ画面オフセット (実時間 ms) を再生速度に応じて合成する (Web 版と同じ + 方向)
+    nonisolated static func effectiveOffsetSec(chartOffset: Double, userOffsetMs: Double, playbackRate: Double) -> Double {
+        chartOffset + (userOffsetMs / 1000.0) * playbackRate
+    }
+
+    /// wipe の表示 Y: 未判定かつ判定線直下の先読み 1 フレーム差だけ判定バーに留め、見逃し後の復活点滅を防ぐ
+    nonisolated static func wipeDisplayY(rawY: Double, noteStartMs: Int, nowMs: Double,
+                             judged: Bool, autoPlay: Bool, touchCovering: Bool) -> Double {
+        if !autoPlay && !judged && rawY < 0 && rawY >= -40.0 &&
+            Double(noteStartMs) > nowMs - 25.0 && touchCovering {
+            return 0.0
+        }
+        return rawY
+    }
     private static let autoKeyLookahead = 0.25 // 秒: オートプレイ時のキー音先読み時間 (エディタと同じ)
     private static let wipeKeyLookahead = 0.08 // 秒: wipe 先読み SE 予約の窓
     // ----------------
@@ -322,7 +337,7 @@ final class GameView: UIView, MTKViewDelegate {
     /// 譜面時刻 tc から(音も含めて)再生を始める。最初・コンティニュー・リトライ共通。
     private func begin(at tc: Double) {
         clearScheduledKeySounds(futureOnly: false)
-        let off = chart.offset - session.offsetMs / 1000
+        let off = Self.effectiveOffsetSec(chartOffset: chart.offset, userOffsetMs: session.offsetMs, playbackRate: session.playbackRate)
         if let a = audio {
             a.setRate(session.playbackRate)
             a.begin(chartTime: tc, offsetTotal: off)
@@ -629,7 +644,9 @@ final class GameView: UIView, MTKViewDelegate {
             } else if note.isType4 {
                 if note.hit { if i - 1 == drawHead && note.judged { drawHead += 1 }; continue }
                 let rawY = dist * scale
-                let y = (!session.autoPlay && rawY < 0 && engine.isTouchCovering(note)) ? 0.0 : rawY
+                let y = Self.wipeDisplayY(rawY: rawY, noteStartMs: note.startMs, nowMs: nowMs,
+                                          judged: note.judged, autoPlay: session.autoPlay,
+                                          touchCovering: engine.isTouchCovering(note))
                 if y >= -80 && y <= 1080 + 80 {
                     Self.append3SliceNote(
                         &wipeVerts,

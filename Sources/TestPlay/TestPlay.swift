@@ -41,7 +41,7 @@ final class GameSession: ObservableObject {
     @Published var autoPlay: Bool {
         didSet { UserDefaults.standard.set(autoPlay, forKey: "slide.autoPlay") }
     }
-    @Published var offsetMs: Double {               // ±300ms。+で音に対してノーツが遅く、−で早くなる
+    @Published var offsetMs: Double {               // ±300ms。+で音に対してノーツが早く、−で遅くなる (Web版と統一)
         didSet { UserDefaults.standard.set(offsetMs, forKey: "slide.offset") }
     }
     weak var view: GameView?
@@ -167,7 +167,7 @@ struct PauseOverlay: View {
                                 .frame(width: 80)
                         }
                         Slider(value: offsetBinding, in: -300...300, step: 1)
-                        Text("＋で音に対してノーツが遅く、−で早くなります (±300)")
+                        Text("＋で音に対してノーツが早く、−で遅くなります (±300)")
                             .font(.caption)
                             .foregroundColor(.gray)
                     }

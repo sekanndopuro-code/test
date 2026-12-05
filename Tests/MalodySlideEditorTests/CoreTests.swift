@@ -290,6 +290,35 @@ final class SlideCoreTests: XCTestCase {
         XCTAssertTrue(engine.isTouchCovering(wipe))
     }
 
+    func testEffectiveOffsetSecMatchesWebSignAndScalesWithPlaybackRate() {
+        // Web版と同一の + 方向かつ実時間オフセットが倍速に比例して曲内時間へ換算されること
+        XCTAssertEqual(GameView.effectiveOffsetSec(chartOffset: 0.2, userOffsetMs: 80, playbackRate: 1.0), 0.28, accuracy: 1e-9)
+        XCTAssertEqual(GameView.effectiveOffsetSec(chartOffset: 0.2, userOffsetMs: 80, playbackRate: 0.5), 0.24, accuracy: 1e-9)
+        XCTAssertEqual(GameView.effectiveOffsetSec(chartOffset: 0.2, userOffsetMs: 80, playbackRate: 0.25), 0.22, accuracy: 1e-9)
+        XCTAssertEqual(GameView.effectiveOffsetSec(chartOffset: 0.2, userOffsetMs: -60, playbackRate: 0.5), 0.17, accuracy: 1e-9)
+    }
+
+    func testWipeDisplayYPreventsMissedWipeFlashingAtJudgeBar() {
+        // 先読み 1 フレーム差 (未判定・判定線直下・指接触中) のみ 0.0 に留める
+        XCTAssertEqual(
+            GameView.wipeDisplayY(rawY: -12.0, noteStartMs: 1000, nowMs: 992.0,
+                                  judged: false, autoPlay: false, touchCovering: true),
+            0.0, accuracy: 1e-9
+        )
+        // 見逃し済み (judged == true) の過去 wipe は指が乗っても 0.0 へワープしないこと
+        XCTAssertEqual(
+            GameView.wipeDisplayY(rawY: -350.0, noteStartMs: 1000, nowMs: 1250.0,
+                                  judged: true, autoPlay: false, touchCovering: true),
+            -350.0, accuracy: 1e-9
+        )
+        // 未判定でも判定線から大きく過ぎた wipe は 0.0 へ戻さないこと
+        XCTAssertEqual(
+            GameView.wipeDisplayY(rawY: -120.0, noteStartMs: 1000, nowMs: 1080.0,
+                                  judged: false, autoPlay: false, touchCovering: true),
+            -120.0, accuracy: 1e-9
+        )
+    }
+
     func testMidSlideStartInitializesAndAutoPlaysWithoutMiss() {
         var raw = SlideRawChart()
         raw.times = [SlideRawChart.Time(beat: SlideBeat(0), bpm: 120)]
