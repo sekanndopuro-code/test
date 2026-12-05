@@ -17,18 +17,20 @@ struct AdvPanel: View {
 
     /// 小さい文字の拡大率 (SETTING の「小さい文字の大きさ」。iPhone 表示のときだけ 1 より大きい)
     private var textBoost: CGFloat { state.smallTextBoost }
+    private var isCompact: Bool { state.compactLayout }
+    private var rowTextBoost: CGFloat { isCompact ? max(textBoost, 1.35) : textBoost }
 
     var body: some View {
         VStack(spacing: 0) {
             header
             Rectangle().fill(Color.white.opacity(0.2)).frame(height: 1)
             ScrollView(.vertical, showsIndicators: true) {
-                LazyVStack(spacing: 6) {
+                LazyVStack(spacing: isCompact ? 10 : 6) {
                     ForEach(store.items) { item in
                         row(item)
                     }
                 }
-                .padding(8)
+                .padding(isCompact ? 10 : 8)
             }
             if !state.pluginLog.isEmpty {
                 logView
@@ -105,22 +107,22 @@ struct AdvPanel: View {
                 state.runPlugin(item)
             }
         } label: {
-            HStack(spacing: 8) {
+            HStack(spacing: isCompact ? 10 : 8) {
                 if let name = item.info?.icon, !name.isEmpty,
                    let ui = PluginImageCache.shared.image(dir: item.baseDir, name: name) {
                     Image(uiImage: ui)
                         .resizable()
                         .scaledToFit()
-                        .frame(width: 30, height: 30)
+                        .frame(width: isCompact ? 44 : 30, height: isCompact ? 44 : 30)
                 }
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: isCompact ? 4 : 2) {
                     Text(item.title)
-                        .font(.system(size: 13 * textBoost, weight: .semibold))
+                        .font(.system(size: 13 * rowTextBoost, weight: .semibold))
                         .foregroundColor(item.hasError ? Color.red.opacity(0.9) : Color.white)
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
                     Text(item.subtitle)
-                        .font(.system(size: 9 * textBoost, design: .monospaced))
+                        .font(.system(size: 9 * rowTextBoost, design: .monospaced))
                         .foregroundColor(Color.white.opacity(0.5))
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
@@ -128,18 +130,18 @@ struct AdvPanel: View {
                 Spacer(minLength: 0)
                 if isActive {
                     Text("ON")
-                        .font(.system(size: 10 * textBoost, weight: .bold, design: .monospaced))
+                        .font(.system(size: 10 * rowTextBoost, weight: .bold, design: .monospaced))
                         .foregroundColor(.black)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 2)
                         .background(RoundedRectangle(cornerRadius: 4).fill(Color.laneCyan))
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 7)
-            .background(RoundedRectangle(cornerRadius: 7).fill(isActive ? Color.laneCyan.opacity(0.18) : Color.white.opacity(0.07)))
-            .overlay(RoundedRectangle(cornerRadius: 7).stroke(isActive ? Color.laneCyan : Color.white.opacity(0.25), lineWidth: isActive ? 2 : 1))
+            .frame(maxWidth: .infinity, minHeight: isCompact ? 76 : nil, alignment: .leading)
+            .padding(.horizontal, isCompact ? 12 : 9)
+            .padding(.vertical, isCompact ? 13 : 7)
+            .background(RoundedRectangle(cornerRadius: isCompact ? 10 : 7).fill(isActive ? Color.laneCyan.opacity(0.18) : Color.white.opacity(0.07)))
+            .overlay(RoundedRectangle(cornerRadius: isCompact ? 10 : 7).stroke(isActive ? Color.laneCyan : Color.white.opacity(0.25), lineWidth: isActive ? 2 : 1))
             .opacity(runnable || item.info == nil ? 1.0 : 0.5)
         }
         .buttonStyle(.plain)
@@ -201,13 +203,13 @@ struct AdvPanel: View {
     private func importButtonLabel(_ title: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
-                .font(.system(size: 12 * textBoost, weight: .semibold))
+                .font(.system(size: 12 * rowTextBoost, weight: .semibold))
                 .multilineTextAlignment(.center)
                 .foregroundColor(Color.laneCyan)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 10)
-                .background(RoundedRectangle(cornerRadius: 7).fill(Color.white.opacity(0.07)))
-                .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.laneCyan, lineWidth: 1))
+                .frame(maxWidth: .infinity, minHeight: isCompact ? 56 : nil)
+                .padding(.vertical, isCompact ? 14 : 10)
+                .background(RoundedRectangle(cornerRadius: isCompact ? 10 : 7).fill(Color.white.opacity(0.07)))
+                .overlay(RoundedRectangle(cornerRadius: isCompact ? 10 : 7).stroke(Color.laneCyan, lineWidth: 1))
         }
         .buttonStyle(.plain)
         .disabled(state.pluginRunning)
