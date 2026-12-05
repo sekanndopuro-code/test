@@ -441,14 +441,16 @@ extension EditorState {
     /// タップ位置にヒットする測定マーカーの ID を返す
     func hitBPMDetectMarker(at p: CGPoint, g: LaneGeo) -> UUID? {
         let scale = g.noteScale
-        let halfH = LaneRenderer.barHitHalfH * scale
+        let compact = compactLayout
+        let halfH = LaneRenderer.barHitHalfH * (compact ? 1.4 : 1.0) * scale
+        let tolX: CGFloat = compact ? 12 : 8
         for m in bpmDetect.markers.reversed() {
             let lineY = g.py(m.timeSec)
             let cy = LaneRenderer.barCenterY(lineY: lineY, isWipe: false, scale: scale)
             if abs(p.y - cy) > halfH { continue }
             let halfW = max(12.0, CGFloat(Double(m.w) / 255.0) * g.trackW * 0.5)
             let cx = g.px(Double(m.x))
-            if abs(p.x - cx) <= halfW + 8 {
+            if abs(p.x - cx) <= halfW + tolX {
                 return m.id
             }
         }

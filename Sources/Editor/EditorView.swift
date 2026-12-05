@@ -151,7 +151,7 @@ struct LaneView: View {
                 case .tool:
                     state.laneTouch(start: v.startLocation, current: v.location, size: size, phase: .changed)
                 case .pan:
-                    if hypot(v.translation.width, v.translation.height) > 10 { state.holdCancel() }
+                    if hypot(v.translation.width, v.translation.height) > state.tapDragThreshold { state.holdCancel() }
                     if panBlocked { return }
                     if scrollOrigin == nil {
                         if state.isPlaying { state.pause() }
@@ -241,7 +241,7 @@ struct LaneView: View {
     /// 帯は本家の位置 (画面の下端から約 19pt 上、高さ 18pt) に描き、指で触れる範囲はその周りの下端まで広くとっている
     private var widthBar: some View {
         GeometryReader { proxy in
-            let g = LaneGeo(W: proxy.size.width, H: proxy.size.height, viewBeat: 0, ppb: 1)
+            let g = LaneGeo(W: proxy.size.width, H: DesignScreen.height, viewBeat: 0, ppb: 1)
             LaneWidthSlider(
                 value: Binding(
                     get: { state.snapWidth(state.widthUnits) },      // グリッド有効時は、ノーツに入る幅 (1マスの整数倍) をそのまま見せる
@@ -253,7 +253,7 @@ struct LaneView: View {
                 onEnded: { state.widthSliderEnded() }
             )
         }
-        .frame(height: LaneWidthSlider.touchHeight)
+        .frame(height: max(LaneWidthSlider.touchHeight, DesignScreen.height * (1.0 - 0.9134)))
     }
 }
 
@@ -285,58 +285,49 @@ struct LaneWidthSlider: View {
 
     var body: some View {
         let hx = xOf(value)
-        VStack(spacing: 0) {
-            // 操作できる範囲: 帯と、その上の余白。ここから始めたタッチだけがスライダーを動かす
-            // (始めたあとは、指が下の edgeDead へ下がっても動かし続けられる)
-            ZStack(alignment: .bottomLeading) {
-                Color.clear
-                HStack(spacing: 0) {
-                    Color.clear.frame(width: trackL, height: Self.barHeight)
-                    // 左端 → 右端 (= ノーツの幅)。本家と同じ透明な白 (背景に対して約 50% の白)
-                    RoundedRectangle(cornerRadius: 4)
-                        .fill(Color.white.opacity(0.5))
-                        .frame(width: max(0, hx - trackL), height: Self.barHeight)
-                    Spacer(minLength: 0)
-                }
+        // 判定線より下の全領域をスライダーの当たり判定にし、バーの見た目位置だけ barBottom で維持する
+        ZStack(alignment: .bottomLeading) {
+            Color.clear
+            HStack(spacing: 0) {
+                Color.clear.frame(width: trackL, height: Self.barHeight)
+                // 左端 → 右端 (= ノーツの幅)。本家と同じ透明な白 (背景に対して約 50% の白)
+                RoundedRectangle(cornerRadius: 4)
+                    .fill(Color.white.opacity(0.5))
+                    .frame(width: max(0, hx - trackL), height: Self.barHeight)
+                Spacer(minLength: 0)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .updating($touching) { _, active, _ in active = true }
-                    .onChanged { v in
-                        if grab == nil {
-                            // 帯の右端の近くを掴んだら、ずれを保ったまま動かす。それ以外はタッチした位置へ移る
-                            let tx = xOf(value)
-                            grab = abs(v.startLocation.x - tx) <= 26 ? tx - v.startLocation.x : 0
-                            onBegan()
-                        }
-                        let px = v.location.x + (grab ?? 0)
-                        let u = Int(((px - trackL) / trackW * 255.0).rounded())
-                        let nv = min(maxValue, max(minValue, u))
-                        if nv != value { value = nv }
+            .padding(.bottom, Self.barBottom)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 0)
+                .updating($touching) { _, active, _ in active = true }
+                .onChanged { v in
+                    if grab == nil {
+                        // 帯の右端の近くを掴んだら、ずれを保ったまま動かす。それ以外はタッチした位置へ移る
+                        let tx = xOf(value)
+                        grab = abs(v.startLocation.x - tx) <= 26 ? tx - v.startLocation.x : 0
+                        onBegan()
                     }
-                    .onEnded { _ in
-                        grab = nil
-                        onEnded()
-                    }
-            )
-            .onChange(of: touching) { _, active in
-                // システムジェスチャーや2本目の指でタッチが取り消されると、onEnded は届かない。
-                // そのまま grab が残ると、次のタッチで onBegan が呼ばれず、選択中のノーツの幅が変わらなくなる (onEnded は何度呼んでも安全)
-                if !active {
+                    let px = v.location.x + (grab ?? 0)
+                    let u = Int(((px - trackL) / trackW * 255.0).rounded())
+                    let nv = min(maxValue, max(minValue, u))
+                    if nv != value { value = nv }
+                }
+                .onEnded { _ in
                     grab = nil
                     onEnded()
                 }
+        )
+        .onChange(of: touching) { _, active in
+            // システムジェスチャーや2本目の指でタッチが取り消されると、onEnded は届かない。
+            // そのまま grab が残ると、次のタッチで onBegan が呼ばれず、選択中のノーツの幅が変わらなくなる (onEnded は何度呼んでも安全)
+            if !active {
+                grab = nil
+                onEnded()
             }
-
-            // 画面の下端 (ホームバーの所): 何も起こさず、タッチだけ受ける (下のレーンに触れたことにならない)
-            Color.clear
-                .frame(height: Self.edgeDead)
-                .contentShape(Rectangle())
-                .gesture(DragGesture(minimumDistance: 0))
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
@@ -820,12 +811,21 @@ struct RightPanel: View {
     @State private var labelAlpha: Double = 1
     @State private var labelFade: DispatchWorkItem? = nil
 
-    static let compactEdgeExtra: CGFloat = 52
+    static let compactEdgeExtra: CGFloat = 0
+    /// コンパクト表示で右端の角丸を横方向で避ける余白 (縦幅確保を優先する)
+    static let compactRightPad: CGFloat = 14
 
-    /// 上下の空き (コンパクト表示では、EditorLayoutMetrics の角丸余白を加える)
+    /// 上下の空き (スマホでも縦幅確保を優先し、上下を角丸で削らない)
     static func edgeInset(compact: Bool, edgeMargin: CGFloat? = nil) -> CGFloat {
-        guard compact else { return edgeInset }
-        return edgeInset + (edgeMargin ?? compactEdgeExtra)
+        Self.edgeInset
+    }
+
+    static func rightPad(compact: Bool) -> CGFloat {
+        compact ? compactRightPad : 0
+    }
+
+    static func contentWidth(panelWidth: CGFloat, compact: Bool) -> CGFloat {
+        max(width, panelWidth - rightPad(compact: compact))
     }
 
     static func pitch(forHeight height: CGFloat, editing: Bool, compact: Bool = false, iconScale: CGFloat = 1,
@@ -877,7 +877,7 @@ struct RightPanel: View {
         let margin = layout.edgeMargin
         GeometryReader { proxy in
             let hideUR = state.twoFingerUndoRedo
-            let iconScale = Self.effectiveIconScale(requested: state.rightPanelWidth / Self.width,
+            let iconScale = Self.effectiveIconScale(requested: Self.contentWidth(panelWidth: state.rightPanelWidth, compact: compact) / Self.width,
                                                     forHeight: proxy.size.height, editing: state.editing, compact: compact,
                                                     hideUndoRedo: hideUR, edgeMargin: margin)
             let pitch = Self.pitch(forHeight: proxy.size.height, editing: state.editing, compact: compact, iconScale: iconScale,
@@ -913,6 +913,7 @@ struct RightPanel: View {
             }
             .environment(\.panelIconScale, iconScale)
             .padding(.vertical, Self.edgeInset(compact: compact, edgeMargin: margin))
+            .padding(.trailing, Self.rightPad(compact: compact))
             .overlay(alignment: .topLeading) {
                 labelColumn(pitch: pitch, compact: compact, edgeMargin: margin)
                     .animation(.easeInOut(duration: 0.2), value: state.bpmDetectMode)
@@ -1470,13 +1471,14 @@ private struct PopupOverlay: View {
     var body: some View {
         GeometryReader { proxy in
             let isTop = state.popup == .more || state.popup == .review
-            let k = popupScale(screenHeight: proxy.size.height)
+            let maxRoomW = max(200, proxy.size.width - state.rightPanelWidth - RightPanel.sideGap - 12)
+            let k = popupScale(screenHeight: proxy.size.height, maxRoomW: maxRoomW)
             ZStack(alignment: isTop ? .topTrailing : .bottomTrailing) {
                 if state.popup != .none {
                     Color.black.opacity(0.001)
                         .contentShape(Rectangle())
                         .onTapGesture { state.popup = .none }
-                    popupBody
+                    popupBody(maxRoomW: maxRoomW)
                         .scaleEffect(k, anchor: isTop ? .topTrailing : .bottomTrailing)
                         .padding(.trailing, state.rightPanelWidth + RightPanel.sideGap)
                         .padding(isTop ? Edge.Set.top : Edge.Set.bottom,
@@ -1491,14 +1493,20 @@ private struct PopupOverlay: View {
     }
 
     @ViewBuilder
-    private var popupBody: some View {
+    private func popupBody(maxRoomW: CGFloat) -> some View {
         switch state.popup {
         case .speed:  popupList(speedItems())
         case .divide: popupList(divideItems())
-        case .more:   moreList
+        case .more:   moreList(width: effectiveMoreWidth(maxRoomW: maxRoomW))
         case .review: reviewList
         case .none:   EmptyView()
         }
+    }
+
+    private func effectiveMoreWidth(maxRoomW: CGFloat) -> CGFloat {
+        let boost = layout.panelFontBoost
+        let raw = boost > 1 ? ceil(Self.moreWidth * boost) : Self.moreWidth
+        return min(raw, maxRoomW)
     }
 
     private func speedItems() -> [PopupItem] {
@@ -1518,16 +1526,19 @@ private struct PopupOverlay: View {
     }
 
     private func popupList(_ items: [PopupItem]) -> some View {
-        VStack(spacing: 0) {
+        let boost = layout.panelFontBoost
+        let w = boost > 1 ? ceil(Self.popupWidth * boost * 1.35) : Self.popupWidth
+        let padX: CGFloat = boost > 1 ? 10 : 3
+        return VStack(spacing: 0) {
             ForEach(Array(items.enumerated()), id: \.offset) { entry in
                 Button(action: entry.element.action) {
                     Text(entry.element.title)
-                        .font(PanelFont.menu(29, boost: layout.panelFontBoost))
+                        .font(PanelFont.menu(29, boost: boost))
                         .foregroundColor(entry.element.selected ? Color.panelBlue : Color.white)
                         .lineLimit(1)
-                        .minimumScaleFactor(0.5)
-                        .padding(.horizontal, 3)
-                        .frame(width: Self.popupWidth, height: Self.popupRowHeight)
+                        .minimumScaleFactor(0.7)
+                        .padding(.horizontal, padX)
+                        .frame(minWidth: w, idealWidth: w, minHeight: Self.popupRowHeight, maxHeight: Self.popupRowHeight)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -1538,7 +1549,7 @@ private struct PopupOverlay: View {
         .overlay(Rectangle().stroke(Color.white.opacity(0.7), lineWidth: 1.2))
     }
 
-    private func popupScale(screenHeight: CGFloat) -> CGFloat {
+    private func popupScale(screenHeight: CGFloat, maxRoomW: CGFloat) -> CGFloat {
         let want = CGFloat(state.menuScale)
         let listHeight = { (rows: Int) -> CGFloat in CGFloat(rows) * Self.popupRowHeight + Self.popupPad * 2 }
         let base: CGFloat
@@ -1554,6 +1565,8 @@ private struct PopupOverlay: View {
             let rows = state.bpmDetectMode ? 4 : Self.moreRowCount
             base = Self.moreRowHeight * CGFloat(rows) + Self.morePad * 2
             room = screenHeight - 8
+            let maxWScale = max(1, maxRoomW / effectiveMoreWidth(maxRoomW: maxRoomW))
+            return max(1, min(want, room / base, maxWScale))
         case .review:
             base = Self.reviewRowHeight * CGFloat(Self.reviewRowCount) + Self.reviewPad * 2 + 1
             room = screenHeight - 8
@@ -1566,7 +1579,7 @@ private struct PopupOverlay: View {
     private func moreMenuTop(height: CGFloat, scale: CGFloat = 1) -> CGFloat {
         let isBPM = state.bpmDetectMode
         let hideUR = state.twoFingerUndoRedo
-        let iconScale = RightPanel.effectiveIconScale(requested: state.rightPanelWidth / RightPanel.width,
+        let iconScale = RightPanel.effectiveIconScale(requested: RightPanel.contentWidth(panelWidth: state.rightPanelWidth, compact: layout.isCompact) / RightPanel.width,
                                                       forHeight: height, editing: !isBPM, compact: layout.isCompact,
                                                       hideUndoRedo: hideUR, edgeMargin: layout.edgeMargin)
         let centerY = RightPanel.moreCenterY(forHeight: height, compact: layout.isCompact, iconScale: iconScale,
@@ -1578,7 +1591,7 @@ private struct PopupOverlay: View {
     }
 
     private func reviewMenuTop(height: CGFloat, scale: CGFloat = 1) -> CGFloat {
-        let iconScale = RightPanel.effectiveIconScale(requested: state.rightPanelWidth / RightPanel.width,
+        let iconScale = RightPanel.effectiveIconScale(requested: RightPanel.contentWidth(panelWidth: state.rightPanelWidth, compact: layout.isCompact) / RightPanel.width,
                                                       forHeight: height, editing: false, compact: layout.isCompact,
                                                       edgeMargin: layout.edgeMargin)
         let centerY = RightPanel.reviewCenterY(forHeight: height, compact: layout.isCompact, iconScale: iconScale,
@@ -1635,7 +1648,7 @@ private struct PopupOverlay: View {
         .buttonStyle(.plain)
     }
 
-    private var moreList: some View {
+    private func moreList(width: CGFloat) -> some View {
         VStack(spacing: 0) {
             if state.bpmDetectMode {
                 moreItem("Time range", icon: .timeRange, active: state.bpmDetect.tool == .selectRange) {
@@ -1689,7 +1702,7 @@ private struct PopupOverlay: View {
             }
         }
         .padding(.vertical, Self.morePad)
-        .frame(width: Self.moreWidth, alignment: .leading)
+        .frame(width: width, alignment: .leading)
         .background(Color.black.opacity(0.5))
         .overlay(Rectangle().strokeBorder(Color.white.opacity(0.75), lineWidth: 0.7))
     }
@@ -1705,9 +1718,11 @@ private struct PopupOverlay: View {
                     .font(PanelFont.label(22, boost: layout.panelFontBoost))
                     .foregroundColor(fg)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.75)
                     .padding(.leading, Self.moreTextX)
+                    .padding(.trailing, 14)
             }
-            .frame(width: Self.moreWidth, height: Self.moreRowHeight, alignment: .leading)
+            .frame(maxWidth: .infinity, minHeight: Self.moreRowHeight, maxHeight: Self.moreRowHeight, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)

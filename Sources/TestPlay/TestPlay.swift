@@ -130,20 +130,53 @@ struct PauseOverlay: View {
     }
 
     var body: some View {
-        ZStack {
-            Color.black.opacity(0.7).ignoresSafeArea()
-            ScrollView {
-                VStack(spacing: 18) {
-                    Text("PAUSE").font(.title.bold())
+        GeometryReader { proxy in
+            let compactLandscape = proxy.size.height <= 500 && proxy.size.width > proxy.size.height
+            ZStack {
+                Color.black.opacity(0.7).ignoresSafeArea()
+                if compactLandscape {
+                    compactPauseCard
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                } else {
+                    ScrollView {
+                        regularPauseCard
+                            .padding(20)
+                            .frame(maxWidth: .infinity)
+                    }
+                }
+            }
+            .frame(width: proxy.size.width, height: proxy.size.height)
+        }
+    }
 
-                    Toggle("ヒット音", isOn: $session.hitSound)
-                        .toggleStyle(CheckboxToggleStyle())
+    private var compactPauseCard: some View {
+        VStack(spacing: 10) {
+            HStack {
+                Text("PAUSE").font(.headline.bold())
+                Spacer()
+                Button {
+                    session.hidePauseMenu()
+                } label: {
+                    Label("ウィンドウを非表示", systemImage: "eye.slash")
+                        .font(.subheadline)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
 
-                    Toggle("オートプレイ", isOn: $session.autoPlay)
-                        .toggleStyle(CheckboxToggleStyle())
+            HStack(alignment: .top, spacing: 16) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(spacing: 14) {
+                        Toggle("ヒット音", isOn: $session.hitSound)
+                            .toggleStyle(CheckboxToggleStyle())
+                        Toggle("オートプレイ", isOn: $session.autoPlay)
+                            .toggleStyle(CheckboxToggleStyle())
+                    }
+                    .font(.subheadline)
 
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("再生速度 (倍速)")
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("再生速度 (倍速)").font(.caption)
                         Picker("再生速度 (倍速)", selection: $session.playbackRate) {
                             ForEach(GameSession.playbackRates, id: \.self) { rate in
                                 Text(rate == 1.0 ? "1" : String(format: "%g", rate)).tag(rate)
@@ -152,73 +185,147 @@ struct PauseOverlay: View {
                         .pickerStyle(.segmented)
                     }
 
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 4) {
                         HStack {
-                            Text("スクロール速度")
+                            Text("スクロール速度").font(.caption)
                             Spacer()
-                            Text(String(format: "%ld  (×%.2f)", session.speedN, exp(Double(session.speedN) * 0.05)))
+                            Text(String(format: "%ld (×%.2f)", session.speedN, exp(Double(session.speedN) * 0.05)))
+                                .font(.caption)
                                 .monospacedDigit()
                         }
                         Slider(value: speedBinding,
                                in: Double(GameSession.speedRange.lowerBound)...Double(GameSession.speedRange.upperBound),
                                step: 1)
                     }
+                }
+                .frame(maxWidth: .infinity)
 
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("判定レベル")
+                VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("判定レベル").font(.caption)
                         Picker("判定レベル", selection: $session.judgeLevel) {
                             ForEach(0..<5, id: \.self) { Text("\($0)").tag($0) }
                         }
                         .pickerStyle(.segmented)
-                        Text("0 = ゆるい (スコア ×0.78) 〜 2 = 標準 〜 4 = きびしい (スコア ×1.20)。コンティニュー / リトライから反映")
-                            .font(.caption)
-                            .foregroundColor(.gray)
                     }
 
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 4) {
                         HStack {
-                            Text("オフセット (ms)")
+                            Text("オフセット (ms)").font(.caption)
                             Spacer()
                             TextField("0", value: offsetBinding, format: .number)
                                 .keyboardType(.numbersAndPunctuation)
                                 .multilineTextAlignment(.trailing)
                                 .textFieldStyle(.roundedBorder)
-                                .frame(width: 80)
+                                .frame(width: 72)
                         }
                         Slider(value: offsetBinding, in: -300...300, step: 1)
-                        Text("＋で音に対してノーツが早く、−で遅くなります (±300)")
-                            .font(.caption)
-                            .foregroundColor(.gray)
                     }
-
-                    Button {
-                        session.hidePauseMenu()
-                    } label: {
-                        Label("ウィンドウを非表示", systemImage: "eye.slash")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
-
-                    HStack(spacing: 12) {
-                        Button("終了") { session.quitGame() }
-                            .buttonStyle(.bordered)
-                            .tint(.red)
-                        Button("コンティニュー") { session.resume() }
-                            .buttonStyle(.borderedProminent)
-                        Button("リトライ") { session.retry() }
-                            .buttonStyle(.bordered)
-                    }
-                    .controlSize(.large)
                 }
-                .foregroundColor(.white)
-                .padding(24)
-                .frame(maxWidth: 460)
-                .background(RoundedRectangle(cornerRadius: 20).fill(Color(white: 0.13)))
-                .padding(20)
                 .frame(maxWidth: .infinity)
             }
+
+            HStack(spacing: 12) {
+                Button("終了") { session.quitGame() }
+                    .buttonStyle(.bordered)
+                    .tint(.red)
+                Button("コンティニュー") { session.resume() }
+                    .buttonStyle(.borderedProminent)
+                Button("リトライ") { session.retry() }
+                    .buttonStyle(.bordered)
+            }
+            .controlSize(.regular)
         }
+        .foregroundColor(.white)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .frame(maxWidth: 720)
+        .background(RoundedRectangle(cornerRadius: 16).fill(Color(white: 0.13)))
+    }
+
+    private var regularPauseCard: some View {
+        VStack(spacing: 18) {
+            Text("PAUSE").font(.title.bold())
+
+            Toggle("ヒット音", isOn: $session.hitSound)
+                .toggleStyle(CheckboxToggleStyle())
+
+            Toggle("オートプレイ", isOn: $session.autoPlay)
+                .toggleStyle(CheckboxToggleStyle())
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("再生速度 (倍速)")
+                Picker("再生速度 (倍速)", selection: $session.playbackRate) {
+                    ForEach(GameSession.playbackRates, id: \.self) { rate in
+                        Text(rate == 1.0 ? "1" : String(format: "%g", rate)).tag(rate)
+                    }
+                }
+                .pickerStyle(.segmented)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("スクロール速度")
+                    Spacer()
+                    Text(String(format: "%ld  (×%.2f)", session.speedN, exp(Double(session.speedN) * 0.05)))
+                        .monospacedDigit()
+                }
+                Slider(value: speedBinding,
+                       in: Double(GameSession.speedRange.lowerBound)...Double(GameSession.speedRange.upperBound),
+                       step: 1)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("判定レベル")
+                Picker("判定レベル", selection: $session.judgeLevel) {
+                    ForEach(0..<5, id: \.self) { Text("\($0)").tag($0) }
+                }
+                .pickerStyle(.segmented)
+                Text("0 = ゆるい (スコア ×0.78) 〜 2 = 標準 〜 4 = きびしい (スコア ×1.20)。コンティニュー / リトライから反映")
+                    .font(.caption)
+                    .foregroundColor(.gray)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("オフセット (ms)")
+                    Spacer()
+                    TextField("0", value: offsetBinding, format: .number)
+                        .keyboardType(.numbersAndPunctuation)
+                        .multilineTextAlignment(.trailing)
+                        .textFieldStyle(.roundedBorder)
+                        .frame(width: 80)
+                }
+                Slider(value: offsetBinding, in: -300...300, step: 1)
+                Text("＋で音に対してノーツが早く、−で遅くなります (±300)")
+                    .font(.caption)
+                    .foregroundColor(.gray)
+            }
+
+            Button {
+                session.hidePauseMenu()
+            } label: {
+                Label("ウィンドウを非表示", systemImage: "eye.slash")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.large)
+
+            HStack(spacing: 12) {
+                Button("終了") { session.quitGame() }
+                    .buttonStyle(.bordered)
+                    .tint(.red)
+                Button("コンティニュー") { session.resume() }
+                    .buttonStyle(.borderedProminent)
+                Button("リトライ") { session.retry() }
+                    .buttonStyle(.bordered)
+            }
+            .controlSize(.large)
+        }
+        .foregroundColor(.white)
+        .padding(24)
+        .frame(maxWidth: 460)
+        .background(RoundedRectangle(cornerRadius: 20).fill(Color(white: 0.13)))
     }
 }
 

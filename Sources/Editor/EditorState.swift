@@ -236,6 +236,8 @@ final class EditorState {
     var zoomLevel: Double { get { viewport.zoomLevel } set { viewport.zoomLevel = newValue } }
     var fxMode: Bool { get { viewport.fxMode } set { viewport.fxMode = newValue } }
     var compactLayout: Bool { get { viewport.compactLayout } set { viewport.compactLayout = newValue } }
+    /// タップとドラッグを切り替える移動閾値 (設計 pt)。スマホ縮小時は指ブレ吸収のため広げる
+    var tapDragThreshold: CGFloat { compactLayout ? 18 : 10 }
     var snapDen: Int { get { viewport.snapDen } set { viewport.snapDen = newValue } }
     var playSpeed: Double { get { viewport.playSpeed } set { viewport.playSpeed = newValue } }
     var playInfo: String { get { viewport.playInfo } set { viewport.playInfo = newValue } }

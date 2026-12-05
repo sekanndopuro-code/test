@@ -37,7 +37,7 @@ private struct SideWindowStyle {
     var titleTop: CGFloat { isCompact ? 14 : 47 }
 
     var rowFont: CGFloat { isCompact ? 13 : 15 }
-    var rowHeight: CGFloat { isCompact ? 28 : 31 }
+    var rowHeight: CGFloat { isCompact ? 34 : 31 }
     var rowLeading: CGFloat { isCompact ? 10 : 16.5 }
 
     var labelFont: CGFloat { isCompact ? 15 : 22 }

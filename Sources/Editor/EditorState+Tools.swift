@@ -149,7 +149,7 @@ extension EditorState {
             return
         }
         let g = geo(size)
-        let moved = hypot(current.x - start.x, current.y - start.y) > 10
+        let moved = hypot(current.x - start.x, current.y - start.y) > tapDragThreshold
 
         switch tool {
         case .unselected, .lasso, .plugin:
@@ -258,7 +258,7 @@ extension EditorState {
         }
         if dragMode == .idle { return }
 
-        if hypot(current.x - start.x, current.y - start.y) > 10 { dragMoved = true }
+        if hypot(current.x - start.x, current.y - start.y) > tapDragThreshold { dragMoved = true }
 
         if dragMode == .pendingMove && dragMoved {
             beginMove()
@@ -930,7 +930,8 @@ extension EditorState {
         // 「ノーツの縦幅」を伸ばすと、棒の真ん中が上へ動き、当たり判定の幅も広がる。
         // 拍の線から触れた点までの最大の距離 = barLift + (棒の伸び) + 14 × 倍率。100% で 22pt、240% で約 50pt。余白込みで、倍率が 1 増えるごとに 20pt 広げる
         let b = g.beatOf(p.y)
-        let m = (32.0 + Double(LaneRenderer.barLift) + 20.0 * Double(g.noteScale - 1)) / ppb
+        let compactExtra: Double = compactLayout ? 16.0 : 0.0
+        let m = (32.0 + Double(LaneRenderer.barLift) + compactExtra + 20.0 * Double(g.noteScale - 1)) / ppb
         let allNotes = chart.notes
         for i in notesOverlapping(lo: b - m, hi: b + m).reversed() {
             if noteHit(allNotes[i], at: p, g: g, monotone: isNoteSegMonotone(at: i)) {
@@ -953,12 +954,17 @@ extension EditorState {
         // SETTING の「ノーツの縦幅」(g.noteScale) は、棒の見た目と、この縦の当たり判定 (真ん中から上下に 14pt × 倍率) に掛かる。
         // 当たり判定の真ん中は、見た目の棒の真ん中 (LaneRenderer.barCenterY)。
         // スライドの始点には棒が無いので、点の位置 (拍の線の上) のまま、倍率も掛けない
+        let compact = compactLayout
         let yBar = n.isSlide ? y0 : LaneRenderer.barCenterY(lineY: y0, isWipe: n.isWipe, scale: g.noteScale)
-        let halfY = n.isSlide ? LaneRenderer.barHitHalfH : LaneRenderer.barHitHalfH * g.noteScale
-        if abs(p.y - yBar) <= halfY && abs(p.x - cx) <= hw + 6 { return true }
+        let baseHalfY = n.isSlide ? LaneRenderer.barHitHalfH : LaneRenderer.barHitHalfH * g.noteScale
+        let halfY = compact ? baseHalfY * 1.5 : baseHalfY
+        let tolX: CGFloat = compact ? 12 : 6
+        if abs(p.y - yBar) <= halfY && abs(p.x - cx) <= hw + tolX { return true }
         guard n.isSlide else { return false }
 
-        let dotR2: CGFloat = 16.0 * 16.0
+        let ribbonHW = compact ? hw + 6 : hw
+        let dotR: CGFloat = compact ? 24.0 : 16.0
+        let dotR2: CGFloat = dotR * dotR
         let dx0 = cx - p.x
         let dy0 = y0 - p.y
         if dx0 * dx0 + dy0 * dy0 < dotR2 { return true }
@@ -967,10 +973,10 @@ extension EditorState {
         let segCount = segs.count
         if segCount == 0 { return false }
 
-        // 単調増加スライド + 通常表示: 二分探索で p.y ± 16pt に掛かる最初の seg へ直接ジャンプ
+        // 単調増加スライド + 通常表示: 二分探索で p.y ± dotR に掛かる最初の seg へ直接ジャンプ
         if monotone && g.fx == nil && g.ppb.isFinite && g.ppb > 0 && segCount > 16 {
-            let bLo = g.beatOf(p.y + 16)
-            let bHi = g.beatOf(p.y - 16)
+            let bLo = g.beatOf(p.y + dotR)
+            let bHi = g.beatOf(p.y - dotR)
             var lo = 0
             var hi = segCount
             while lo < hi {
@@ -996,7 +1002,7 @@ extension EditorState {
                 let curB = sb + s.beat.value
                 let curX = g.px(Double(n.x + s.x))
                 let curY = g.py(curB)
-                if Self.pointInHorizontalTrapezoid(p: p, ax: prevX, ay: prevY, bx: curX, by: curY, hw: hw) {
+                if Self.pointInHorizontalTrapezoid(p: p, ax: prevX, ay: prevY, bx: curX, by: curY, hw: ribbonHW) {
                     return true
                 }
                 let ddx = curX - p.x
@@ -1017,7 +1023,7 @@ extension EditorState {
         for s in segs {
             let curX = g.px(Double(n.x + s.x))
             let curY = g.py(sb + s.beat.value)
-            if Self.pointInHorizontalTrapezoid(p: p, ax: prevX, ay: prevY, bx: curX, by: curY, hw: hw) {
+            if Self.pointInHorizontalTrapezoid(p: p, ax: prevX, ay: prevY, bx: curX, by: curY, hw: ribbonHW) {
                 return true
             }
             let ddx = curX - p.x
@@ -1527,7 +1533,7 @@ extension EditorState {
     /// 触れた位置にいちばん近い点 (seg) を、NoteIndex で近傍スライドに絞り込んで探す (26pt 以内)。(譜面上のインデックス, seg のインデックス)。
     /// ほぼ同じ距離なら、選択中のスライドの点を優先する (重なっていても、いま触っているスライドを動かせるように)
     private func hitSegAny(at p: CGPoint, g: LaneGeo) -> (Int, Int)? {
-        let reach: CGFloat = 26
+        let reach: CGFloat = compactLayout ? 38 : 26
         var best: (Int, Int)? = nil
         var bestScore = CGFloat.greatestFiniteMagnitude
         let allNotes = chart.notes

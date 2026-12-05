@@ -50,7 +50,7 @@ enum UIAdjust {
     static func maxPanelWidth(designWidth: CGFloat, stripWidth: CGFloat, advWidth: CGFloat,
                               height: CGFloat, compact: Bool, edgeMargin: CGFloat? = nil) -> CGFloat {
         let room = designWidth - stripWidth - SeekPanel.totalWidth - advWidth - minLaneWidth
-        let byIcons = panelWidthDefault * RightPanel.iconScaleLimit(forHeight: height, editing: false, compact: compact, edgeMargin: edgeMargin)
+        let byIcons = panelWidthDefault * RightPanel.iconScaleLimit(forHeight: height, editing: false, compact: compact, edgeMargin: edgeMargin) + RightPanel.rightPad(compact: compact)
         return max(panelWidthDefault, min(panelWidthMax, min(room, byIcons)))
     }
 }
@@ -294,7 +294,7 @@ struct UIAdjustLayer: View {
                         W: CGFloat, designH: CGFloat, scale s: CGFloat) -> some View {
         let stripPct = Int((state.stripWidth / UIAdjust.stripWidthDefault * 100).rounded())
         let buttonPct = Int((stripLayout.scale * 100).rounded())
-        let want = state.rightPanelWidth / UIAdjust.panelWidthDefault
+        let want = RightPanel.contentWidth(panelWidth: state.rightPanelWidth, compact: layout.isCompact) / UIAdjust.panelWidthDefault
         let mainPct = Int((min(want, RightPanel.iconScaleLimit(forHeight: designH, editing: false, compact: layout.isCompact,
                                                                edgeMargin: layout.edgeMargin)) * 100).rounded())
         // EDIT 中の列は、SETTING の「Undo / Redo を 2 点 / 3 点同時押しで行う」がオンだと ↶ ↷ の行が無くなり、そのぶん縦に大きくできる
