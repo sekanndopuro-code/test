@@ -69,7 +69,7 @@ final class ToolState {
         let isSlideEdit = newValue.isSlideEditTool
         if wasSlideEdit && !isSlideEdit { modifySlideID = nil }
         if oldValue == .plugin && newValue != .plugin { onLeaveInteractivePlugin?() }
-        if oldValue == .slideModify || newValue == .slideModify { modifySegIndex = nil }
+        if wasSlideEdit || isSlideEdit { modifySegIndex = nil }
         if isSlideEdit, modifySlideID == nil, selectedIDs.count == 1, let id = selectedIDs.first,
            isSlideNote?(id) == true {
             modifySlideID = id

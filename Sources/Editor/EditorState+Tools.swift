@@ -219,7 +219,7 @@ extension EditorState {
                 }
             }
 
-        case .slideModify:
+        case .slideModify, .addSegment:
             // 点 (seg) のドラッグは beginTouch で .segDrag になるので、ここに来るのはタップだけ
             if ended && !moved {
                 slideModifyTap(at: current, g: g)
@@ -381,7 +381,7 @@ extension EditorState {
         case .lasso:
             lassoPoints = [p]                       // なぞり始め。ここから指を離すまでの線で範囲を囲む
             dragMode = .lasso
-        case .remove, .selectRange, .order, .addSegment:
+        case .remove, .selectRange, .order:
             dragMode = .legacy
         case .plugin:
             dragMode = .plugin
@@ -1398,19 +1398,18 @@ extension EditorState {
         showToast("seg #\(chart.notes[i].segs.count) を追加しました")
     }
 
-    // MARK: - Add segment (選択中スライドへの任意位置 seg 挿入)
+    // MARK: - Add segment (選択中スライドの始点〜終点の間へ中継点挿入 + Slide modify 同等の点移動)
 
-    /// Add segment 中にレーンをタップしたとき。
-    /// - 対象スライドが未選択: タップ位置のスライドを選択してターゲット化する。
-    /// - 対象スライドが選択中: リボン上を含め、レーン上のどこをタップしてもその位置に中継点を挿入する。
-    func addSegmentTap(at p: CGPoint, g: LaneGeo) {
-        if let i = modifySlideIndex, chart.notes[i].isSlide {
-            let n = chart.notes[i]
-            let b = snapBeat(g.beatOf(p.y))
-            let q = snapNote(centerX: g.xOf(p.x), widthUnits: n.w)
-            _ = insertSegAt(note: i, beat: b, x: q.x)
-            return
+    private func slideTailBeat(_ n: Note) -> Beat {
+        var maxBeat = n.beat
+        for s in n.segs {
+            let sb = n.beat + s.beat
+            if sb > maxBeat { maxBeat = sb }
         }
+        return maxBeat
+    }
+
+    private func hitOtherSlide(at p: CGPoint, g: LaneGeo, excluding excludeID: NoteID?) -> NoteID? {
         let allNotes = chart.notes
         let candIndices: [Int]
         if g.fx == nil && g.ppb.isFinite && g.ppb > 0 {
@@ -1422,16 +1421,61 @@ extension EditorState {
         }
         for i in candIndices.reversed() {
             let n = allNotes[i]
-            if n.isSlide && noteHit(n, at: p, g: g, monotone: isNoteSegMonotone(at: i)) {
-                selectModifySlide(n.id)
-                return
+            if n.isSlide && n.id != excludeID && noteHit(n, at: p, g: g, monotone: isNoteSegMonotone(at: i)) {
+                return n.id
             }
+        }
+        return nil
+    }
+
+    /// Add segment 中にレーンをタップしたとき (既存 seg の掴み・ドラッグは beginTouch で .segDrag として扱う)。
+    /// - 対象スライドが未選択: タップ位置のスライドを選択してターゲット化する。
+    /// - 対象スライドが選択中:
+    ///   - 終点以降 (終点と同拍を含む) に別スライドがあれば選択を移す。終点より後ろの空きは延長せず選択解除。
+    ///   - 始点より前: 別スライドなら選択を移す。空きは addSegPromoteHead がオンのときだけ始点繰り上げ、オフなら選択解除。
+    ///   - 始点〜終点の間: タップ位置へ時系列順で中継点を挿入する。
+    func addSegmentTap(at p: CGPoint, g: LaneGeo) {
+        if let i = modifySlideIndex, chart.notes[i].isSlide {
+            let n = chart.notes[i]
+            let b = snapBeat(g.beatOf(p.y))
+            let headBeat = n.beat
+            let tailBeat = slideTailBeat(n)
+
+            if b >= tailBeat {
+                if let otherID = hitOtherSlide(at: p, g: g, excluding: n.id) {
+                    selectModifySlide(otherID)
+                    return
+                }
+                if b > tailBeat {
+                    deselectModifySlide()
+                    return
+                }
+            }
+
+            if b < headBeat {
+                if let otherID = hitOtherSlide(at: p, g: g, excluding: n.id) {
+                    selectModifySlide(otherID)
+                    return
+                }
+                if !addSegPromoteHead {
+                    deselectModifySlide()
+                    return
+                }
+            }
+
+            let q = snapNote(centerX: g.xOf(p.x), widthUnits: n.w)
+            _ = insertSegAt(note: i, beat: b, x: q.x)
+            return
+        }
+        if let hitID = hitOtherSlide(at: p, g: g, excluding: nil) {
+            selectModifySlide(hitID)
         }
     }
 
-    /// 指定スライドの任意位置 (拍 b, 中心 x) に中継点を挿入する。追加できたら true。
-    /// - 始点以降: 時系列順を保つ位置 (同じ拍・異なる x は既存点の直後) に挿入する。
-    /// - 始点より前: SETTING の `addSegPromoteHead` がオンなら新始点へ繰り上げ、オフなら `allowUnorderedSeg` に従う。
+    /// 指定スライドの始点〜終点の間 (拍 b, 中心 x) に中継点を挿入する。追加できたら true。
+    /// - 始点〜終点の間: 時系列順を保つ位置 (同じ拍・異なる x は既存点の直後) に挿入する。
+    /// - 終点より後ろ: 延長は Slide modify の役割のため追加せず false を返す。
+    /// - 始点より前: SETTING の `addSegPromoteHead` がオンなら新始点へ繰り上げ、オフなら false を返す。
     @discardableResult
     func insertSegAt(note i: Int, beat b: Beat, x: Int) -> Bool {
         guard i >= 0, i < chart.notes.count, chart.notes[i].isSlide else { return false }
@@ -1445,6 +1489,10 @@ extension EditorState {
         }
         if same {
             showToast("その位置には、すでに点があります")
+            return false
+        }
+        let tailBeat = slideTailBeat(n)
+        if b > tailBeat {
             return false
         }
         if b < n.beat {
@@ -1465,10 +1513,8 @@ extension EditorState {
                 showToast("始点を繰り上げました (seg \(newSegs.count) 個)")
                 return true
             }
-            if !allowUnorderedSeg {
-                showToast("始点より前には追加できません (SETTING で変更可)")
-                return false
-            }
+            showToast("始点より前には追加できません (SETTING で変更可)")
+            return false
         }
         let idx = n.segs.firstIndex { n.beat + $0.beat > b } ?? n.segs.count
         pushUndo()

@@ -867,29 +867,16 @@ final class Milestone4Tests: XCTestCase {
         XCTAssertEqual(state.undoCount, undoBeforeDup)
         XCTAssertEqual(state.chart.notes[0].segs.count, 3)
 
-        // 4) 終点より後ろへの追記 (beat 5, x 80)
-        XCTAssertTrue(state.insertSegAt(note: 0, beat: Beat(5, 0, 1), x: 80))
-        XCTAssertEqual(state.chart.notes[0].segs.count, 4)
-        XCTAssertEqual(state.chart.notes[0].segs.last?.beat, Beat(4, 0, 1))
-        XCTAssertEqual(state.chart.notes[0].segs.last?.x, 16)
+        // 4) 終点より後ろへの延長は Add segment では拒否 (延長は Slide modify の役割)
+        XCTAssertFalse(state.insertSegAt(note: 0, beat: Beat(5, 0, 1), x: 80))
+        XCTAssertEqual(state.chart.notes[0].segs.count, 3)
 
-        // 5) 始点より前: 初期設定 (addSegPromoteHead=false, allowUnorderedSeg=false) では拒否
+        // 5) 始点より前: 初期設定 (addSegPromoteHead=false) では拒否
         XCTAssertFalse(state.addSegPromoteHead)
-        XCTAssertFalse(state.allowUnorderedSeg)
         XCTAssertFalse(state.insertSegAt(note: 0, beat: Beat(0, 2, 4), x: 32))
-        XCTAssertEqual(state.chart.notes[0].segs.count, 4)
+        XCTAssertEqual(state.chart.notes[0].segs.count, 3)
 
-        // 6) 始点より前: allowUnorderedSeg=true なら先頭にマイナス拍の seg を挿入
-        state.allowUnorderedSeg = true
-        XCTAssertTrue(state.insertSegAt(note: 0, beat: Beat(0, 2, 4), x: 32))
-        XCTAssertEqual(state.chart.notes[0].segs.count, 5)
-        XCTAssertEqual(state.chart.notes[0].segs[0].beat, Beat(0, 2, 4) - Beat(1, 0, 1))
-        XCTAssertEqual(state.chart.notes[0].segs[0].x, -32)
-        state.undo()
-        XCTAssertEqual(state.chart.notes[0].segs.count, 4)
-
-        // 7) 始点より前: addSegPromoteHead=true なら新始点へ繰り上げ、既存点の絶対座標を保存
-        state.allowUnorderedSeg = false
+        // 6) 始点より前: addSegPromoteHead=true なら新始点へ繰り上げ、既存点の絶対座標を保存
         state.addSegPromoteHead = true
         let origAbsPoints: [(Beat, Int)] = [(state.chart.notes[0].beat, state.chart.notes[0].x)]
             + state.chart.notes[0].segs.map { (state.chart.notes[0].beat + $0.beat, state.chart.notes[0].x + $0.x) }
@@ -897,7 +884,7 @@ final class Milestone4Tests: XCTestCase {
         let promoted = state.chart.notes[0]
         XCTAssertEqual(promoted.beat, Beat(0, 2, 4))
         XCTAssertEqual(promoted.x, 32)
-        XCTAssertEqual(promoted.segs.count, 5)
+        XCTAssertEqual(promoted.segs.count, 4)
         let shiftedAbsPoints = promoted.segs.map { (promoted.beat + $0.beat, promoted.x + $0.x) }
         for (expected, actual) in zip(origAbsPoints, shiftedAbsPoints) {
             XCTAssertEqual(actual.0, expected.0, "始点繰り上げ後も絶対拍が一致すること")
@@ -906,11 +893,89 @@ final class Milestone4Tests: XCTestCase {
         state.undo()
         XCTAssertEqual(state.chart.notes[0].beat, Beat(1, 0, 1))
         XCTAssertEqual(state.chart.notes[0].x, 64)
-        XCTAssertEqual(state.chart.notes[0].segs.count, 4)
+        XCTAssertEqual(state.chart.notes[0].segs.count, 3)
 
-        // 8) Add segment 中の Remove ボタンはスライドを削除せず Remove ツールへ切り替えるだけ
+        // 7) Add segment 中の Remove ボタンはスライドを削除せず Remove ツールへ切り替えるだけ
         state.removeButtonTapped()
         XCTAssertEqual(state.tool, .remove)
         XCTAssertEqual(state.chart.notes.count, 1)
+    }
+
+    func testAddSegmentDragAndSelectionSwitchAfterTail() {
+        let slide1 = Note(
+            beat: Beat(1, 0, 1),
+            x: 80,
+            w: 40,
+            segs: [Seg(beat: Beat(2, 0, 1), x: 40)] // 絶対拍 3, 絶対 x 120
+        )
+        let slide2 = Note(
+            beat: Beat(4, 0, 1),
+            x: 160,
+            w: 40,
+            segs: [Seg(beat: Beat(2, 0, 1), x: -20)] // 絶対拍 6, 絶対 x 140
+        )
+        let state = makeEditorState(notes: [slide1, slide2])
+        state.editing = true
+        state.gridAlign = false
+        state.snapDen = 4
+        state.selectedIDs = [slide1.id]
+        state.tool = .addSegment
+        XCTAssertEqual(state.modifySlideID, slide1.id)
+
+        let size = CGSize(width: 400, height: 800)
+        let g = state.geo(size)
+
+        // 1) 始点〜終点の間をタップして中継点追加 (beat 2, x 100)
+        let tapPt = CGPoint(x: g.px(100), y: g.py(2))
+        state.laneTouch(start: tapPt, current: tapPt, size: size, phase: .began)
+        state.laneTouch(start: tapPt, current: tapPt, size: size, phase: .ended)
+        XCTAssertEqual(state.chart.notes[0].segs.count, 2)
+        XCTAssertEqual(state.chart.notes[0].segs[0].beat, Beat(1, 0, 1))
+        XCTAssertEqual(state.chart.notes[0].segs[0].x, 20)
+
+        // 2) 追加した中継点を Slide modify と同様にドラッグ移動 (x: 100 -> 150)
+        let dragStart = CGPoint(x: g.px(100), y: g.py(2))
+        let dragEnd = CGPoint(x: g.px(150), y: g.py(2))
+        state.laneTouch(start: dragStart, current: dragStart, size: size, phase: .began)
+        XCTAssertEqual(state.modifySegIndex, 0)
+        state.laneTouch(start: dragStart, current: dragEnd, size: size, phase: .changed)
+        state.laneTouch(start: dragStart, current: dragEnd, size: size, phase: .ended)
+        XCTAssertNil(state.modifySegIndex)
+        XCTAssertEqual(state.chart.notes[0].segs[0].x, 70)
+
+        // 3) Undo で移動→追加の順に戻る
+        state.undo()
+        XCTAssertEqual(state.chart.notes[0].segs[0].x, 20)
+        state.undo()
+        XCTAssertEqual(state.chart.notes[0].segs.count, 1)
+
+        // 4) 終点より後ろにある別スライド (slide2) をタップ → 延長せず選択移動
+        let otherHead = CGPoint(x: g.px(160), y: g.py(4))
+        state.laneTouch(start: otherHead, current: otherHead, size: size, phase: .began)
+        state.laneTouch(start: otherHead, current: otherHead, size: size, phase: .ended)
+        XCTAssertEqual(state.modifySlideID, slide2.id)
+        XCTAssertEqual(state.chart.notes[0].segs.count, 1)
+
+        // 5) 終点より後ろの空きスペースをタップ → 延長せず選択解除
+        let emptyAfterTail = CGPoint(x: g.px(100), y: g.py(7))
+        state.laneTouch(start: emptyAfterTail, current: emptyAfterTail, size: size, phase: .began)
+        state.laneTouch(start: emptyAfterTail, current: emptyAfterTail, size: size, phase: .ended)
+        XCTAssertNil(state.modifySlideID)
+        XCTAssertEqual(state.chart.notes[1].segs.count, 1)
+
+        // 6) 始点より前の空きスペースタップ: promote=false なら選択解除、true なら始点繰り上げ
+        state.selectModifySlide(slide1.id)
+        let emptyBeforeHead = CGPoint(x: g.px(60), y: g.py(0.5))
+        state.laneTouch(start: emptyBeforeHead, current: emptyBeforeHead, size: size, phase: .began)
+        state.laneTouch(start: emptyBeforeHead, current: emptyBeforeHead, size: size, phase: .ended)
+        XCTAssertNil(state.modifySlideID)
+        XCTAssertEqual(state.chart.notes[0].beat, Beat(1, 0, 1))
+
+        state.selectModifySlide(slide1.id)
+        state.addSegPromoteHead = true
+        state.laneTouch(start: emptyBeforeHead, current: emptyBeforeHead, size: size, phase: .began)
+        state.laneTouch(start: emptyBeforeHead, current: emptyBeforeHead, size: size, phase: .ended)
+        XCTAssertEqual(state.chart.notes[0].beat, Beat(0, 2, 4))
+        XCTAssertEqual(state.chart.notes[0].segs.count, 2)
     }
 }
