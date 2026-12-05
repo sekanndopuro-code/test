@@ -209,7 +209,7 @@ struct LaneView: View {
         MagnificationGesture()
             .updating($pinchActive) { _, active, _ in active = true }
             .onChanged { scale in
-                if !state.bpmDetectMode && state.laneToolActive { return }
+                if state.laneToolActive { return }
                 // 2 本指のタップ (Undo) のとき、指の間隔がほんの少し揺れただけでズームが動かないように、
                 // 「2 本 / 3 本指で Undo / Redo」がオンのあいだは、5% 以上の変化があるまで、ピンチを始めない
                 if pinchStart == nil && state.twoFingerUndoRedo && abs(scale - 1) < 0.05 { return }

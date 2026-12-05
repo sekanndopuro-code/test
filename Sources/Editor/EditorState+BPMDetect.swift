@@ -86,8 +86,6 @@ extension EditorState {
                 bpmDetect.dropLastUndo()
             }
             markKeySoundsDirty()
-        } else if bpmDetect.dragMode == .pendingPanOrTap && bpmDetect.dragMoved {
-            bpmDetect.viewSec = bpmDetect.dragOrigScrollSec
         }
         tools.lassoPoints = []
         bpmDetect.resetTransientTools()
@@ -108,7 +106,7 @@ extension EditorState {
             if bpmDetect.dragMoved {
                 return false
             }
-        case .pendingPanOrTap:
+        case .pendingTap:
             if bpmDetect.dragMoved {
                 return false
             }
@@ -460,6 +458,7 @@ extension EditorState {
     /// BPM特定モード中のレーンタッチ処理（Tap / Remove / Lasso / Time range）
     func bpmDetectLaneTouch(start: CGPoint, current: CGPoint, size: CGSize, phase: LanePhase) {
         let g = geo(size)
+        let moved = hypot(current.x - start.x, current.y - start.y) > tapDragThreshold
         if phase == .began {
             bpmDetect.selectionBeforeLaneTouch = bpmDetect.selectedIDs
         }
@@ -468,12 +467,14 @@ extension EditorState {
             bpmDetectLassoTouch(current: current, g: g, ended: phase == .ended)
         case .selectRange:
             if phase == .ended {
-                bpmDetectRangeTap(at: current, g: g)
+                if !moved {
+                    bpmDetectRangeTap(at: current, g: g)
+                }
                 bpmDetect.selectionBeforeLaneTouch = nil
             }
         case .remove:
             if phase == .ended {
-                if let hitID = hitBPMDetectMarker(at: current, g: g) {
+                if !moved, let hitID = hitBPMDetectMarker(at: current, g: g) {
                     let prevCalc = bpmDetect.computed()
                     let prevFirstID = prevCalc.ordered.first?.id
                     bpmDetect.pushUndo()
@@ -521,19 +522,15 @@ extension EditorState {
                     return (id: m.id, origMs: m.timeMs, origX: m.x, origW: m.w)
                 }
             } else {
-                // Note ツール選択中でも、空きタップは配置/解除、空きドラッグは上下スクロールに対応
-                bpmDetect.dragMode = .pendingPanOrTap
+                // 通常 Edit モードと統一: ツール選択中の空きドラッグでは時間軸をスクロールしない
+                bpmDetect.dragMode = .pendingTap
             }
 
         case .changed:
             let dist = hypot(current.x - start.x, current.y - start.y)
-            if dist > 6 { bpmDetect.dragMoved = true }
+            if dist > tapDragThreshold { bpmDetect.dragMoved = true }
 
-            if bpmDetect.dragMode == .pendingPanOrTap {
-                guard bpmDetect.dragMoved else { return }
-                if isPlaying { pause() }
-                let dy = Double(current.y - start.y)
-                setBPMDetectViewSec(bpmDetect.dragOrigScrollSec + dy / g.ppb)
+            if bpmDetect.dragMode == .pendingTap {
                 return
             }
 
@@ -598,7 +595,7 @@ extension EditorState {
                 return
             }
 
-            if mode == .pendingPanOrTap && !moved {
+            if mode == .pendingTap && !moved {
                 if !bpmDetect.selectedIDs.isEmpty {
                     bpmDetect.selectedIDs = []
                 } else {

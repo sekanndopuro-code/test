@@ -13,7 +13,7 @@ struct BPMDetectSnapshot: Equatable, Sendable {
 enum BPMDetectDragMode: Equatable {
     case idle
     case moving
-    case pendingPanOrTap
+    case pendingTap
 }
 
 /// BPM特定モードの状態・測定用マーカー・選択・専用 Undo/Redo・ドラッグ一時状態を管理する独立ストア。

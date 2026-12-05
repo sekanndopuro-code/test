@@ -324,15 +324,26 @@ final class BPMDetectTests: XCTestCase {
         state.enterBPMDetectMode()
         state.bpmDetect.viewSec = 2.0
 
-        // Note ツール選択中でも空きスペースの上下ドラッグでスクロールでき、誤配置されない
+        // 通常 Edit モードと統一: Note ツール選択中の空きドラッグでは時間軸は動かず、誤配置もされない
         let size = CGSize(width: 400, height: 800)
         let startPt = CGPoint(x: 200, y: 400)
-        let dragPt = CGPoint(x: 200, y: 500) // +100pt -> +0.5s (visibleSec=4s, H=800)
+        let dragPt = CGPoint(x: 200, y: 500)
         state.laneTouch(start: startPt, current: startPt, size: size, phase: .began)
         state.laneTouch(start: startPt, current: dragPt, size: size, phase: .changed)
         state.laneTouch(start: startPt, current: dragPt, size: size, phase: .ended)
         XCTAssertTrue(state.bpmDetect.markers.isEmpty)
-        XCTAssertEqual(state.bpmDetect.viewSec, 2.5, accuracy: 1e-4)
+        XCTAssertEqual(state.bpmDetect.viewSec, 2.0, accuracy: 1e-4)
+
+        // 削除ツールで指を大きく滑らせた場合は削除がキャンセルされる
+        let temp = state.addBPMDetectMarker(atSec: 2.0, rawX: 128)
+        state.bpmDetect.tool = .remove
+        let g = state.geo(size)
+        let hitPt = CGPoint(x: g.px(temp.x), y: g.py(2.0) - 7.5 * g.noteScale)
+        state.laneTouch(start: hitPt, current: CGPoint(x: hitPt.x + 60, y: hitPt.y), size: size, phase: .ended)
+        XCTAssertEqual(state.bpmDetect.markers.count, 1)
+        state.laneTouch(start: hitPt, current: hitPt, size: size, phase: .ended)
+        XCTAssertTrue(state.bpmDetect.markers.isEmpty)
+        state.bpmDetect.tool = .note
 
         // 2マーカー配置 -> msナッジ -> 基準Beat編集 -> 丸め値確定 -> 退出後にメイン譜面 Undo
         _ = state.addBPMDetectMarker(atSec: 10.0, rawX: 128)

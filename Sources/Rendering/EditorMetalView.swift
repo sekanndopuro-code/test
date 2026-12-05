@@ -1370,6 +1370,10 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
             let loSec = g.beatOf(g.H)
             let hiSec = g.beatOf(0)
 
+            let compact = state.compactLayout
+            let fontScale: CGFloat = compact ? 1.55 : 1.0
+            let rulerFontSize: CGFloat = (9.5 * (compact ? 1.25 : 1.0)).rounded()
+
             // 1) 左パネルの秒目盛り（1s / 2s / 5s 刻みで視認性確保）
             let stepSec: Double = g.ppb >= 90 ? 1.0 : (g.ppb >= 40 ? 2.0 : 5.0)
             let sStart = max(0, Int(floor(loSec / stepSec)))
@@ -1378,16 +1382,16 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
                 for k in sStart...sEnd {
                     let s = Double(k) * stepSec
                     let y = g.py(s)
-                    if y < -10 || y > g.H + 10 { continue }
+                    if y < -14 || y > g.H + 14 { continue }
                     labels.append(LabelSpec(
                         text: String(format: "%ds", Int(s.rounded())),
                         x: CGFloat(ox) + g.trackL - 3,
-                        y: y - 5,
+                        y: y - rulerFontSize * 0.55,
                         align: .trailing,
-                        fontSize: 9.5,
+                        fontSize: rulerFontSize,
                         monospaced: true,
                         bold: false,
-                        colorRGBA: 0xFFFFFFB8
+                        colorRGBA: 0xFFFFFFC8
                     ))
                 }
             }
@@ -1434,15 +1438,16 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
 
                     if let b = calc.beatsByID[m.id] {
                         let prefix = idx == 0 ? "★" : ""
+                        let beatFontSize = (10.5 * fontScale).rounded()
                         labels.append(LabelSpec(
                             text: "\(prefix)\(b.label)",
                             x: CGFloat(x0) + 4,
-                            y: CGFloat(y) - 14,
+                            y: CGFloat(y) - beatFontSize - 3.5,
                             align: .leading,
-                            fontSize: 10.5,
+                            fontSize: beatFontSize,
                             monospaced: true,
                             bold: idx == 0,
-                            colorRGBA: idx == 0 ? 0xFFD740F0 : 0xD8F8FFE0
+                            colorRGBA: idx == 0 ? 0xFFD740F5 : 0xD8F8FFEB
                         ))
                     }
                 }
@@ -1455,15 +1460,16 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
                 let y = g.py(midSec)
                 if y < -16 || y > g.H + 16 { continue }
                 let isActive = (activeSeg?.toID == seg.toID)
+                let bpmFontSize = ((isActive ? 11.5 : 10.0) * fontScale).rounded()
                 labels.append(LabelSpec(
                     text: String(format: "%.3f BPM (%@拍)", bpm, seg.spanText),
                     x: CGFloat(x0 + w) - 6,
-                    y: y - 6,
+                    y: y - bpmFontSize * 0.55,
                     align: .trailing,
-                    fontSize: isActive ? 11.5 : 10.0,
+                    fontSize: bpmFontSize,
                     monospaced: true,
                     bold: isActive,
-                    colorRGBA: isActive ? 0x64FFDAF5 : 0xFFFFFFB8
+                    colorRGBA: isActive ? 0x64FFDAFA : 0xFFFFFFCC
                 ))
             }
 

@@ -6,6 +6,9 @@ import SwiftUI
 struct BPMDetectOverlay: View {
     let state: EditorState
 
+    @Environment(\.editorCompact) private var compact
+    @Environment(\.designScale) private var designScale
+
     private enum ActivePopover: Equatable {
         case none, span, ms, anchor
     }
@@ -25,6 +28,24 @@ struct BPMDetectOverlay: View {
     @State private var anchorInput: String = ""
     @State private var useRounded: Bool = false
 
+    /// iPhone 横画面では DesignCanvas が縮小されるため、文字とボタン高さを補正して押しやすくする
+    private var hudScale: CGFloat {
+        guard compact else { return 1.0 }
+        return min(1.75, max(1.35, 0.78 / max(0.38, designScale)))
+    }
+
+    private func sz(_ v: CGFloat) -> CGFloat {
+        (v * hudScale * 10.0).rounded() / 10.0
+    }
+
+    private var btnMinH: CGFloat? {
+        compact ? (28.0 * hudScale).rounded() : nil
+    }
+
+    private var borderW: CGFloat {
+        compact ? 1.4 : 0.9
+    }
+
     var body: some View {
         let calc = state.bpmDetect.computed()
         let focused = state.bpmDetectFocusedMarker()
@@ -41,7 +62,7 @@ struct BPMDetectOverlay: View {
         let roundedCand = rawBpm.flatMap { BPMDetectCalculator.roundedCandidate($0) }
         let effectiveCommitBpm: Double? = (useRounded && roundedCand != nil) ? roundedCand?.value : rawBpm
 
-        VStack(spacing: 6) {
+        VStack(spacing: sz(6)) {
             hudCard(
                 focused: focused,
                 activeSeg: activeSeg,
@@ -54,8 +75,8 @@ struct BPMDetectOverlay: View {
             )
             popoverSection(activeSeg: activeSeg, hasFocused: focused != nil)
         }
-        .padding(.top, 8)
-        .padding(.horizontal, 8)
+        .padding(.top, sz(6))
+        .padding(.horizontal, sz(8))
         .onChange(of: activeSeg?.id) { _, _ in
             if roundedCand == nil { useRounded = false }
             if popover == .span {
@@ -103,7 +124,7 @@ struct BPMDetectOverlay: View {
         roundedCand: BPMRoundedCandidate?,
         effectiveCommitBpm: Double?
     ) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
+        VStack(alignment: .leading, spacing: sz(5)) {
             row1View(focused: focused, displayMs: displayMs, displayBeatLabel: displayBeatLabel)
             row2View(
                 activeSeg: activeSeg,
@@ -114,18 +135,18 @@ struct BPMDetectOverlay: View {
             )
         }
         .fixedSize(horizontal: false, vertical: true)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 7)
+        .padding(.horizontal, sz(9))
+        .padding(.vertical, sz(5.5))
         .background(Color(red: 0.04, green: 0.05, blue: 0.06).opacity(0.86))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.white.opacity(0.30), lineWidth: 1))
-        .cornerRadius(10)
+        .overlay(RoundedRectangle(cornerRadius: sz(10)).stroke(Color.white.opacity(0.30), lineWidth: compact ? 1.5 : 1))
+        .cornerRadius(sz(10))
         .shadow(color: Color.black.opacity(0.45), radius: 8, y: 3)
     }
 
     @ViewBuilder
     private func row1View(focused: FocusedInfo?, displayMs: Double, displayBeatLabel: String) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
+            HStack(spacing: sz(6)) {
                 msButton(focused: focused, displayMs: displayMs)
                 nudgeButtons(enabled: focused != nil)
                 rowDivider
@@ -144,7 +165,7 @@ struct BPMDetectOverlay: View {
         effectiveCommitBpm: Double?
     ) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
+            HStack(spacing: sz(6)) {
                 spanButton(activeSeg: activeSeg)
                 bpmReadoutView(rawBpm: rawBpm, roundedCand: roundedCand, effectiveCommitBpm: effectiveCommitBpm)
                 rowDivider
@@ -166,37 +187,39 @@ struct BPMDetectOverlay: View {
             openMsPopover(focused: focused)
         } label: {
             Text(String(format: "%.1f ms", displayMs))
-                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                .font(.system(size: sz(12), weight: .semibold, design: .monospaced))
                 .foregroundColor(.white)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 4)
+                .padding(.horizontal, sz(7.5))
+                .padding(.vertical, sz(3.5))
+                .frame(minHeight: btnMinH)
                 .background(isOpen ? Self.mintBright.opacity(0.22) : Color.white.opacity(0.10))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 5)
-                        .stroke(isOpen ? Self.mintBright : Color.white.opacity(0.28), lineWidth: 0.9)
+                    RoundedRectangle(cornerRadius: sz(5))
+                        .stroke(isOpen ? Self.mintBright : Color.white.opacity(0.28), lineWidth: borderW)
                 )
-                .cornerRadius(5)
+                .cornerRadius(sz(5))
         }
         .buttonStyle(.plain)
     }
 
     private func nudgeButtons(enabled: Bool) -> some View {
-        HStack(spacing: 3) {
+        HStack(spacing: sz(3.5)) {
             ForEach([-5.0, -1.0, 1.0, 5.0], id: \.self) { delta in
                 Button {
                     state.nudgeFocusedBPMMarker(delta)
                 } label: {
                     Text(delta > 0 ? "+\(Int(delta))" : "\(Int(delta))")
-                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .font(.system(size: sz(11), weight: .semibold, design: .monospaced))
                         .foregroundColor(.white)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 4)
+                        .padding(.horizontal, sz(5.5))
+                        .padding(.vertical, sz(3.5))
+                        .frame(minWidth: compact ? (32.0 * hudScale).rounded() : nil, minHeight: btnMinH)
                         .background(Color.white.opacity(0.10))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 5)
-                                .stroke(Color.white.opacity(0.24), lineWidth: 0.8)
+                            RoundedRectangle(cornerRadius: sz(5))
+                                .stroke(Color.white.opacity(0.24), lineWidth: borderW)
                         )
-                        .cornerRadius(5)
+                        .cornerRadius(sz(5))
                 }
                 .buttonStyle(.plain)
                 .disabled(!enabled)
@@ -211,16 +234,17 @@ struct BPMDetectOverlay: View {
             openAnchorPopover()
         } label: {
             Text("Beat \(displayBeatLabel)")
-                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                .font(.system(size: sz(11.5), weight: .semibold, design: .monospaced))
                 .foregroundColor(Self.goldText)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 4)
+                .padding(.horizontal, sz(7.5))
+                .padding(.vertical, sz(3.5))
+                .frame(minHeight: btnMinH)
                 .background(isOpen ? Self.goldColor.opacity(0.22) : Color.white.opacity(0.08))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 5)
-                        .stroke(isOpen ? Self.goldColor : Self.goldColor.opacity(0.40), lineWidth: 0.9)
+                    RoundedRectangle(cornerRadius: sz(5))
+                        .stroke(isOpen ? Self.goldColor : Self.goldColor.opacity(0.40), lineWidth: borderW)
                 )
-                .cornerRadius(5)
+                .cornerRadius(sz(5))
         }
         .buttonStyle(.plain)
     }
@@ -231,16 +255,17 @@ struct BPMDetectOverlay: View {
             state.toggleBPMDetectSnapFirstMarker()
         } label: {
             Text(isOn ? "基準スナップ ON" : "基準スナップ OFF")
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundColor(isOn ? Color.black : Color.white.opacity(0.82))
-                .padding(.horizontal, 7)
-                .padding(.vertical, 4)
+                .font(.system(size: sz(11), weight: .semibold))
+                .foregroundColor(isOn ? Color.black : Color.white.opacity(0.85))
+                .padding(.horizontal, sz(7.5))
+                .padding(.vertical, sz(3.5))
+                .frame(minHeight: btnMinH)
                 .background(isOn ? Self.goldColor.opacity(0.92) : Color.white.opacity(0.10))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 5)
-                        .stroke(isOn ? Self.goldColor : Color.white.opacity(0.24), lineWidth: 0.8)
+                    RoundedRectangle(cornerRadius: sz(5))
+                        .stroke(isOn ? Self.goldColor : Color.white.opacity(0.24), lineWidth: borderW)
                 )
-                .cornerRadius(5)
+                .cornerRadius(sz(5))
         }
         .buttonStyle(.plain)
     }
@@ -252,22 +277,23 @@ struct BPMDetectOverlay: View {
         return Button {
             openSpanPopover(activeSeg: activeSeg)
         } label: {
-            HStack(alignment: .firstTextBaseline, spacing: 4) {
+            HStack(alignment: .firstTextBaseline, spacing: sz(4)) {
                 Text("拍数")
-                    .font(.system(size: 9.5, weight: .medium))
-                    .foregroundColor(Color.white.opacity(0.68))
+                    .font(.system(size: sz(10), weight: .medium))
+                    .foregroundColor(Color.white.opacity(0.72))
                 Text(activeSeg.map { "\($0.spanText) 拍" } ?? "-- 拍")
-                    .font(.system(size: 12.5, weight: .bold, design: .monospaced))
+                    .font(.system(size: sz(12.5), weight: .bold, design: .monospaced))
                     .foregroundColor(activeSeg != nil ? Color.laneCyan : Color.white.opacity(0.45))
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
+            .padding(.horizontal, sz(8))
+            .padding(.vertical, sz(3.5))
+            .frame(minHeight: btnMinH)
             .background(isOpen ? Color.laneCyan.opacity(0.18) : Color.white.opacity(0.10))
             .overlay(
-                RoundedRectangle(cornerRadius: 6)
-                    .stroke(isOpen ? Color.laneCyan : Color.white.opacity(0.28), lineWidth: 0.9)
+                RoundedRectangle(cornerRadius: sz(6))
+                    .stroke(isOpen ? Color.laneCyan : Color.white.opacity(0.28), lineWidth: borderW)
             )
-            .cornerRadius(6)
+            .cornerRadius(sz(6))
         }
         .buttonStyle(.plain)
     }
@@ -277,12 +303,12 @@ struct BPMDetectOverlay: View {
         roundedCand: BPMRoundedCandidate?,
         effectiveCommitBpm: Double?
     ) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 5) {
+        HStack(alignment: .center, spacing: sz(5)) {
             Text("BPM")
-                .font(.system(size: 9.5, weight: .medium))
-                .foregroundColor(Color.white.opacity(0.65))
+                .font(.system(size: sz(10), weight: .medium))
+                .foregroundColor(Color.white.opacity(0.68))
             Text(effectiveCommitBpm.map { String(format: "%.3f", $0) } ?? "---.---")
-                .font(.system(size: 15, weight: .bold, design: .monospaced))
+                .font(.system(size: sz(15), weight: .bold, design: .monospaced))
                 .foregroundColor(rawBpm != nil ? Self.mintColor : Color.white.opacity(0.40))
                 .lineLimit(1)
 
@@ -291,16 +317,17 @@ struct BPMDetectOverlay: View {
                     useRounded.toggle()
                 } label: {
                     Text(useRounded ? "丸め中 \(cand.label)" : "≈\(cand.label)")
-                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .font(.system(size: sz(11), weight: .semibold, design: .monospaced))
                         .foregroundColor(useRounded ? Self.darkText : Self.mintColor)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
+                        .padding(.horizontal, sz(6.5))
+                        .padding(.vertical, sz(3))
+                        .frame(minHeight: btnMinH)
                         .background(useRounded ? Self.mintColor : Self.mintColor.opacity(0.15))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 5)
-                                .stroke(Self.mintColor, lineWidth: 0.9)
+                            RoundedRectangle(cornerRadius: sz(5))
+                                .stroke(Self.mintColor, lineWidth: borderW)
                         )
-                        .cornerRadius(5)
+                        .cornerRadius(sz(5))
                 }
                 .buttonStyle(.plain)
             }
@@ -313,16 +340,17 @@ struct BPMDetectOverlay: View {
             state.toggleBPMDetectPreviewClick()
         } label: {
             Text(isOn ? "仮クリック ON" : "仮クリック OFF")
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(size: sz(11.5), weight: .semibold))
                 .foregroundColor(isOn ? Self.darkText : Color.white)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
+                .padding(.horizontal, sz(8.5))
+                .padding(.vertical, sz(4))
+                .frame(minHeight: btnMinH)
                 .background(isOn ? Self.mintColor : Color.white.opacity(0.12))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 6)
-                        .stroke(isOn ? Self.mintColor : Color.white.opacity(0.28), lineWidth: 0.9)
+                    RoundedRectangle(cornerRadius: sz(6))
+                        .stroke(isOn ? Self.mintColor : Color.white.opacity(0.28), lineWidth: borderW)
                 )
-                .cornerRadius(6)
+                .cornerRadius(sz(6))
         }
         .buttonStyle(.plain)
     }
@@ -333,12 +361,13 @@ struct BPMDetectOverlay: View {
             state.commitSelectedBPMSegment(overrideBpm: effectiveCommitBpm)
         } label: {
             Text("確定")
-                .font(.system(size: 11.5, weight: .bold))
+                .font(.system(size: sz(12), weight: .bold))
                 .foregroundColor(.white)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
+                .padding(.horizontal, sz(10.5))
+                .padding(.vertical, sz(4))
+                .frame(minHeight: btnMinH)
                 .background(rawBpm != nil ? Color.panelBlue : Color.white.opacity(0.14))
-                .cornerRadius(6)
+                .cornerRadius(sz(6))
         }
         .buttonStyle(.plain)
         .disabled(rawBpm == nil)
@@ -349,16 +378,17 @@ struct BPMDetectOverlay: View {
                 state.commitAllBPMSegments(useRounded: useRounded)
             } label: {
                 Text("全確定(\(validSegmentCount))")
-                    .font(.system(size: 11, weight: .bold))
+                    .font(.system(size: sz(11.5), weight: .bold))
                     .foregroundColor(.white)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
+                    .padding(.horizontal, sz(8.5))
+                    .padding(.vertical, sz(4))
+                    .frame(minHeight: btnMinH)
                     .background(Color.panelBlue.opacity(0.68))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 6)
-                            .stroke(Color.panelBlue, lineWidth: 1)
+                        RoundedRectangle(cornerRadius: sz(6))
+                            .stroke(Color.panelBlue, lineWidth: compact ? 1.5 : 1)
                     )
-                    .cornerRadius(6)
+                    .cornerRadius(sz(6))
             }
             .buttonStyle(.plain)
         }
@@ -378,123 +408,125 @@ struct BPMDetectOverlay: View {
     }
 
     private func spanPopoverView(activeSeg: BPMDetectSegment) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: sz(7)) {
             Text("ノーツ間の拍数を選択・入力")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundColor(Color.white.opacity(0.78))
+                .font(.system(size: sz(11.5), weight: .semibold))
+                .foregroundColor(Color.white.opacity(0.80))
 
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 5) {
+                HStack(spacing: sz(5)) {
                     ForEach(Self.spanPresets, id: \.self) { preset in
                         let isActive = activeSeg.spanText == preset
                         Button {
                             applySpan(preset, toMarkerID: activeSeg.toID)
                         } label: {
                             Text(preset)
-                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                .font(.system(size: sz(12.5), weight: .semibold, design: .monospaced))
                                 .foregroundColor(isActive ? Color(red: 0.04, green: 0.08, blue: 0.09) : .white)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 5)
+                                .padding(.horizontal, sz(9))
+                                .padding(.vertical, sz(4.5))
+                                .frame(minWidth: compact ? (36.0 * hudScale).rounded() : nil, minHeight: btnMinH)
                                 .background(isActive ? Color.laneCyan : Color.white.opacity(0.12))
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 5)
-                                        .stroke(isActive ? Color.laneCyan : Color.white.opacity(0.26), lineWidth: 0.8)
+                                    RoundedRectangle(cornerRadius: sz(5))
+                                        .stroke(isActive ? Color.laneCyan : Color.white.opacity(0.26), lineWidth: borderW)
                                 )
-                                .cornerRadius(5)
+                                .cornerRadius(sz(5))
                         }
                         .buttonStyle(.plain)
                     }
                 }
             }
 
-            HStack(spacing: 6) {
+            HStack(spacing: sz(6)) {
                 TextField("例: 4, 1/3, 1:1/4, 0.5", text: $spanInput)
-                    .font(.system(size: 12, design: .monospaced))
+                    .font(.system(size: sz(12.5), design: .monospaced))
                     .foregroundColor(.white)
                     .keyboardType(.numbersAndPunctuation)
                     .submitLabel(.done)
                     .onSubmit { applySpan(spanInput, toMarkerID: activeSeg.toID) }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
+                    .padding(.horizontal, sz(8))
+                    .padding(.vertical, sz(4.5))
+                    .frame(minHeight: btnMinH)
                     .background(Color.white.opacity(0.10))
-                    .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.white.opacity(0.28), lineWidth: 0.8))
-                    .cornerRadius(5)
+                    .overlay(RoundedRectangle(cornerRadius: sz(5)).stroke(Color.white.opacity(0.28), lineWidth: borderW))
+                    .cornerRadius(sz(5))
 
                 popoverActionButtons(onOK: {
                     applySpan(spanInput, toMarkerID: activeSeg.toID)
                 })
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .frame(maxWidth: 340)
+        .padding(.horizontal, sz(10))
+        .padding(.vertical, sz(8))
+        .frame(maxWidth: sz(340))
         .background(Color(red: 0.05, green: 0.07, blue: 0.09).opacity(0.96))
-        .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color.laneCyan.opacity(0.55), lineWidth: 1))
-        .cornerRadius(10)
+        .overlay(RoundedRectangle(cornerRadius: sz(10)).stroke(Color.laneCyan.opacity(0.55), lineWidth: compact ? 1.5 : 1))
+        .cornerRadius(sz(10))
         .shadow(color: Color.black.opacity(0.6), radius: 10, y: 4)
     }
 
     private var msPopoverView: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: sz(6)) {
             Text("時刻 (ms)")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundColor(Color.white.opacity(0.78))
+                .font(.system(size: sz(11.5), weight: .semibold))
+                .foregroundColor(Color.white.opacity(0.80))
 
             TextField("0.0", text: $msInput)
-                .font(.system(size: 12, design: .monospaced))
+                .font(.system(size: sz(12.5), design: .monospaced))
                 .foregroundColor(.white)
                 .keyboardType(.decimalPad)
                 .submitLabel(.done)
                 .onSubmit { applyMs() }
-                .frame(width: 96)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
+                .frame(width: sz(102), minHeight: btnMinH)
+                .padding(.horizontal, sz(8))
+                .padding(.vertical, sz(4.5))
                 .background(Color.white.opacity(0.10))
-                .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.white.opacity(0.28), lineWidth: 0.8))
-                .cornerRadius(5)
+                .overlay(RoundedRectangle(cornerRadius: sz(5)).stroke(Color.white.opacity(0.28), lineWidth: borderW))
+                .cornerRadius(sz(5))
 
             popoverActionButtons(onOK: applyMs)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .padding(.horizontal, sz(10))
+        .padding(.vertical, sz(8))
         .background(Color(red: 0.05, green: 0.07, blue: 0.09).opacity(0.96))
         .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(Self.mintBright.opacity(0.55), lineWidth: 1)
+            RoundedRectangle(cornerRadius: sz(10))
+                .stroke(Self.mintBright.opacity(0.55), lineWidth: compact ? 1.5 : 1)
         )
-        .cornerRadius(10)
+        .cornerRadius(sz(10))
         .shadow(color: Color.black.opacity(0.6), radius: 10, y: 4)
     }
 
     private var anchorPopoverView: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: sz(6)) {
             Text("1個目の基準Beat")
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(size: sz(11.5), weight: .semibold))
                 .foregroundColor(Self.goldText)
 
             TextField("例: 0, 32, 16:1/2", text: $anchorInput)
-                .font(.system(size: 12, design: .monospaced))
+                .font(.system(size: sz(12.5), design: .monospaced))
                 .foregroundColor(.white)
                 .keyboardType(.numbersAndPunctuation)
                 .submitLabel(.done)
                 .onSubmit { applyAnchor() }
-                .frame(width: 108)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
+                .frame(width: sz(112), minHeight: btnMinH)
+                .padding(.horizontal, sz(8))
+                .padding(.vertical, sz(4.5))
                 .background(Color.white.opacity(0.10))
-                .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.white.opacity(0.28), lineWidth: 0.8))
-                .cornerRadius(5)
+                .overlay(RoundedRectangle(cornerRadius: sz(5)).stroke(Color.white.opacity(0.28), lineWidth: borderW))
+                .cornerRadius(sz(5))
 
             popoverActionButtons(onOK: applyAnchor)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .padding(.horizontal, sz(10))
+        .padding(.vertical, sz(8))
         .background(Color(red: 0.05, green: 0.07, blue: 0.09).opacity(0.96))
         .overlay(
-            RoundedRectangle(cornerRadius: 10)
-                .stroke(Self.goldColor.opacity(0.55), lineWidth: 1)
+            RoundedRectangle(cornerRadius: sz(10))
+                .stroke(Self.goldColor.opacity(0.55), lineWidth: compact ? 1.5 : 1)
         )
-        .cornerRadius(10)
+        .cornerRadius(sz(10))
         .shadow(color: Color.black.opacity(0.6), radius: 10, y: 4)
     }
 
@@ -502,12 +534,13 @@ struct BPMDetectOverlay: View {
     private func popoverActionButtons(onOK: @escaping () -> Void) -> some View {
         Button(action: onOK) {
             Text("OK")
-                .font(.system(size: 11.5, weight: .bold))
+                .font(.system(size: sz(11.5), weight: .bold))
                 .foregroundColor(.white)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
+                .padding(.horizontal, sz(10))
+                .padding(.vertical, sz(4.5))
+                .frame(minHeight: btnMinH)
                 .background(Color.panelBlue)
-                .cornerRadius(5)
+                .cornerRadius(sz(5))
         }
         .buttonStyle(.plain)
 
@@ -515,13 +548,14 @@ struct BPMDetectOverlay: View {
             popover = .none
         } label: {
             Text("×")
-                .font(.system(size: 12, weight: .semibold))
+                .font(.system(size: sz(12), weight: .semibold))
                 .foregroundColor(.white)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
+                .padding(.horizontal, sz(8.5))
+                .padding(.vertical, sz(4.5))
+                .frame(minHeight: btnMinH)
                 .background(Color.white.opacity(0.10))
-                .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.white.opacity(0.24), lineWidth: 0.8))
-                .cornerRadius(5)
+                .overlay(RoundedRectangle(cornerRadius: sz(5)).stroke(Color.white.opacity(0.24), lineWidth: borderW))
+                .cornerRadius(sz(5))
         }
         .buttonStyle(.plain)
     }
@@ -529,7 +563,7 @@ struct BPMDetectOverlay: View {
     private var rowDivider: some View {
         Rectangle()
             .fill(Color.white.opacity(0.22))
-            .frame(width: 1, height: 18)
+            .frame(width: 1, height: sz(18))
     }
 
     // MARK: - アクション

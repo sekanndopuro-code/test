@@ -762,20 +762,22 @@ final class EditorState {
         }
         guard viewport.isPlaying else { return }
         let stoppedSec = currentSec()
-        let b = timeMap.beat(atSec: stoppedSec)
-        stopFrameLink()
+        // 音声と予約済み SE を最優先で停止してから拍計算・UI 更新を行う
         if viewport.useEngine, let a = engineAudio {
             let q = a.queueStats()
-            if a.rate < 1.0 {
+            let wasStretched = a.rate < 1.0
+            a.halt()
+            if wasStretched {
                 if q.min >= 0 {
                     viewport.playInfo += String(format: " / 先読みの残り最小 %d/%d", q.min, q.target)
                 } else {
                     viewport.playInfo += String(format: " / 先読みが目標(%d)に届く前に停止", q.target)
                 }
             }
-            a.halt()
         }
         KeySound.shared.cancelScheduled()
+        stopFrameLink()
+        let b = timeMap.beat(atSec: stoppedSec)
         viewport.isPlaying = false
         if bpmDetect.active {
             bpmDetect.viewSec = clampedBPMDetectSec(stoppedSec)

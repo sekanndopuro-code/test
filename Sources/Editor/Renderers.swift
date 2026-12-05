@@ -425,7 +425,7 @@ enum TimeLabelRenderer {
     static let centerX: CGFloat = 27.25 // 文字の中心 (このビューの左端から)。画面では 238pt
     static let edgeInset: CGFloat = 113.5
     static let fontSize: CGFloat = 25.5 // 数字の高さ 約18pt
-    static let compactFontSize: CGFloat = 33.0
+    static let compactFontSize: CGFloat = 30.0
     static let dotSize: CGFloat = 3
     static let upperDotY: CGFloat = -0.75 // 「:」の上の点 (文字の中心からの位置。下向きが +)
     static let lowerDotY: CGFloat = 7.75  // 「:」の下の点 と 「.」 (文字の下端に接する)
@@ -498,11 +498,18 @@ enum TimeLabelRenderer {
             lastTotalKey = (totalSec, clamp)
             cachedTotalStr = state.timeString(totalSec)
         }
-        vtext(c, cachedTotalStr, centerY: edgeInset, pitch: pt, cache: cache)
-        vtext(c, state.timeString(state.currentSec()), centerY: size.height - edgeInset, pitch: pt, cache: cache)
+        // iPhone では 38pt 欄の中央寄りへ配置し、拡大した回転文字が左右・上下で見切れないようにする
+        let cx: CGFloat = compact ? (size.width * 0.5 + 1.0) : centerX
+        func insetFor(_ s: String) -> CGFloat {
+            let halfSpan = (CGFloat(max(1, s.count) - 1) * pt + fs) * 0.5
+            return max(edgeInset, halfSpan + 10.0)
+        }
+        let botStr = state.timeString(state.currentSec())
+        vtext(c, cachedTotalStr, centerX: cx, centerY: insetFor(cachedTotalStr), pitch: pt, cache: cache)
+        vtext(c, botStr, centerX: cx, centerY: size.height - insetFor(botStr), pitch: pt, cache: cache)
     }
 
-    private static func vtext(_ ctx: GraphicsContext, _ s: String, centerY: CGFloat, pitch: CGFloat, cache: [Character: GlyphStamp]) {
+    private static func vtext(_ ctx: GraphicsContext, _ s: String, centerX: CGFloat, centerY: CGFloat, pitch: CGFloat, cache: [Character: GlyphStamp]) {
         var cc = ctx
         cc.translateBy(x: centerX, y: centerY)
         cc.rotate(by: .degrees(-90)) // 下から上へ読む。この座標では +x が上向き、+y が右向き (字の下向き)
