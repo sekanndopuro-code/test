@@ -219,7 +219,7 @@ extension EditorState {
                 }
             }
 
-        case .slideModify, .addSegment:
+        case .slideModify:
             // 点 (seg) のドラッグは beginTouch で .segDrag になるので、ここに来るのはタップだけ
             if ended && !moved {
                 slideModifyTap(at: current, g: g)
@@ -359,7 +359,7 @@ extension EditorState {
             } else {
                 dragMode = .place
             }
-        case .slideModify:
+        case .slideModify, .addSegment:
             // seg (点) に触れたら、そのスライドが選択状態になり、そのまま点を動かせる (本家と同じ。先にスライドを選ぶ操作は要らない)。
             // 点はどのスライドのものでもよい。点以外はタップ (始点で選択解除 / 別のスライドを選ぶ / seg を追加)
             if let (i, j) = hitSegAny(at: p, g: g) {
