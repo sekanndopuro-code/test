@@ -8,7 +8,7 @@ import UIKit
 //   - 触れている間:   赤い半透明の丸 (直径 56pt) が、指についてくる
 
 final class TouchEffectRenderer {
-    let window: UIWindow
+    weak var window: UIWindow?
 
     private let canvas = UIView()                           // 画面全体を覆う、タッチを通す透明な層
     private var dots: [ObjectIdentifier: CALayer] = [:]     // 触れている指ごとの赤い丸
@@ -39,7 +39,16 @@ final class TouchEffectRenderer {
     // MARK: タッチ
 
     func began(_ t: UITouch) {
+        guard let window = window else { return }
         window.bringSubviewToFront(canvas)          // シートなどが後から載っても、いちばん手前に見えるように
+        let id = ObjectIdentifier(t)
+        if let old = dots.removeValue(forKey: id) {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            old.isHidden = true
+            CATransaction.commit()
+            freeDots.append(old)
+        }
         let p = t.location(in: window)
         let d = freeDots.popLast() ?? makeDot()
         CATransaction.begin()
@@ -47,12 +56,12 @@ final class TouchEffectRenderer {
         d.position = p
         d.isHidden = false
         CATransaction.commit()
-        dots[ObjectIdentifier(t)] = d
+        dots[id] = d
         spawnRing(at: p)
     }
 
     func moved(_ t: UITouch) {
-        guard let d = dots[ObjectIdentifier(t)] else { return }
+        guard let window = window, let d = dots[ObjectIdentifier(t)] else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         d.position = t.location(in: window)
@@ -66,6 +75,19 @@ final class TouchEffectRenderer {
         d.isHidden = true
         CATransaction.commit()
         freeDots.append(d)
+    }
+
+    /// システム割り込み・非アクティブ化時に、指離しが届かなかった全ドットを回収する
+    func cancelAll() {
+        guard !dots.isEmpty else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (_, d) in dots {
+            d.isHidden = true
+            freeDots.append(d)
+        }
+        CATransaction.commit()
+        dots.removeAll()
     }
 
     // MARK: 層

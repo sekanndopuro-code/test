@@ -413,9 +413,15 @@ final class AudioEngineHost: @unchecked Sendable {
         }
     }
 
+    /// 実ハードウェア経路変更・AVAudioEngine 設定変更・割り込み復帰時にメインスレッドで配信される通知
+    /// (EditorState だけでなく TestPlay の GameView など複数リスナーへ確実に届けるために使用する)
+    static let routeOrConfigChangedNotification = Notification.Name("MalodyAudioEngineHostRouteOrConfigChanged")
+
     private func notifyRouteOrConfigChanged() {
-        if let cb = onRouteOrConfigChanged {
-            DispatchQueue.main.async { cb() }
+        let cb = onRouteOrConfigChanged
+        DispatchQueue.main.async {
+            cb?()
+            NotificationCenter.default.post(name: Self.routeOrConfigChangedNotification, object: self)
         }
     }
 
@@ -473,6 +479,11 @@ final class AudioEngineHost: @unchecked Sendable {
             guard let self = self else { return }
             let rawType = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
             if rawType == AVAudioSession.InterruptionType.began.rawValue {
+                self.audioQueue.async { [weak self] in
+                    guard let self = self else { return }
+                    self.musicEpoch &+= 1
+                    self.cancelScheduledKeySoundsOnQueue()
+                }
                 if let cb = self.onInterruptionBegan {
                     DispatchQueue.main.async { cb() }
                 }
@@ -481,6 +492,8 @@ final class AudioEngineHost: @unchecked Sendable {
                     guard let self = self else { return }
                     self.needsRebuild = true
                     self.musicEpoch &+= 1
+                    self.cancelScheduledKeySoundsOnQueue()
+                    self.notifyRouteOrConfigChanged()
                 }
             }
         })

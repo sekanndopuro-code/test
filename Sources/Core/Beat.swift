@@ -34,14 +34,21 @@ struct Beat: Comparable, Hashable {
     /// m + n/d を「0 <= n < d」の形に正規化する。
     /// m * d を計算しないので、分母が 4294967296 (2^32) など大きくても桁あふれしない。
     /// 負の n も floor で整数部へ繰り下げる (例: [0, -2, 4] → (-1, 2, 4))
+    private static func saturatingAdd(_ a: Int, _ b: Int) -> Int {
+        let (v, ov) = a.addingReportingOverflow(b)
+        if !ov { return v }
+        return b >= 0 ? Int.max : Int.min
+    }
+
     var normalized: (m: Int, n: Int, d: Int) {
         let dd = max(1, d)
         if n >= 0 && n < dd { return (m, n, dd) }
         let (q0, r0) = n.quotientAndRemainder(dividingBy: dd)
         if r0 < 0 {
-            return (m + q0 - 1, r0 + dd, dd)
+            let m1 = Self.saturatingAdd(m, q0)
+            return (Self.saturatingAdd(m1, -1), r0 + dd, dd)
         }
-        return (m + q0, r0, dd)
+        return (Self.saturatingAdd(m, q0), r0, dd)
     }
 
     var normalizedBeat: Beat {

@@ -362,6 +362,7 @@ final class ChartDocument {
 
     func scheduleSave() {
         saveState = .pending
+        saveGeneration &+= 1
         saveWork?.cancel()
         let w = DispatchWorkItem { [weak self] in self?.saveInBackground() }
         saveWork = w
@@ -585,18 +586,35 @@ final class ChartDocument {
         if let writeError = writeError { throw writeError }
     }
 
+    private static func backupFolder(for url: URL, baseDir: URL) -> URL {
+        let key = url.standardizedFileURL.path
+        let digest = SHA256.hash(data: Data(key.utf8))
+        let prefix = digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+        return baseDir
+            .appendingPathComponent("Backups", isDirectory: true)
+            .appendingPathComponent(prefix, isDirectory: true)
+    }
+
     static func writeSerializedChart(_ data: Data, name: String, url: URL, baseline: DiskBaseline, localDir: URL? = nil) -> (state: SaveState, conflict: Bool) {
         let dir = localDir ?? appFolder()
-        let localSaved: Bool
-        do {
-            try data.write(to: dir.appendingPathComponent(name), options: .atomic)
-            localSaved = true
-        } catch {
-            localSaved = false
-        }
+        // 外部競合チェックをローカル控え書き込みより先に行い、appFolder() 直下の元ファイルを自己上書きしないようにする
         if let now = try? coordinatedRead(from: url), baseline.hasConflict(with: now) {
             try? data.write(to: dir.appendingPathComponent(copyName(name, "editor")), options: .atomic)
             return (.conflict, true)
+        }
+        let localSaved: Bool
+        let baseExists = (localDir == nil) || FileManager.default.fileExists(atPath: dir.path)
+        if baseExists {
+            let backupDir = backupFolder(for: url, baseDir: dir)
+            do {
+                try FileManager.default.createDirectory(at: backupDir, withIntermediateDirectories: true)
+                try data.write(to: backupDir.appendingPathComponent(name), options: .atomic)
+                localSaved = true
+            } catch {
+                localSaved = false
+            }
+        } else {
+            localSaved = false
         }
         do {
             try coordinatedWrite(data, to: url)

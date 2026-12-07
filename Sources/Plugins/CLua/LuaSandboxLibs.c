@@ -557,6 +557,54 @@ static void mlua_set_cfunc(lua_State *L, const char *name, lua_CFunction f) {
     lua_setfield(L, -2, name);
 }
 
+static int mlua_cocreate(lua_State *L) {
+    // upvalue(1): 元の coroutine.create
+    lua_pushvalue(L, lua_upvalueindex(1));
+    lua_pushvalue(L, 1);
+    lua_call(L, 1, 1);
+    lua_State *nl = lua_tothread(L, -1);
+    if (nl) {
+        lua_sethook(nl, mlua_count_hook, LUA_MASKCOUNT, 10000);
+    }
+    return 1;
+}
+
+static int mlua_cowrap_aux(lua_State *L) {
+    // upvalue(1): 元の coroutine.resume, upvalue(2): co
+    int nargs = lua_gettop(L);
+    lua_pushvalue(L, lua_upvalueindex(1));
+    lua_pushvalue(L, lua_upvalueindex(2));
+    for (int i = 1; i <= nargs; i++) {
+        lua_pushvalue(L, i);
+    }
+    lua_call(L, nargs + 1, LUA_MULTRET);
+    int nres = lua_gettop(L) - nargs;
+    int ok = lua_toboolean(L, nargs + 1);
+    if (!ok) {
+        if (nres >= 2) {
+            lua_pushvalue(L, nargs + 2);
+            return lua_error(L);
+        }
+        return luaL_error(L, "coroutine error");
+    }
+    return nres - 1;
+}
+
+static int mlua_cowrap(lua_State *L) {
+    // upvalue(1): 元の coroutine.create, upvalue(2): 元の coroutine.resume
+    lua_pushvalue(L, lua_upvalueindex(1));
+    lua_pushvalue(L, 1);
+    lua_call(L, 1, 1);
+    lua_State *nl = lua_tothread(L, -1);
+    if (nl) {
+        lua_sethook(nl, mlua_count_hook, LUA_MASKCOUNT, 10000);
+    }
+    lua_pushvalue(L, lua_upvalueindex(2));
+    lua_insert(L, -2); // [resume, co]
+    lua_pushcclosure(L, mlua_cowrap_aux, 2);
+    return 1;
+}
+
 void mlua_open_sandbox_libs(lua_State *L) {
     // 公式の標準ライブラリ (os / io / package / debug は開かない)
     luaL_requiref(L, "_G", luaopen_base, 1);
@@ -570,7 +618,18 @@ void mlua_open_sandbox_libs(lua_State *L) {
     luaL_requiref(L, "utf8", luaopen_utf8, 1);
     lua_pop(L, 1);
     luaL_requiref(L, "coroutine", luaopen_coroutine, 1);
-    lua_pop(L, 1);
+    lua_getfield(L, -1, "create");
+    lua_getfield(L, -2, "resume");
+    // create(orig_create)
+    lua_pushvalue(L, -2);
+    lua_pushcclosure(L, mlua_cocreate, 1);
+    lua_setfield(L, -4, "create");
+    // wrap(orig_create, orig_resume)
+    lua_pushvalue(L, -2);
+    lua_pushvalue(L, -2);
+    lua_pushcclosure(L, mlua_cowrap, 2);
+    lua_setfield(L, -4, "wrap");
+    lua_pop(L, 3);
 
     // ---- _G ----
     lua_rawgeti(L, LUA_REGISTRYINDEX, LUA_RIDX_GLOBALS);

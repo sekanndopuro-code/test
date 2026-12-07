@@ -38,6 +38,7 @@ static inline MLuaContext *mlua_ctx(lua_State *L) {
 
 /// 中断状態にして、フックを「次の 1 命令ごとに発火」へ切り替える (pcall に捕まっても次の命令で再発火して貫通する)
 void mlua_arm_abort(lua_State *L);
+void mlua_count_hook(lua_State *L, lua_Debug *ar);
 
 /// サンドボックス標準ライブラリ (LuaSandboxLibs.c)
 void mlua_open_sandbox_libs(lua_State *L);

@@ -613,8 +613,9 @@ struct BPMDetectOverlay: View {
 
     private func applyMs() {
         let normalized = BPMBeatSpan.normalize(msInput)
-        guard let val = Double(normalized), val.isFinite, val >= 0 else {
-            state.showToast("0 以上の数値 (ms) を入力してください")
+        guard let val = Double(normalized), val.isFinite,
+              val >= 0, val <= BPMDetectStoreData.maxMarkerTimeMs else {
+            state.showToast("0〜\(Int(BPMDetectStoreData.maxMarkerTimeMs)) の数値 (ms) を入力してください")
             return
         }
         if state.setFocusedBPMMarkerMs(val) {

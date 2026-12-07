@@ -7,6 +7,9 @@ import CryptoKit
 /// 整数 ("4")、小数 ("0.5", "1.25")、分数 ("1/2", "3/4", "1/3" など 0 < x <= 1 を含む)、
 /// 帯分数 ("1:1/2", "2:3/4") に対応する。
 enum BPMBeatSpan {
+    /// 拍数・基準 Beat 入力の安全な上限（小数パースの既存上限と統一）
+    static let maxBeatCount = 1_000_000
+
     /// 拍数文字列を正の Double として解釈する (不正または 0 以下なら nil)
     static func parse(_ text: String) -> Double? {
         guard let r = parseRational(text) else { return nil }
@@ -27,7 +30,8 @@ enum BPMBeatSpan {
                   let slash = fracPart.firstIndex(of: "/") else { return nil }
             let nPart = String(fracPart[..<slash]).trimmingCharacters(in: .whitespaces)
             let dPart = String(fracPart[fracPart.index(after: slash)...]).trimmingCharacters(in: .whitespaces)
-            guard let n = Int(nPart), let d = Int(dPart), n >= 0, d > 0 else { return nil }
+            guard let n = Int(nPart), let d = Int(dPart),
+                  m <= Self.maxBeatCount, n >= 0, d > 0, d <= Beat.maxSafeDenominator else { return nil }
             return normalizePositive(m: m, n: n, d: d)
         }
 
@@ -35,13 +39,14 @@ enum BPMBeatSpan {
         if let slash = s.firstIndex(of: "/") {
             let nPart = String(s[..<slash]).trimmingCharacters(in: .whitespaces)
             let dPart = String(s[s.index(after: slash)...]).trimmingCharacters(in: .whitespaces)
-            guard let n = Int(nPart), let d = Int(dPart), n > 0, d > 0 else { return nil }
+            guard let n = Int(nPart), let d = Int(dPart),
+                  n > 0, d > 0, d <= Beat.maxSafeDenominator else { return nil }
             return normalizePositive(m: 0, n: n, d: d)
         }
 
         // 3) 整数
         if let intVal = Int(s) {
-            guard intVal > 0 else { return nil }
+            guard intVal > 0, intVal <= Self.maxBeatCount else { return nil }
             return (intVal, 0, 1)
         }
 
@@ -85,13 +90,16 @@ enum BPMBeatSpan {
             if !n1.overflow && !n2.overflow {
                 let sumN = n1.partialValue.addingReportingOverflow(n2.partialValue)
                 if !sumN.overflow {
-                    return Beat(b.m + addR.m, sumN.partialValue, d).reduced
+                    let sumM = b.m.addingReportingOverflow(addR.m)
+                    if !sumM.overflow {
+                        return Beat(sumM.partialValue, sumN.partialValue, d).reduced
+                    }
                 }
             }
         }
         // 分母が大きすぎる場合は 1024 分割へフォールバック
         let total = b.value + Double(addR.m) + Double(addR.n) / Double(addR.d)
-        guard total.isFinite else { return nil }
+        guard total.isFinite, abs(total) <= 1e9 else { return nil }
         let ticks = Int((total * 1024.0).rounded())
         return Beat.ticks(ticks, den: 1024).reduced
     }
@@ -110,7 +118,11 @@ enum BPMBeatSpan {
                   let slash = fracPart.firstIndex(of: "/") else { return nil }
             let nPart = String(fracPart[..<slash]).trimmingCharacters(in: .whitespaces)
             let dPart = String(fracPart[fracPart.index(after: slash)...]).trimmingCharacters(in: .whitespaces)
-            guard let n = Int(nPart), let d = Int(dPart), n >= 0, d > 0 else { return nil }
+            guard let n = Int(nPart), let d = Int(dPart),
+                  m <= Self.maxBeatCount, n >= 0, d > 0, d <= Beat.maxSafeDenominator else { return nil }
+            let (q, _) = n.quotientAndRemainder(dividingBy: d)
+            let sumM = m.addingReportingOverflow(q)
+            guard !sumM.overflow, sumM.partialValue <= Self.maxBeatCount else { return nil }
             return Beat(m, n, d).reduced
         }
 
@@ -118,12 +130,14 @@ enum BPMBeatSpan {
         if let slash = s.firstIndex(of: "/") {
             let nPart = String(s[..<slash]).trimmingCharacters(in: .whitespaces)
             let dPart = String(s[s.index(after: slash)...]).trimmingCharacters(in: .whitespaces)
-            guard let n = Int(nPart), let d = Int(dPart), n >= 0, d > 0 else { return nil }
+            guard let n = Int(nPart), let d = Int(dPart),
+                  n >= 0, d > 0, d <= Beat.maxSafeDenominator,
+                  n / d <= Self.maxBeatCount else { return nil }
             return Beat(0, n, d).reduced
         }
 
         // 3) 非負整数
-        if let m = Int(s), m >= 0 {
+        if let m = Int(s), m >= 0, m <= Self.maxBeatCount {
             return Beat(m, 0, 1)
         }
 
@@ -148,7 +162,9 @@ enum BPMBeatSpan {
         guard m >= 0, n >= 0, d > 0 else { return nil }
         let q = n / d
         let r = n % d
-        let mm = m + q
+        let sumM = m.addingReportingOverflow(q)
+        guard !sumM.overflow, sumM.partialValue <= Self.maxBeatCount else { return nil }
+        let mm = sumM.partialValue
         if mm == 0 && r == 0 { return nil }
         if r == 0 { return (mm, 0, 1) }
         let g = gcdInt(r, d)
@@ -229,13 +245,19 @@ struct BPMDetectSegment: Equatable, Identifiable, Sendable {
         let origin = fromMs / 1000.0
         let lo = max(range.lowerBound, 0.0)
         let hi = range.upperBound
-        guard hi >= lo else { return [] }
+        guard origin.isFinite, lo.isFinite, hi.isFinite, hi >= lo else { return [] }
 
-        let kStart = Int(ceil((lo - origin) / spb - 1e-9))
-        let kEnd = Int(floor((hi - origin) / spb + 1e-9))
+        let rawStart = ceil((lo - origin) / spb - 1e-9)
+        let rawEnd = floor((hi - origin) / spb + 1e-9)
+        guard rawStart.isFinite, rawEnd.isFinite,
+              abs(rawStart) < 1e15, abs(rawEnd) < 1e15 else { return [] }
+        let kStart = Int(rawStart)
+        let kEnd = Int(rawEnd)
         guard kEnd >= kStart else { return [] }
 
-        let totalCount = kEnd - kStart + 1
+        let span = kEnd - kStart
+        guard span < Int.max else { return [] }
+        let totalCount = span + 1
         let limit = max(1, maxCount)
         let step: Int
         let effectiveEnd: Int
@@ -358,6 +380,9 @@ enum BPMDetectCalculator {
 
 /// 譜面ごとのローカル補助データ（JSON 保存用）。
 struct BPMDetectStoreData: Codable, Equatable, Sendable {
+    /// マーカー時刻 (ms) の安全な上限（24時間）
+    static let maxMarkerTimeMs: Double = 86_400_000.0
+
     var version: Int = 1
     var anchor: BPMDetectAnchor
     var markers: [BPMDetectMarker]
@@ -390,7 +415,7 @@ struct BPMDetectStoreData: Codable, Equatable, Sendable {
             guard m.timeMs.isFinite else { return nil }
             return BPMDetectMarker(
                 id: m.id,
-                timeMs: max(0.0, m.timeMs),
+                timeMs: min(max(0.0, m.timeMs), Self.maxMarkerTimeMs),
                 x: m.x,
                 w: max(1, m.w),
                 beatsFromPrev: m.beatsFromPrev.isEmpty ? "4" : m.beatsFromPrev

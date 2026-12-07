@@ -143,6 +143,8 @@ final class GameAudio: @unchecked Sendable {
     private var pendingShiftGen: Int = -1
     private var pendingShiftSampleTime: Int64 = -1
     private var pendingShiftSec: Double = 0
+    /// `begin()` で音楽所有権を獲得した時点の `AudioEngineHost.musicEpoch` (audioQueue 専用)
+    private var expectedMusicEpoch: Int = -1
 
     // スレッド間共有の軽量原子状態 (OSAllocatedUnfairLock)
     private struct SharedState: Sendable {
@@ -340,6 +342,7 @@ final class GameAudio: @unchecked Sendable {
                 // 先読み再利用時も含めて毎回確実に stop() してから新規投入することで、
                 // テストプレイ復帰後などの古い playerTime / 残余バッファ / 世代ズレを根絶する。
                 player.stop()
+                self.expectedMusicEpoch = self.host.musicEpoch
 
                 let latestLat = Self.currentOutputLatency()
                 let latestM0 = tc - (off - latestLat * desiredRate)
@@ -560,10 +563,14 @@ final class GameAudio: @unchecked Sendable {
         host.audioQueue.async { [weak self] in
             guard let self = self else { return }
             defer {
-                self.stateLock.withLock { $0.anchorProbeInFlight = false }
+                self.stateLock.withLock { st in
+                    if st.generation == gen { st.anchorProbeInFlight = false }
+                }
             }
             guard self.currentGeneration() == gen,
-                  self.host.isMusicOwnerOnQueue(self.token) else { return }
+                  self.host.isMusicOwnerOnQueue(self.token),
+                  self.host.musicEpoch == self.expectedMusicEpoch,
+                  self.host.isEngineRunningOnQueue() else { return }
             let player = self.host.musicPlayer
             guard let lr = player.lastRenderTime, lr.isHostTimeValid, lr.isSampleTimeValid,
                   let pt = player.playerTime(forNodeTime: lr), pt.isSampleTimeValid, pt.sampleTime > 0 else { return }
@@ -731,8 +738,10 @@ final class GameAudio: @unchecked Sendable {
                     self.releaseUnusedBuffer(buf, gen: g)
                     return
                 }
-                guard self.host.isMusicOwnerOnQueue(self.token) else {
-                    // 別セッション (テストプレイ等) に音楽スロットが移った場合はこのストリームを即終了する
+                guard self.host.isMusicOwnerOnQueue(self.token),
+                      self.host.musicEpoch == self.expectedMusicEpoch,
+                      self.host.isEngineRunningOnQueue() else {
+                    // 別セッション移行・経路変更・再構築・割り込み停止時は停止中ノードへ積まず即終了する
                     self.stateLock.withLock { st in
                         if st.generation == g {
                             st.running = false

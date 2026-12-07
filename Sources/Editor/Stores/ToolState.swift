@@ -80,6 +80,7 @@ final class ToolState {
     func resetForReload() {
         selectedIDs = []
         stashedSelectedIDs = []
+        multiFingerTouchActive = false
         multiFingerConsumed = false
         selectionBeforeLaneTouch = nil
         orderIDs = []

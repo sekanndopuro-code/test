@@ -51,12 +51,44 @@ final class WindowTouchHostView: UIView {
     private var observer: WindowTouchObserver?
     private var effectRenderer: TouchEffectRenderer?
     private var tapMachine = MultiFingerTapStateMachine()
+    private var resignObserver: NSObjectProtocol?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        resignObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.resetActiveTouches()
+        }
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+    }
+
+    deinit {
+        if let resignObserver = resignObserver {
+            NotificationCenter.default.removeObserver(resignObserver)
+        }
+    }
+
+    private func resetActiveTouches() {
+        effectRenderer?.cancelAll()
+        tapMachine.reset()
+        onSequenceBegan()
+    }
 
     func update(touchEffect: Bool, multiFinger: Bool) {
+        let wasMultiFinger = multiFingerEnabled
         let changed = (touchEffect != touchEffectEnabled) || (multiFinger != multiFingerEnabled)
         touchEffectEnabled = touchEffect
         multiFingerEnabled = multiFinger
-        if !multiFinger { tapMachine.reset() }
+        if !multiFinger {
+            tapMachine.reset()
+            if wasMultiFinger { onSequenceBegan() }
+        }
         if changed { sync() }
     }
 
@@ -71,11 +103,13 @@ final class WindowTouchHostView: UIView {
             o.onBegan = nil
             o.onMoved = nil
             o.onEnded = nil
+            o.onReset = nil
         }
         observer = nil
         effectRenderer?.remove()
         effectRenderer = nil
         tapMachine.reset()
+        onSequenceBegan()
     }
 
     private func sync() {
@@ -140,6 +174,9 @@ final class WindowTouchHostView: UIView {
                 self.dispatchTapEvents(events)
             }
         }
+        o.onReset = { [weak self] in
+            self?.resetActiveTouches()
+        }
         w.addGestureRecognizer(o)
         observer = o
     }
@@ -164,6 +201,7 @@ private final class WindowTouchObserver: UIGestureRecognizer {
     var onBegan: ((Set<UITouch>) -> Void)?
     var onMoved: ((Set<UITouch>) -> Void)?
     var onEnded: ((Set<UITouch>, Bool) -> Void)?
+    var onReset: (() -> Void)?
     private var live = Set<ObjectIdentifier>()
 
     override init(target: Any?, action: Selector?) {
@@ -200,6 +238,10 @@ private final class WindowTouchObserver: UIGestureRecognizer {
     }
 
     override func reset() {
+        let hadLive = !live.isEmpty
         live.removeAll()
+        if hadLive {
+            onReset?()
+        }
     }
 }

@@ -331,7 +331,7 @@ extension EditorState {
     private func setBPMMarkerMs(_ markerID: UUID, rawMs: Double) -> Bool {
         guard rawMs.isFinite else { return false }
         guard let idx = bpmDetect.markers.firstIndex(where: { $0.id == markerID }) else { return false }
-        let clamped = max(0.0, rawMs)
+        let clamped = min(max(0.0, rawMs), BPMDetectStoreData.maxMarkerTimeMs)
         bpmDetect.pushUndo()
         bpmDetect.markers[idx].timeMs = clamped
         bpmDetect.selectedIDs = [markerID]

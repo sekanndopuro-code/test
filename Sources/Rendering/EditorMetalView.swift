@@ -753,8 +753,9 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
 
             enc.endEncoding()
             cmdBuf.present(drawable)
-            cmdBuf.addCompletedHandler { [weak self] _ in
-                self?.inflightSem.signal()
+            let sem = inflightSem
+            cmdBuf.addCompletedHandler { _ in
+                sem.signal()
             }
             cmdBuf.commit()
             committed = true

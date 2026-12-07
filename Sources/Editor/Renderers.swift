@@ -179,6 +179,7 @@ enum StripRenderer {
         var c = ctx
         let H = size.height
         let W = size.width
+        guard H > 0, W > 0 else { return }
         let faceW = W - faceInset
         // 帯を広げたとき (UI調整モード) は、目盛りの長さ・拍の番号・現在位置の三角も、幅に比例して大きくする (従来の幅 145pt で 1 倍)
         let k = W / UIAdjust.stripWidthDefault
@@ -187,6 +188,7 @@ enum StripRenderer {
         let isBPMDetect = state.bpmDetectMode
         let beats = isBPMDetect ? max(0.05, state.bpmDetect.visibleSec) : state.stripBeats
         let ppb = Double(H) / beats
+        guard beats.isFinite, beats > 0, ppb.isFinite, ppb > 0 else { return }
         let center = H * 0.5
         let vb = isBPMDetect ? state.currentSec() : state.currentBeat()
         func y(_ b: Double) -> CGFloat { center - CGFloat((b - vb) * ppb) }
@@ -254,13 +256,16 @@ enum StripRenderer {
         // 拍番号 (0拍始まり)。本家は細くて縦長 (数字の高さ 約24.5pt、3桁で幅 約36.5pt)
         // コンパクト表示 (iPhone) では少し大きくし、間引きの間隔も文字の大きさに合わせる
         var step = 1
-        while ppb * Double(step) < (state.compactLayout ? 34 : 28) * Double(k) { step *= 2 }
-        let lb0 = state.clampToSongLength ? max(0, Int(floor(b0)) - 1) : Int(floor(b0)) - 1
-        let lb1 = Int(ceil(b1))
-        if lb1 >= lb0 && lb1 - lb0 < 2000 {
-            for b in lb0...lb1 where b % step == 0 {
-                drawCachedNumber(inner, b, at: CGPoint(x: faceW * 0.53, y: y(Double(b) + Double(step) / 2.0)),
-                                 size: (state.compactLayout ? 42 : 34.7) * k, scaleX: 0.78, alpha: 0.78)
+        let minStepPx = (state.compactLayout ? 34.0 : 28.0) * Double(k)
+        while ppb * Double(step) < minStepPx && step < (1 << 30) { step *= 2 }
+        if b0.isFinite && b1.isFinite && abs(b0) < 1e15 && abs(b1) < 1e15 {
+            let lb0 = state.clampToSongLength ? max(0, Int(floor(b0)) - 1) : Int(floor(b0)) - 1
+            let lb1 = Int(ceil(b1))
+            if lb1 >= lb0 && lb1 - lb0 < 2000 {
+                for b in lb0...lb1 where b % step == 0 {
+                    drawCachedNumber(inner, b, at: CGPoint(x: faceW * 0.53, y: y(Double(b) + Double(step) / 2.0)),
+                                     size: (state.compactLayout ? 42 : 34.7) * k, scaleX: 0.78, alpha: 0.78)
+                }
             }
         }
         // 帯の枠 (本家の実測: 上下と左は明るい線、右は暗い線。右の外側の側面は SeekRenderer が描く)

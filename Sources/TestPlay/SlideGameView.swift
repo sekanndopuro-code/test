@@ -326,6 +326,10 @@ final class GameView: UIView, MTKViewDelegate {
                 self?.pause()
             }
         })
+        observers.append(nc.addObserver(forName: AudioEngineHost.routeOrConfigChangedNotification,
+                                        object: nil, queue: .main) { [weak self] _ in
+            self?.pause()
+        })
         begin(at: firstTime)
     }
 
@@ -370,7 +374,7 @@ final class GameView: UIView, MTKViewDelegate {
     }
 
     func pause() {
-        guard running else { return }
+        guard running, !finishTriggered else { return }
         pausedT = chartTime(at: uptime())
         running = false
         link?.isPaused = true
@@ -1192,8 +1196,9 @@ final class GameView: UIView, MTKViewDelegate {
 
         enc.endEncoding()
         cmdBuf.present(drawable)
-        cmdBuf.addCompletedHandler { [weak self] _ in
-            self?.inflightSem.signal()
+        let sem = inflightSem
+        cmdBuf.addCompletedHandler { _ in
+            sem.signal()
         }
         cmdBuf.commit()
         committed = true

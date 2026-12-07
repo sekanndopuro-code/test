@@ -180,8 +180,13 @@ extension PluginBridge {
     }
 
     /// 1 始まりの数の配列 (表) を、Double の配列にする。数でない要素は NaN
-    private func readNumbers(_ L: OpaquePointer, _ idx: Int32) -> [Double] {
-        let total = Int(mlua_rawlen(L, idx))
+    private func readNumbers(_ L: OpaquePointer, _ idx: Int32) throws -> [Double] {
+        let rawLen = mlua_rawlen(L, idx)
+        let maxCount: UInt64 = 1_000_000
+        if rawLen > maxCount {
+            throw LuaArgError(message: "配列サイズが大きすぎます (上限 \(maxCount))")
+        }
+        let total = Int(rawLen)
         if total == 0 { return [] }
         var buf = [Double](repeating: Double.nan, count: total)
         let got = Int(mlua_read_number_array(L, idx, &buf, total))
@@ -579,7 +584,7 @@ extension PluginBridge {
             let id = try a.note(2, self)
             if !mlua_istable(L, 3) { throw a.fail(3, "table") }
             guard let i = noteIndex(id: id) else { return 0 }
-            let arr = readNumbers(L, 3)
+            let arr = try readNumbers(L, 3)
             touch()
             var segs: [Seg] = []
             segs.reserveCapacity(arr.count / 4)
@@ -616,7 +621,7 @@ extension PluginBridge {
             // このエディタ独自: ノーツをまとめて消す。1個ずつ消すと、そのたびに全ノーツの検索表を作り直すので遅い
             if !mlua_istable(L, 2) { throw a.fail(2, "table") }
             var doomed = Set<NoteID>()
-            for v in readNumbers(L, 2) {
+            for v in try readNumbers(L, 2) {
                 guard let id = handleID(fromNumber: v) else { throw a.fail(2, "note") }
                 if noteIndex(id: id) != nil { doomed.insert(id) }
             }
@@ -655,7 +660,7 @@ extension PluginBridge {
             let den = try a.int(2)
             if den < 1 || den > 1_048_576 { throw LuaArgError(message: "bad argument #1 to 'AddHoldsBulk' (ticks per beat out of range)") }
             if !mlua_istable(L, 3) { throw a.fail(3, "table") }
-            let nums = readNumbers(L, 3).map { v -> Int in
+            let nums = try readNumbers(L, 3).map { v -> Int in
                 if v.isNaN { return 0 }
                 return Int(max(-1_000_000_000_000.0, min(1_000_000_000_000.0, v.rounded(.towardZero))))
             }
@@ -664,7 +669,7 @@ extension PluginBridge {
         case .addWipesBulk:
             // AddWipesBulk({ 整数部, 分子, 分母, x, 幅, … })。5つずつに割り切れないときは何も置かずに nil。置いた数を返す
             if !mlua_istable(L, 2) { throw a.fail(2, "table") }
-            let nums = readNumbers(L, 2).map { $0.isNaN ? 0.0 : $0 }
+            let nums = try readNumbers(L, 2).map { $0.isNaN ? 0.0 : $0 }
             if nums.count % 5 != 0 {
                 mlua_pushnil(L)
                 return 1
@@ -724,7 +729,9 @@ extension PluginBridge {
             // GetUserOption(題, 選択肢の表, コールバック): 一覧から 1 つ選ばせて、選んだ番号 (0 始まり) を返す
             if !mlua_istable(L, 3) { throw a.fail(3, "table") }
             var opts: [String] = []
-            let count = Int(mlua_rawlen(L, 3))
+            let rawCount = mlua_rawlen(L, 3)
+            if rawCount > 1_000 { throw LuaArgError(message: "選択肢が多すぎます (上限 1000)") }
+            let count = Int(rawCount)
             if count > 0 {
                 for k in 1...count {
                     _ = mlua_rawgeti(L, 3, Int64(k))

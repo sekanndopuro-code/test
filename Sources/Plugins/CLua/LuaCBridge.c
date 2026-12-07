@@ -50,7 +50,7 @@ bool mlua_cancel_is_set(const MLuaCancelToken *tok) {
 // 中断フック
 // ============================================================
 
-static void mlua_count_hook(lua_State *L, lua_Debug *ar);
+void mlua_count_hook(lua_State *L, lua_Debug *ar);
 
 void mlua_arm_abort(lua_State *L) {
     MLuaContext *ctx = mlua_ctx(L);
@@ -60,7 +60,7 @@ void mlua_arm_abort(lua_State *L) {
     if (ctx->mainL && ctx->mainL != L) lua_sethook(ctx->mainL, mlua_count_hook, LUA_MASKCOUNT, 1);
 }
 
-static void mlua_count_hook(lua_State *L, lua_Debug *ar) {
+void mlua_count_hook(lua_State *L, lua_Debug *ar) {
     (void)ar;
     MLuaContext *ctx = mlua_ctx(L);
     bool stop = ctx->aborted;
@@ -380,7 +380,7 @@ int32_t mlua_pcall_callback(lua_State *L, int32_t fnStackIdx, int32_t nargs, boo
     int prevMask = lua_gethookmask(L);
     int prevCount = lua_gethookcount(L);
     double prevDeadline = ctx->deadlineCFAbsTime;
-    if (ctx->deadlineCFAbsTime <= 0) {
+    if (prevHook == NULL && ctx->deadlineCFAbsTime <= 0) {
         ctx->deadlineCFAbsTime = mlua_abs_time_now() + 10.0;
     }
     if (!ctx->aborted) {
