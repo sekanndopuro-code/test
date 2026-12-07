@@ -33,6 +33,7 @@ final class ToolState {
     @ObservationIgnored var multiFingerConsumed: Bool = false
     @ObservationIgnored var stashedSelectedIDs: Set<NoteID> = []
     @ObservationIgnored var selectionBeforeLaneTouch: Set<NoteID>? = nil
+    @ObservationIgnored var modifySlideBeforeLaneTouch: NoteID? = nil
     @ObservationIgnored var moveTargets: [(index: Int, orig: Note)] = []
     @ObservationIgnored var moveAnchorBeat: Beat = .zero
     @ObservationIgnored var moveMinBeat: Beat = .zero
@@ -83,6 +84,7 @@ final class ToolState {
         multiFingerTouchActive = false
         multiFingerConsumed = false
         selectionBeforeLaneTouch = nil
+        modifySlideBeforeLaneTouch = nil
         orderIDs = []
         modifySlideID = nil
         modifySegIndex = nil

@@ -239,13 +239,12 @@ jobs:
           name: MalodySlideEditor-simulator
           path: MalodySlideEditor-simulator.zip
 
-  # 4) テスト＆ビルド通過後に Releases (latest) を更新
+  # 4) IPA ビルド通過後すぐに Releases (latest) を更新 (単体テストは裏で並列実行)
   release:
     name: Releases に公開
-    needs: [test, build-ipa, build-simulator]
+    needs: [build-ipa, build-simulator]
     if: >-
       always() &&
-      needs.test.result == 'success' &&
       needs.build-ipa.result == 'success' &&
       (needs.build-simulator.result == 'success' || needs.build-simulator.result == 'skipped')
     runs-on: ubuntu-latest

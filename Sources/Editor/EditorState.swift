@@ -962,6 +962,7 @@ final class EditorState {
     func dropLastUndo() { document.dropLastUndo() }
 
     func undo() {
+        if isPlaying { pause() }
         if bpmDetect.active {
             if bpmDetect.undo() {
                 saveBPMDetect()
@@ -977,6 +978,7 @@ final class EditorState {
     }
 
     func redo() {
+        if isPlaying { pause() }
         if bpmDetect.active {
             if bpmDetect.redo() {
                 saveBPMDetect()

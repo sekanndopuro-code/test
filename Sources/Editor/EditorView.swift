@@ -69,6 +69,7 @@ struct LaneView: View {
     @State private var pinchStart: Double? = nil     // ピンチ開始時の表示拍数
     @State private var panBlocked = false            // ピンチ中・直後は、指が1本残ってもスクロールしない
     @GestureState private var pinchActive = false    // ピンチ中だけ true (途中で取り消されても自動で false に戻る)
+    @GestureState private var laneDragging = false   // ドラッグ中だけ true (キャンセル時の状態残留を防ぐ)
 
     /// レーンの右隣のボタン列の幅 (ノーツがレーンの右端からはみ出したとき、この下まで描く)。UI調整モードで変えた幅に従う
     private var spillRight: CGFloat { state.rightPanelWidth }
@@ -86,7 +87,23 @@ struct LaneView: View {
                 .gesture(laneGesture(size: size))
                 .simultaneousGesture(pinchGesture)
                 .onChange(of: pinchActive) { _, active in
-                    if !active { pinchStart = nil }    // ピンチの onEnded が届かなかった場合の保険
+                    if !active {
+                        pinchStart = nil    // ピンチの onEnded が届かなかった場合の保険
+                        if !laneDragging { panBlocked = false }
+                    }
+                }
+                .onChange(of: laneDragging) { _, active in
+                    if !active && session != .idle {
+                        if session == .tool {
+                            state.cancelInterruptedLaneTool()
+                        } else {
+                            state.holdCancel()
+                        }
+                        session = .idle
+                        touchStart = nil
+                        scrollOrigin = nil
+                        panBlocked = false
+                    }
                 }
                 .overlay(alignment: .topLeading) {
                     // 枠をはみ出したノーツ (リボン・点・棒) も、本家と同じく左の帯・シークバー・右のボタン列の下まで描く。
@@ -140,6 +157,9 @@ struct LaneView: View {
 
     private func laneGesture(size: CGSize) -> some Gesture {
         DragGesture(minimumDistance: 0)
+            .updating($laneDragging) { _, active, _ in
+                active = true
+            }
             .onChanged { v in
                 // 新しいタッチかどうかは、始点 (startLocation) でも見分ける。
                 // ピンチに取り消されたタッチは onEnded が届かないことがあり、session / panBlocked が残ったままになる。

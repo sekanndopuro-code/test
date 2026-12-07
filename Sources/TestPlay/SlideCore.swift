@@ -687,6 +687,9 @@ final class SlideEngine {
 
     /// 押した / 動かした / 離した (§5, 付録 B.6)。x は画面上の x (ビュー座標)
     func touchBegan(id: Int, x: Float, now: Double) {
+        if autoPlay { return }
+        let xf = x - (areaWidth - fieldWidth) * 0.5
+        if xf < 0 || xf > fieldWidth { return }
         guard let slot = allocateSlot(id) else { return }
         onTouch(slot: slot, x: x, phase: 0, now: now)
     }
@@ -722,23 +725,24 @@ final class SlideEngine {
 
     private func onTouch(slot: Int, x: Float, phase: Int, now: Double) {
         if autoPlay { return }
-        let xf = x - (areaWidth - fieldWidth) * 0.5                  // float32
-        if xf < 0 || xf > fieldWidth { return }                      // 場外のイベントは丸ごと無視
-        let val = Int((xf * 255.0 / fieldWidth).rounded(.toNearestOrAwayFromZero)) & 0xFF
         if phase == 2 || phase == 3 {
             if slots[slot] != -1 { activeTouches -= 1 }
             slots[slot] = -1
-        } else {
-            if slots[slot] == -1 { activeTouches += 1 }
-            slots[slot] = val
-            if phase == 0 { headRegister(touchX: val, now: now) }
+            follow(now: now)
+            return
         }
+        let xf = x - (areaWidth - fieldWidth) * 0.5                  // float32
+        if xf < 0 || xf > fieldWidth { return }                      // 場外のイベントは丸ごと無視
+        let val = Int((xf * 255.0 / fieldWidth).rounded(.toNearestOrAwayFromZero)) & 0xFF
+        if slots[slot] == -1 { activeTouches += 1 }
+        slots[slot] = val
+        if phase == 0 { headRegister(slot: slot, touchX: val, now: now) }
         follow(now: now)
     }
 
     // MARK: 頭の登録 (§6.1 / 付録 B.7)
 
-    private func headRegister(touchX: Int, now: Double) {
+    private func headRegister(slot: Int, touchX: Int, now: Double) {
         let nowI = now32(now)
         var i = head
         while i < notes.count {
@@ -747,12 +751,14 @@ final class SlideEngine {
             if Double(n.startMs) > now + 170.0 { break }
             if n.flags & 0x401 != 0, n.state & 1 != 0 { continue }
             if n.isType4, Double(n.startMs) > now + 45.0 { continue }
-            if n.isSlide, n.state & 8 != 0 { continue }
+            if n.isSlide, n.state & 12 != 0 { continue }             // 保持中 (4) または完了済み (8) はスキップ
             let target = displayX(n.isSlide ? n.trajectoryX(nowI) : n.x)
             if abs(touchX - target) < n.threshold {
+                let wasSlideRegrab = n.isSlide && (n.state & 13) == 1
                 let code = judgeHead(n, nowI)
+                if code == SlideEngine.noCode && !wasSlideRegrab { continue }
                 emit(code, n, now)
-                if n.isSlide { n.slot = slots.firstIndex(of: touchX) ?? -1 }
+                if n.isSlide { n.slot = slot }
                 return
             }
         }
@@ -781,6 +787,9 @@ final class SlideEngine {
             if n.isSlide {
                 if n.state & 8 != 0 { continue }
                 if Double(n.endMs) < now && n.state & 4 != 0 {
+                    if n.nextTick <= n.endMs {
+                        emit(judgeTick(n, nowI), n, now)
+                    }
                     emit(judgeRelease(n, nowI), n, now)
                     continue
                 }
@@ -826,7 +835,7 @@ final class SlideEngine {
     // MARK: 頭・ティック・解放 (§6.2, §6.4, §6.5 / 付録 B.8, B.10)
 
     private func judgeHead(_ n: SlideNote, _ now: Int) -> UInt32 {
-        if n.isSlide && (n.state & 9) == 1 {                 // すでに頭が当たっているスライドの掴み直し
+        if n.isSlide && (n.state & 13) == 1 {                // 頭判定済み・非保持・未完了のスライドの掴み直し
             n.nextTick = now + 100
             n.state |= 4
             return SlideEngine.noCode
@@ -857,10 +866,12 @@ final class SlideEngine {
         if !n.isSlide { return SlideEngine.noCode }
         if n.state & 1 == 0 { n.state |= 1 }
         if n.state & 8 != 0 { return SlideEngine.noCode }
-        if n.endMs <= now { n.state = (n.state & ~4) | 8 }   // 完了。ここでは戻らず、下の「拾い」へ落ちる
+        let wasHolding = (n.state & 4) != 0
+        let reachedEnd = n.endMs <= now
+        if reachedEnd { n.state = (n.state & ~4) | 8 }       // 完了。ここでは戻らず、下の「拾い」へ落ちる
         var nt: Int
-        if n.state & 4 == 0 {
-            n.state |= 4
+        if !wasHolding {
+            if !reachedEnd { n.state |= 4 }
             nt = max(n.startMs, now) + 100
             n.nextTick = nt
         } else {

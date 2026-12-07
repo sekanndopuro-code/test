@@ -163,6 +163,7 @@ extension EditorState {
     /// 譜面全体の全スライドで、同一スライド内の seg 配列に同じ beat があれば後の要素を 1/65536 (2^16) 刻みで後ろへずらす。
     /// 重複が 0 件なら「0 issue found」を出し、1 件以上直したら Undo を積んで件数をトースト表示する
     func reviewFixDuplicateSegBeats() {
+        if isPlaying { pause() }
         var result: (slides: Int, segs: Int) = (0, 0)
         mutateChart { c in
             result = Self.deduplicateSegBeats(in: &c.notes)

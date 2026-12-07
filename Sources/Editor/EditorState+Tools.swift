@@ -60,6 +60,9 @@ extension EditorState {
         }
         let lo = minAbs - relMin
         let hi = maxAbs - relMax
+        if lo > hi {
+            return min(max(0, (lo + hi) / 2), 255)
+        }
         return max(lo, min(hi, head))
     }
 
@@ -250,6 +253,7 @@ extension EditorState {
             if dragMode == .segDrag { finishSegDrag() }
             resetDragState()
             selectionBeforeLaneTouch = selectedIDs      // 2 本 / 3 本指のタップになったら、この選択へ戻す (cancelLaneTouchForMultiFinger)
+            tools.modifySlideBeforeLaneTouch = modifySlideID
             if isPlaying {
                 dragMode = .ignore
             } else {
@@ -308,8 +312,15 @@ extension EditorState {
         // すでにノーツ移動・seg 移動・プラグイン操作へ入っていなければ、
         // MultiFingerTapStateMachine (20pt 以内) との閾値差 (10pt) で復元漏れしないよう dragMoved に関わらず巻き戻す。
         switch dragMode {
-        case .moving, .segDrag, .plugin:
+        case .moving, .plugin:
             return false
+        case .segDrag:
+            if dragMoved || segDragUndoPushed { return false }
+            modifySegIndex = nil
+            segDragNoteID = nil
+            segDragOrig = nil
+            segDragUndoPushed = false
+            modifySlideID = tools.modifySlideBeforeLaneTouch
         case .idle:
             // アクティブなレーンタッチが無いときは、過去の古い selectionBeforeLaneTouch で
             // 現在の選択を上書きしてしまわないよう何もしない
@@ -334,7 +345,28 @@ extension EditorState {
         dragTouchedID = nil
         dragToggleOnTap = false
         selectionBeforeLaneTouch = nil
+        tools.modifySlideBeforeLaneTouch = nil
         moveTargets = []
+    }
+
+    /// システムジェスチャー等で LaneView の DragGesture が onEnded 無しに中断されたときの安全な後始末
+    func cancelInterruptedLaneTool() {
+        holdCancel()
+        if bpmDetect.active {
+            bpmDetect.resetTransientTools()
+            return
+        }
+        switch dragMode {
+        case .moving:
+            finishMove()
+        case .segDrag:
+            finishSegDrag()
+        case .lasso:
+            lassoPoints = []
+        case .plugin, .place, .legacy, .pendingMove, .pendingDeselect, .idle, .ignore:
+            break
+        }
+        resetDragState()
     }
 
     /// 指を置いた瞬間に、そのタッチが何をするのか決める
