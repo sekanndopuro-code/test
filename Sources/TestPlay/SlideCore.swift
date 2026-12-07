@@ -787,9 +787,6 @@ final class SlideEngine {
             if n.isSlide {
                 if n.state & 8 != 0 { continue }
                 if Double(n.endMs) < now && n.state & 4 != 0 {
-                    if n.nextTick <= n.endMs {
-                        emit(judgeTick(n, nowI), n, now)
-                    }
                     emit(judgeRelease(n, nowI), n, now)
                     continue
                 }
@@ -866,12 +863,10 @@ final class SlideEngine {
         if !n.isSlide { return SlideEngine.noCode }
         if n.state & 1 == 0 { n.state |= 1 }
         if n.state & 8 != 0 { return SlideEngine.noCode }
-        let wasHolding = (n.state & 4) != 0
-        let reachedEnd = n.endMs <= now
-        if reachedEnd { n.state = (n.state & ~4) | 8 }       // 完了。ここでは戻らず、下の「拾い」へ落ちる
+        if n.endMs <= now { n.state = (n.state & ~4) | 8 }   // 完了。ここでは戻らず、下の「拾い」へ落ちる
         var nt: Int
-        if !wasHolding {
-            if !reachedEnd { n.state |= 4 }
+        if n.state & 4 == 0 {
+            n.state |= 4
             nt = max(n.startMs, now) + 100
             n.nextTick = nt
         } else {
