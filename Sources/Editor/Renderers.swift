@@ -305,6 +305,15 @@ enum SeekRenderer {
     /// 本家のシークバーは、画面の高さより 約0.16% 長い (821.3pt / 820pt)。曲の頭は画面の下端より 1.3pt 外にある。
     /// 再生位置の線も、ヒストグラムの 120 本も、この高さに対して並ぶ (SeekView のタッチも同じ高さで割る)
     static let regionScale: CGFloat = 821.3 / 820.0
+    /// 画面端（上端・ホームバー付近の最下部）と干渉しないよう、シークバーの上下に設ける余白 (設計 pt)
+    static let touchTopPad: CGFloat = 12
+    static let touchBottomPad: CGFloat = 22
+
+    static func regionBounds(height H: CGFloat) -> (top: CGFloat, bottom: CGFloat) {
+        let top = touchTopPad
+        let bottom = max(top + 1, H - touchBottomPad)
+        return (top, bottom)
+    }
     /// 現在表示しているレーンの範囲 (白っぽい帯)。本家には無いので初期値は false (true にすると、これまでどおり出る)
     static let showViewWindow = false
     /// ヒストグラムの棒 (密度の計算は SeekDensity.swift)
@@ -339,8 +348,9 @@ enum SeekRenderer {
         c.fill(side, with: .color(Color(red: 23.0 / 255.0, green: 22.0 / 255.0, blue: 20.0 / 255.0)))
 
         let total = max(1.0, state.totalSec)
-        let regionH = H * regionScale
-        func y(_ sec: Double) -> CGFloat { regionH - CGFloat(sec / total) * regionH }
+        let (regionTop, regionBottom) = regionBounds(height: H)
+        let regionH = regionBottom - regionTop
+        func y(_ sec: Double) -> CGFloat { regionBottom - CGFloat(sec / total) * regionH }
         let x0 = ox + sideW        // 側面の右 (これより右が、シークバー本体)
         let right = W - 0.5        // 棒・再生位置の線の右端 (右の枠線の位置)
         // 側面に重なる部分を暗くするための矩形を、描きながら集める。
@@ -366,7 +376,7 @@ enum SeekRenderer {
                 let r = CGFloat(ratios[j])
                 if r <= 0 { continue }
                 let len = barMaxW * r
-                let yy = CGFloat(n - 1 - j) * pitch + pitch * barTopRatio
+                let yy = regionTop + CGFloat(n - 1 - j) * pitch + pitch * barTopRatio
                 let rect = CGRect(x: right - len, y: yy, width: len, height: barH)
                 barsPath.addRect(rect)
                 if rect.minX < x0 { underSide.append(rect) }

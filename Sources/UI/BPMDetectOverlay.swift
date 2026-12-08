@@ -30,8 +30,8 @@ struct BPMDetectOverlay: View {
 
     /// iPhone 横画面では DesignCanvas が縮小されるため、文字とボタン高さを補正して押しやすくする
     private var hudScale: CGFloat {
-        guard compact else { return 1.0 }
-        return min(1.75, max(1.35, 0.78 / max(0.38, designScale)))
+        let baseK: CGFloat = compact ? min(1.75, max(1.35, 0.78 / max(0.38, designScale))) : 1.0
+        return baseK * 1.1
     }
 
     private func sz(_ v: CGFloat) -> CGFloat {

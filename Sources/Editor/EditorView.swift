@@ -632,7 +632,8 @@ struct SeekView: View {
                             dragging = true
                             state.seekBegin()
                         }
-                        let f = 1.0 - Double(v.location.y / max(1, proxy.size.height * SeekRenderer.regionScale))      // 描画と同じ高さで割る (本家のシークバーは画面より 0.16% 長い)
+                        let (regionTop, regionBottom) = SeekRenderer.regionBounds(height: proxy.size.height)
+                        let f = 1.0 - Double((v.location.y - regionTop) / max(1, regionBottom - regionTop))
                         state.seek(fraction: f)
                     }
                     .onEnded { _ in
