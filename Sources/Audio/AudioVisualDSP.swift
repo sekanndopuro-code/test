@@ -265,7 +265,7 @@ enum AudioVisualDSP {
             }
         }
 
-        if job?.isCancelled == true { return nil }
+        if job?.isCancelled == true { return WaveformData(duration: duration, levels: []) }
         var levels: [WaveformLevel] = [WaveformLevel(rate: baseRate, peaks: base)]
         var prev = base
         var prevRate = baseRate
