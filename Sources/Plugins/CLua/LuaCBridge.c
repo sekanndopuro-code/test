@@ -874,24 +874,39 @@ static double mlua_beat_field(lua_State *L, int tbl, const char *key, double dfl
 }
 
 typedef struct {
-    int absIdx;
     double m;
     double n;
     double d;
 } MLuaReadBeatArg;
 
 static int mlua_do_read_beat(lua_State *L) {
-    MLuaReadBeatArg *a = (MLuaReadBeatArg *)lua_touserdata(L, 1);
-    a->m = mlua_beat_field(L, a->absIdx, "beat", 0);
-    a->n = mlua_beat_field(L, a->absIdx, "numor", 0);
-    a->d = mlua_beat_field(L, a->absIdx, "denom", 1);
+    // arg 1 = beat table, arg 2 = MLuaReadBeatArg* (lightuserdata)
+    MLuaReadBeatArg *a = (MLuaReadBeatArg *)lua_touserdata(L, 2);
+    a->m = mlua_beat_field(L, 1, "beat", 0);
+    a->n = mlua_beat_field(L, 1, "numor", 0);
+    a->d = mlua_beat_field(L, 1, "denom", 1);
     return 0;
 }
 
 bool mlua_read_beat(lua_State *L, int32_t idx, double *m, double *n, double *d) {
     if (lua_type(L, idx) != LUA_TTABLE) return false;
-    MLuaReadBeatArg a = { lua_absindex(L, idx), 0, 0, 1 };
-    if (!mlua_safe_call(L, mlua_do_read_beat, &a, 0)) return false;
+    MLuaContext *ctx = mlua_ctx(L);
+    if (ctx->oom) return false;
+    int absIdx = lua_absindex(L, idx);
+    if (!lua_checkstack(L, 5)) {
+        ctx->oom = true;
+        return false;
+    }
+    MLuaReadBeatArg a = { 0, 0, 1 };
+    lua_pushcfunction(L, mlua_do_read_beat);
+    lua_pushvalue(L, absIdx);
+    lua_pushlightuserdata(L, &a);
+    int st = lua_pcall(L, 2, 0, 0);
+    if (st != LUA_OK) {
+        if (st == LUA_ERRMEM) ctx->oom = true;
+        lua_pop(L, 1);
+        return false;
+    }
     if (m) *m = a.m;
     if (n) *n = a.n;
     if (d) *d = a.d;
