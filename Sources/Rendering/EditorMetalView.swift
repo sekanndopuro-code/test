@@ -303,6 +303,9 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
         private var digitVerts: [TexturedVertex] = []
         private var seenDotCells = Set<Int>()
         private var labels: [LabelSpec] = []
+        private var backgroundObserver: NSObjectProtocol?
+        private var isBackgrounded: Bool = false
+        private var lastCommandBuffer: MTLCommandBuffer?
 
         init(state: EditorState) {
             self.state = state
@@ -322,13 +325,26 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
                 queue: .main
             ) { [weak self] _ in
                 self?.geometryCache.invalidate()
+                self?.pendingRedrawOnForeground = true
+            }
+            backgroundObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.didEnterBackgroundNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                guard let self = self else { return }
+                self.isBackgrounded = true
+                self.pendingRedrawOnForeground = true
+                self.lastCommandBuffer?.waitUntilCompleted()
+                self.lastCommandBuffer = nil
             }
             activeObserver = NotificationCenter.default.addObserver(
                 forName: UIApplication.didBecomeActiveNotification,
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
-                guard let self = self, self.pendingRedrawOnForeground else { return }
+                guard let self = self else { return }
+                self.isBackgrounded = false
                 self.pendingRedrawOnForeground = false
                 self.requestRedraw(force: true)
             }
@@ -337,6 +353,7 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
         deinit {
             detach()
             if let o = memoryObserver { NotificationCenter.default.removeObserver(o) }
+            if let o = backgroundObserver { NotificationCenter.default.removeObserver(o) }
             if let o = activeObserver { NotificationCenter.default.removeObserver(o) }
         }
 
@@ -516,7 +533,7 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
         }
 
         func draw(in view: MTKView) {
-            guard MetalContext.isForegroundDrawable(for: view) else {
+            guard !isBackgrounded, MetalContext.isForegroundDrawable(for: view) else {
                 pendingRedrawOnForeground = true
                 return
             }
@@ -758,6 +775,7 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
                 sem.signal()
             }
             cmdBuf.commit()
+            lastCommandBuffer = cmdBuf
             committed = true
             hasRenderedFrame = true
             retryCount = 0
@@ -1377,6 +1395,7 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
 
             // 1) 左パネルの秒目盛り（1s / 2s / 5s 刻みで視認性確保）
             let stepSec: Double = g.ppb >= 90 ? 1.0 : (g.ppb >= 40 ? 2.0 : 5.0)
+            if loSec.isFinite && hiSec.isFinite && abs(loSec) < 1e15 && abs(hiSec) < 1e15 {
             let sStart = max(0, Int(floor(loSec / stepSec)))
             let sEnd = max(sStart, Int(ceil(hiSec / stepSec)))
             if sEnd - sStart <= 120 {
@@ -1395,6 +1414,7 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
                         colorRGBA: 0xFFFFFFC8
                     ))
                 }
+            }
             }
 
             let calc = state.bpmDetect.computed()
@@ -1777,12 +1797,21 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
             let tint = RGBA8(r: 255, g: 255, b: 255, a: 191) // alpha 0.75
 
             func emitRange(lo: Double, hi: Double, pxPerBeat: Double, mid: ClosedRange<Double>?) {
+                guard lo.isFinite, hi.isFinite, pxPerBeat.isFinite, pxPerBeat > 0,
+                      abs(lo) < 1e15, abs(hi) < 1e15 else { return }
+                var step = 1
+                let minStepPx = Double(fontSize) * 0.88
+                while pxPerBeat * Double(step) < minStepPx && step < (1 << 30) { step *= 2 }
                 let b0 = g.showNegativeBeats ? Int(floor(lo)) - 1 : max(0, Int(floor(lo)) - 1)
                 let b1 = Int(ceil(hi))
-                if b1 < b0 || b1 - b0 > 200 { return }
-                var step = 1
-                while pxPerBeat * Double(step) < Double(fontSize) * 0.88 { step *= 2 }
-                for b in b0...b1 where b % step == 0 {
+                if b1 < b0 { return }
+                let rem = b0 % step
+                let firstB = (rem == 0) ? b0 : (b0 >= 0 ? b0 + (step - rem) : b0 - rem)
+                var b = firstB
+                var emitted = 0
+                while b <= b1 && emitted < 200 {
+                    emitted += 1
+                    defer { b += step }
                     let m = Double(b) + Double(step) / 2.0
                     if let r = mid, !r.contains(m) { continue }
                     let y = Float(g.py(m))

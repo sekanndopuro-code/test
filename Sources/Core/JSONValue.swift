@@ -81,6 +81,17 @@ extension JSONValue {
         return out
     }
 
+    /// 配列内のオブジェクト要素だけを抽出する (不正な要素が 1 件混入しても配列全体を失わない)
+    var objectsInArray: [[String: JSONValue]]? {
+        guard case .array(let a) = self else { return nil }
+        var out: [[String: JSONValue]] = []
+        out.reserveCapacity(a.count)
+        for v in a {
+            if case .object(let o) = v { out.append(o) }
+        }
+        return out
+    }
+
     /// 要素が全部数の配列なら、その Int の配列。1つでも違えば nil (以前の `as? [NSNumber]` と同じ)
     var arrayOfInts: [Int]? {
         guard case .array(let a) = self else { return nil }
@@ -327,7 +338,7 @@ private struct JSONParser {
             }
         }
         let text = String(decoding: UnsafeBufferPointer(rebasing: b[start..<i]), as: UTF8.self)
-        guard let d = Double(text) else { throw JSONError.syntax(start) }
+        guard let d = Double(text), d.isFinite else { throw JSONError.syntax(start) }
         return .double(d)
     }
 }

@@ -20,8 +20,9 @@ enum SeekDensity {
     /// clampOutside = true (SETTING の「範囲の制限」をオフにしたとき) は、外のノーツも捨てずに、いちばん近い端の棒 (曲の頭 / 曲の末) に数える
     static func counts(notes: [Note], timeMap: TimeMap, totalSec: Double, clampOutside: Bool = false) -> [Int] {
         var out = [Int](repeating: 0, count: binCount)
-        guard totalSec > 0 else { return out }
+        guard totalSec.isFinite, totalSec > 0 else { return out }
         let scale = Double(binCount) / totalSec
+        guard scale.isFinite else { return out }
         let last = binCount - 1
 
         func add(_ beat: Double) {
@@ -33,8 +34,9 @@ enum SeekDensity {
             } else {
                 guard sec >= 0, sec <= totalSec else { return }
             }
-            var k = Int(sec * scale)
-            if k > last { k = last }
+            let scaled = sec * scale
+            guard scaled.isFinite else { return }
+            let k = min(max(0, Int(scaled)), last)
             out[k] += 1
         }
 

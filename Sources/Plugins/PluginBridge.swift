@@ -591,7 +591,18 @@ final class PluginBridge {
                 })
             }
         }
-        sem.wait()
+        while sem.wait(timeout: .now() + 0.1) == .timedOut {
+            if cancel.isCancelled || state == nil {
+                DispatchQueue.main.async {
+                    if fromPhotos {
+                        PluginPhotoPicker.cancelActive()
+                    } else {
+                        PluginFilePicker.cancelActive()
+                    }
+                }
+                return nil
+            }
+        }
         guard let d = picked, d.count > 0, d.count <= 64 * 1024 * 1024 else { return nil }
         return d
     }

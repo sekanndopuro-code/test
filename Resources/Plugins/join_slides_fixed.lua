@@ -123,7 +123,7 @@ function Run()
     -- Y(Beat)昇順。Yが同値の場合はRank昇順
     -- (前のノーツの終点 → 次のノーツの始点、の順番になるように)
     table.sort(segmentsList, function(a, b)
-        if math.abs(a.Y - b.Y) > TOLERANCE then
+        if a.Y ~= b.Y then
             return a.Y < b.Y
         end
         return a.Rank < b.Rank

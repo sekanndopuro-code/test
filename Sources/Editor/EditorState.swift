@@ -496,6 +496,10 @@ final class EditorState {
         lifecycleObservers.removeAll()
         shutdownAudio()
         pluginBridge?.cancel.cancel()
+        DispatchQueue.main.async {
+            PluginFilePicker.cancelActive()
+            PluginPhotoPicker.cancelActive()
+        }
         settings.flushPendingSaves()
     }
 

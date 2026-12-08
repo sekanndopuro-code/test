@@ -56,6 +56,8 @@ struct SpectrogramData {
 /// オプション (モード × M/S × 揺らぎ抑制) 別に RG8Unorm タイルを直近 3 パターンまでキャッシュし、OFF やメモリ警告時に即解放する。
 final class AudioVisualCache {
     static let maxCachedSpectrograms = 3
+    /// 波形・スペクトログラム計算を直列化し、切替連打や曲切替時の多重メモリ確保 (OOM) を防ぐ専用キュー
+    private static let computeQueue = DispatchQueue(label: "malody.audio.visuals.compute", qos: .utility)
 
     private let song: SongPCM?
     private var waveformJob: AudioVisualJob?
@@ -118,7 +120,8 @@ final class AudioVisualCache {
             spectrogramAccessOrder.remove(at: idx)
         }
         spectrogramAccessOrder.append(options)
-        while spectrograms.count > Self.maxCachedSpectrograms, let oldest = spectrogramAccessOrder.first {
+        let maxCache = (song?.duration ?? 0) > 600 ? 1 : Self.maxCachedSpectrograms
+        while spectrograms.count > maxCache, let oldest = spectrogramAccessOrder.first {
             spectrogramAccessOrder.removeFirst()
             if oldest != activeSpectrogramOptions {
                 spectrograms.removeValue(forKey: oldest)
@@ -164,7 +167,8 @@ final class AudioVisualCache {
         waveformRequested = true
         let job = AudioVisualJob()
         waveformJob = job
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+        Self.computeQueue.async { [weak self] in
+            if job.isCancelled { return }
             let wf = AudioVisualDSP.computeWaveform(left: song.left, right: song.right,
                                                     frames: song.frames, sampleRate: song.sampleRate,
                                                     job: job)
@@ -234,7 +238,8 @@ final class AudioVisualCache {
         noticeWork = notice
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: notice)
 
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+        Self.computeQueue.async { [weak self] in
+            if job.isCancelled { return }
             let px = AudioVisualDSP.computeSpectrogram(left: song.left, right: song.right,
                                                        frames: song.frames, sampleRate: song.sampleRate,
                                                        options: options, job: job)

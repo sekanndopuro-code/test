@@ -145,14 +145,15 @@ function Run()
 		end
 	end
 
+	local tmpEndpointBeat={}
 	for i=1,#list do
-		local b=list[i].beat
-		local key=b.beat*(BEAT_DENOM+1)+b.numor
+		local nb=valueToBeat(beatToValue(list[i].beat),tmpEndpointBeat)
+		local key=nb.beat*(BEAT_DENOM+1)+nb.numor
 		if index[key]==nil then
 			buffer[#buffer+1]={
 				key=key,
-				beatInt=b.beat,
-				numor=b.numor,
+				beatInt=nb.beat,
+				numor=nb.numor,
 				xSum=0,
 				wSum=0,
 				cnt=0,

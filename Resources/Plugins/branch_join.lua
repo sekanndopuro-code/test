@@ -252,7 +252,7 @@ local function buildNewSegs(main, branches)
   -- 差し込み位置の順。同じ位置なら、幹の上で早いほうから
   table.sort(loops, function(a, b)
     if a.slot ~= b.slot then return a.slot < b.slot end
-    if math.abs(a.point - b.point) > EPS then return a.point < b.point end
+    if a.point ~= b.point then return a.point < b.point end
     return a.seq < b.seq
   end)
 

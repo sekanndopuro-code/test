@@ -156,7 +156,8 @@ final class PluginImagePreviewModel: ObservableObject {
 
     init(data: Data?, params: PluginImageParams?) {
         let p = params ?? PluginImageParams(length: 4, ticks: 32, threshold: 128, invert: false, beatAspect: 0.85)
-        self.length = min(max(p.length, Self.lengthRange.lowerBound), Self.lengthRange.upperBound)
+        let rawLength = p.length.isFinite ? p.length : 4.0
+        self.length = min(max(rawLength, Self.lengthRange.lowerBound), Self.lengthRange.upperBound)
         self.ticks = min(max(p.ticks, Self.ticksRange.lowerBound), Self.ticksRange.upperBound)
         self.threshold = min(max(p.threshold, 0), 255)
         self.invert = p.invert
@@ -168,6 +169,7 @@ final class PluginImagePreviewModel: ObservableObject {
     // MARK: 設定を変える (範囲に収めて、プレビューを作り直す)
 
     func setLength(_ v: Double) {
+        guard v.isFinite else { return }
         let n = min(max((v * 4).rounded() / 4, Self.lengthRange.lowerBound), Self.lengthRange.upperBound)
         if n == length { return }
         length = n

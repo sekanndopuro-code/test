@@ -372,6 +372,8 @@ final class ChartGeometryCache {
     // MARK: - インプレース選択マスク更新 (O(選択差分))
 
     private func updateSelectionMask(oldSelected: Set<NoteID>, newSelected: Set<NoteID>) {
+        // GPU が直前フレームで参照中の静的バッファを直接書き換えないよう、次リングスロットへ複製してからマスク更新する
+        rotateStaticSlotForMaskUpdate()
         // 選択解除されたノーツを静的層で再表示
         for id in oldSelected where !newSelected.contains(id) {
             applyMask(noteID: id, hidden: false)
@@ -381,6 +383,36 @@ final class ChartGeometryCache {
             applyMask(noteID: id, hidden: true)
         }
         maskedIDs = newSelected
+    }
+
+    private func copyBufferToSlot(
+        src: MTLBuffer?,
+        byteCount: Int,
+        ring: inout [MTLBuffer?],
+        caps: inout [Int],
+        slot: Int
+    ) -> MTLBuffer? {
+        guard let dev = device, let src = src, byteCount > 0 else { return src }
+        if ring[slot] == nil || caps[slot] < byteCount {
+            let cap = max(byteCount, 4096)
+            ring[slot] = dev.makeBuffer(length: cap, options: .storageModeShared)
+            caps[slot] = cap
+        }
+        guard let dst = ring[slot] else { return src }
+        memcpy(dst.contents(), src.contents(), byteCount)
+        return dst
+    }
+
+    private func rotateStaticSlotForMaskUpdate() {
+        guard device != nil else { return }
+        let nextSlot = (staticSlot + 1) % 3
+        let rBytes = ribbonVertexCount * MemoryLayout<BeatRibbonVertex>.stride
+        let tBytes = tapCount * MemoryLayout<NoteInstance>.stride
+        let wBytes = wipeCount * MemoryLayout<NoteInstance>.stride
+        ribbonBuffer = copyBufferToSlot(src: ribbonBuffer, byteCount: rBytes, ring: &ribbonRing, caps: &ribbonCaps, slot: nextSlot)
+        tapBuffer = copyBufferToSlot(src: tapBuffer, byteCount: tBytes, ring: &tapRing, caps: &tapCaps, slot: nextSlot)
+        wipeBuffer = copyBufferToSlot(src: wipeBuffer, byteCount: wBytes, ring: &wipeRing, caps: &wipeCaps, slot: nextSlot)
+        staticSlot = nextSlot
     }
 
     private func applyMask(noteID: NoteID, hidden: Bool) {

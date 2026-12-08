@@ -33,10 +33,10 @@ final class AudioEngineHost: @unchecked Sendable {
     let audioQueue = DispatchQueue(label: "malody.audio.host", qos: .userInteractive)
 
     // MARK: - audioQueue 専用状態
-    private let engine = AVAudioEngine()
-    private let musicMixer = AVAudioMixerNode()
-    private let keySoundMixer = AVAudioMixerNode()
-    private let musicPlayerNode = AVAudioPlayerNode()
+    private var engine = AVAudioEngine()
+    private var musicMixer = AVAudioMixerNode()
+    private var keySoundMixer = AVAudioMixerNode()
+    private var musicPlayerNode = AVAudioPlayerNode()
     private var keySoundNodes: [AVAudioPlayerNode] = []
     private var keySoundStartHost: [Double] = []
     private var keySoundPendingUntil: [Double] = []
@@ -67,6 +67,7 @@ final class AudioEngineHost: @unchecked Sendable {
     private var _onInterruptionBegan: (() -> Void)? = nil
     private var _onRouteOrConfigChanged: (() -> Void)? = nil
     private var observers: [NSObjectProtocol] = []
+    private var configChangeObserver: NSObjectProtocol?
 
     /// 最後にエンジン起動へ失敗した理由 (空なら正常)
     var lastError: String {
@@ -90,6 +91,7 @@ final class AudioEngineHost: @unchecked Sendable {
     }
 
     deinit {
+        if let o = configChangeObserver { NotificationCenter.default.removeObserver(o) }
         for o in observers { NotificationCenter.default.removeObserver(o) }
         observers.removeAll()
     }
@@ -425,10 +427,13 @@ final class AudioEngineHost: @unchecked Sendable {
         }
     }
 
-    private func installObservers() {
+    private func installEngineConfigObserver() {
         let nc = NotificationCenter.default
-
-        observers.append(nc.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
+        if let old = configChangeObserver {
+            nc.removeObserver(old)
+            configChangeObserver = nil
+        }
+        configChangeObserver = nc.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil) { [weak self] _ in
             guard let self = self else { return }
             self.audioQueue.async { [weak self] in
                 guard let self = self else { return }
@@ -445,7 +450,35 @@ final class AudioEngineHost: @unchecked Sendable {
                 self.cancelScheduledKeySoundsOnQueue()
                 self.notifyRouteOrConfigChanged()
             }
-        })
+        }
+    }
+
+    /// mediaserverd リセット時は既存の AVAudioEngine / ノード / AVAudioSession が無効化されるため、
+    /// セッション再有効化とエンジン・全ノードの新規再生成を行う (audioQueue 専用)
+    private func recreateEngineAfterMediaServicesResetOnQueue() {
+        lastEngineMutationHostTime = MonotonicClock.now()
+        engine.stop()
+        musicEpoch &+= 1
+        configured = false
+        needsRebuild = false
+        activeMusicToken = nil
+        keySoundNodes.removeAll()
+        keySoundStartHost.removeAll()
+        keySoundPendingUntil.removeAll()
+        keySoundTokens.removeAll()
+
+        engine = AVAudioEngine()
+        musicMixer = AVAudioMixerNode()
+        keySoundMixer = AVAudioMixerNode()
+        musicPlayerNode = AVAudioPlayerNode()
+        installEngineConfigObserver()
+        AudioSessionSetup.activate()
+        _ = ensureConfiguredOnQueue()
+    }
+
+    private func installObservers() {
+        let nc = NotificationCenter.default
+        installEngineConfigObserver()
 
         observers.append(nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: nil) { [weak self] note in
             guard let self = self else { return }
@@ -467,10 +500,7 @@ final class AudioEngineHost: @unchecked Sendable {
             guard let self = self else { return }
             self.audioQueue.async { [weak self] in
                 guard let self = self else { return }
-                self.needsRebuild = true
-                if self.configured {
-                    self.rebuildGraphOnQueue(fullReset: true)
-                }
+                self.recreateEngineAfterMediaServicesResetOnQueue()
                 self.notifyRouteOrConfigChanged()
             }
         })

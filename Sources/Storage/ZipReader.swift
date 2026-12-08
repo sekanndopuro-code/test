@@ -134,16 +134,18 @@ struct ZipReader {
 
     /// raw deflate (RFC 1951) を展開する。Apple の Compression の COMPRESSION_ZLIB は、zip の deflate をそのまま読める
     private static func inflate(_ src: Data, expectedSize: Int) throws -> Data {
-        if expectedSize == 0 { return Data() }
-        var out = Data(count: expectedSize)
+        // +1 バイト余分に確保し、実展開サイズがヘッダ記載の expectedSize を超えるサイズ偽装を検出する
+        guard expectedSize >= 0, expectedSize < Int.max else { throw ZipError.broken }
+        var out = Data(count: expectedSize + 1)
         let written: Int = out.withUnsafeMutableBytes { (dst: UnsafeMutableRawBufferPointer) -> Int in
             src.withUnsafeBytes { (s: UnsafeRawBufferPointer) -> Int in
                 guard let dp = dst.baseAddress?.assumingMemoryBound(to: UInt8.self),
-                      let sp = s.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return 0 }
-                return compression_decode_buffer(dp, expectedSize, sp, src.count, nil, COMPRESSION_ZLIB)
+                      let sp = s.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return -1 }
+                return compression_decode_buffer(dp, expectedSize + 1, sp, src.count, nil, COMPRESSION_ZLIB)
             }
         }
         guard written == expectedSize else { throw ZipError.broken }
+        out.count = expectedSize
         return out
     }
 

@@ -572,6 +572,7 @@ static int mlua_cocreate(lua_State *L) {
 static int mlua_cowrap_aux(lua_State *L) {
     // upvalue(1): 元の coroutine.resume, upvalue(2): co
     int nargs = lua_gettop(L);
+    luaL_checkstack(L, nargs + 3, "too many arguments");
     lua_pushvalue(L, lua_upvalueindex(1));
     lua_pushvalue(L, lua_upvalueindex(2));
     for (int i = 1; i <= nargs; i++) {

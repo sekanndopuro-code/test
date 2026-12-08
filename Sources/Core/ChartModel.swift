@@ -8,6 +8,7 @@ enum ChartError: Error {
 struct Seg: Sendable {
     var beat: Beat
     var x: Int
+    var extra: [String: JSONValue] = [:]
 }
 
 /// ノーツを区別する番号 (選択状態・Order・プラグインとのやり取りに使う)。
@@ -53,11 +54,14 @@ extension Note {
         self.w = dict["w"]?.intValue ?? 64
         self.type = dict["type"]?.intValue
         var list: [Seg] = []
-        if let arr = dict["seg"]?.arrayOfObjects {
+        if let arr = dict["seg"]?.objectsInArray {
             list.reserveCapacity(arr.count)
             for s in arr {
                 if let sb = Beat(json: s["beat"]) {
-                    list.append(Seg(beat: sb, x: s["x"]?.intValue ?? 0))
+                    var se = s
+                    se.removeValue(forKey: "beat")
+                    se.removeValue(forKey: "x")
+                    list.append(Seg(beat: sb, x: s["x"]?.intValue ?? 0, extra: se))
                 }
             }
         }
@@ -78,7 +82,10 @@ extension Note {
         if let t = type, t != 0 { d["type"] = .int(t) }
         if !segs.isEmpty {
             d["seg"] = .array(segs.map { s -> JSONValue in
-                .object(["beat": s.beat.jsonValue, "x": .int(s.x)])
+                var sd = s.extra
+                sd["beat"] = s.beat.jsonValue
+                sd["x"] = .int(s.x)
+                return .object(sd)
             })
         }
         return d
@@ -87,7 +94,7 @@ extension Note {
     /// 1 つのノーツを JSON にして out へ足す (キーは並べ替え済みの順)。
     /// 未知のキーが無いふつうのノーツは、辞書を作らずに直接書く (保存を軽くするため。結果は jsonObject と同じ)
     func write(into out: inout [UInt8]) throws {
-        if !extra.isEmpty {
+        if !extra.isEmpty || segs.contains(where: { !$0.extra.isEmpty }) {
             try JSONValue.writeObject(jsonObject, into: &out)
             return
         }
@@ -148,6 +155,7 @@ extension Note {
 struct TimePoint: Sendable, Identifiable {
     var beat: Beat
     var bpm: Double
+    var extra: [String: JSONValue] = [:]
     let id = UUID()
 }
 
@@ -259,17 +267,20 @@ struct ChartData: Sendable {
             throw ChartError.invalid
         }
         var times: [TimePoint] = []
-        if let arr = root["time"]?.arrayOfObjects {
+        if let arr = root["time"]?.objectsInArray {
             for e in arr {
                 if let b = Beat(json: e["beat"]), let bpm = e["bpm"]?.doubleValue {
-                    times.append(TimePoint(beat: b, bpm: bpm))
+                    var te = e
+                    te.removeValue(forKey: "beat")
+                    te.removeValue(forKey: "bpm")
+                    times.append(TimePoint(beat: b, bpm: bpm, extra: te))
                 }
             }
         }
         if times.isEmpty { times = [TimePoint(beat: .zero, bpm: 120)] }
         var notes: [Note] = []
         var sounds: [[String: JSONValue]] = []
-        if let arr = root["note"]?.arrayOfObjects {
+        if let arr = root["note"]?.objectsInArray {
             notes.reserveCapacity(arr.count)
             for e in arr {
                 if e["sound"] != nil {
@@ -282,7 +293,7 @@ struct ChartData: Sendable {
         var effects: [EffectPoint] = []
         var others: [[String: JSONValue]] = []
         let hadKey = root["effect"] != nil
-        if let arr = root["effect"]?.arrayOfObjects {
+        if let arr = root["effect"]?.objectsInArray {
             for e in arr {
                 guard let b = Beat(json: e["beat"]) else { others.append(e); continue }
                 var rest = e
@@ -349,12 +360,19 @@ struct ChartData: Sendable {
                 for t in times.sorted(by: { $0.beat < $1.beat }) {
                     if !f2 { out.append(0x2C) }
                     f2 = false
-                    // キーの並び: beat < bpm
-                    out.append(contentsOf: Self.timeBeatPrefix)
-                    t.beat.write(into: &out)
-                    out.append(contentsOf: Self.timeBpmPrefix)
-                    try JSONValue.writeDouble(t.bpm, into: &out)
-                    out.append(0x7D)
+                    if !t.extra.isEmpty {
+                        var td = t.extra
+                        td["beat"] = t.beat.jsonValue
+                        td["bpm"] = .double(t.bpm)
+                        try JSONValue.writeObject(td, into: &out)
+                    } else {
+                        // キーの並び: beat < bpm
+                        out.append(contentsOf: Self.timeBeatPrefix)
+                        t.beat.write(into: &out)
+                        out.append(contentsOf: Self.timeBpmPrefix)
+                        try JSONValue.writeDouble(t.bpm, into: &out)
+                        out.append(0x7D)
+                    }
                 }
                 out.append(0x5D)
             case "note":

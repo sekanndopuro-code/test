@@ -213,9 +213,6 @@ jobs:
             ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
             COMPILER_INDEX_STORE_ENABLE=NO \
             DEBUG_INFORMATION_FORMAT=dwarf \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY="" \
             2>&1 | tee build-sim.log; then
             echo "=== error の行 (シミュレータ版) ==="
             grep -n "error:" build-sim.log | head -40 || true

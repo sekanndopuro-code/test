@@ -265,6 +265,7 @@ enum AudioVisualDSP {
             }
         }
 
+        if job?.isCancelled == true { return nil }
         var levels: [WaveformLevel] = [WaveformLevel(rate: baseRate, peaks: base)]
         var prev = base
         var prevRate = baseRate
@@ -458,6 +459,7 @@ enum AudioVisualDSP {
                 rg.withUnsafeMutableBytes { rawBuf in
                     guard let px = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
                     for r in 0..<rows {
+                        if (r & 0xF) == 0, job.isCancelled { return }
                         let centerBr = r + medHalf
                         let dst = (rows - 1 - r) * width * 2
                         for x in 0..<width {
@@ -663,6 +665,7 @@ enum AudioVisualDSP {
             rg.withUnsafeMutableBytes { rawBuf in
                 guard let px = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
                 for r in 0..<rows {
+                    if (r & 0xF) == 0, job.isCancelled { return }
                     let hr = r + onsetLookback
                     // 移動窓内のピーク dB
                     let lo = max(0, hr - agcHalf)

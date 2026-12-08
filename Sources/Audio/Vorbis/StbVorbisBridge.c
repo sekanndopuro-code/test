@@ -63,8 +63,13 @@ int msd_vorbis_decode(const unsigned char *data, int length,
             result = -2;
             break;
         }
+        if (c < 1 || (stereo && c < 2)) {
+            result = -1;
+            break;
+        }
         if (n + (size_t)k > cap) {
             size_t ncap = cap + cap / 2 + (size_t)k;
+            if (ncap > (size_t)maxFrames) ncap = (size_t)maxFrames;
             float *nl = (float *)realloc(L, ncap * sizeof(float));
             if (!nl) { result = -3; break; }
             L = nl;
@@ -78,6 +83,10 @@ int msd_vorbis_decode(const unsigned char *data, int length,
         memcpy(L + n, outs[0], (size_t)k * sizeof(float));
         if (stereo) memcpy(R + n, outs[1], (size_t)k * sizeof(float));   // 3ch 以上は、最初の 2ch だけ使う
         n += (size_t)k;
+    }
+    int verr = stb_vorbis_get_error(v);
+    if (result == 0 && verr != VORBIS__no_error && verr != VORBIS_need_more_data) {
+        result = (verr == VORBIS_outofmem) ? -3 : -1;
     }
     stb_vorbis_close(v);
 

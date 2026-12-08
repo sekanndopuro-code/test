@@ -41,6 +41,10 @@ private extension Data {
 
 /// DEFLATE / 無圧縮 (stored) 対応の最小 ZIP ライタ。mcz (=zip) の書き出し用。
 /// 譜面 JSON などは Apple の Compression (raw deflate) で圧縮し、圧縮しても小さくならないデータ (ogg/png/jpg 等) は自動で無圧縮にする。
+enum ZipWriteError: Error {
+    case limitExceeded
+}
+
 struct ZipWriter {
     private var body = Data()
     private var central = Data()
@@ -49,12 +53,16 @@ struct ZipWriter {
     init() {}
 
     mutating func add(name: String, data: Data, compress: Bool = true) {
+        try? addChecked(name: name, data: data, compress: compress)
+    }
+
+    mutating func addChecked(name: String, data: Data, compress: Bool = true) throws {
         let nameData = Data(name.utf8)
         guard nameData.count <= Int(UInt16.max),
               data.count <= Int(UInt32.max),
               body.count <= Int(UInt32.max),
               count < Int(UInt16.max) else {
-            return
+            throw ZipWriteError.limitExceeded
         }
 
         let crc = CRC32.checksum(data)
@@ -67,6 +75,12 @@ struct ZipWriter {
         } else {
             payload = data
             method = 0      // stored
+        }
+        let entryBytes = 30 + nameData.count + payload.count
+        let cdEntryBytes = 46 + nameData.count
+        guard body.count <= Int(UInt32.max) - entryBytes,
+              central.count <= Int(UInt32.max) - cdEntryBytes else {
+            throw ZipWriteError.limitExceeded
         }
         let compressedSize = UInt32(payload.count)
         let offset = UInt32(body.count)
@@ -110,6 +124,15 @@ struct ZipWriter {
         central.append(c)
         central.append(nameData)
         count += 1
+    }
+
+    func finishChecked() throws -> Data {
+        guard body.count <= Int(UInt32.max),
+              central.count <= Int(UInt32.max),
+              count <= Int(UInt16.max) else {
+            throw ZipWriteError.limitExceeded
+        }
+        return finish()
     }
 
     func finish() -> Data {

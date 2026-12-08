@@ -225,6 +225,7 @@ final class ChartDocument {
     func dropLastUndo() {
         history.dropLast()
         undoCount = history.undoCount
+        redoCount = history.redoCount
     }
 
     @discardableResult
@@ -647,23 +648,47 @@ final class ChartDocument {
         chartTitle: String,
         outputDirectory: URL = FileManager.default.temporaryDirectory
     ) throws -> URL {
-        var zip = ZipWriter()
-        let base = (mcName as NSString).deletingPathExtension
-        let folder = base.isEmpty ? "chart" : base
-        zip.add(name: "\(folder)/\(mcName)", data: mcData)
-        if let ou = oggURL, !oggFileName.isEmpty,
-           let od = try? Data(contentsOf: ou, options: .mappedIfSafe) {
-            zip.add(name: "\(folder)/\(oggFileName)", data: od)
+        func sanitizeEntryName(_ raw: String, fallback: String) -> String {
+            let last = (raw as NSString).lastPathComponent
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if last.isEmpty || last == "." || last == ".." { return fallback }
+            return last
         }
-        if let bu = bgURL, !bgFileName.isEmpty,
-           let bd = try? Data(contentsOf: bu, options: .mappedIfSafe) {
-            zip.add(name: "\(folder)/\(bgFileName)", data: bd)
+        func readMediaData(from u: URL) throws -> Data {
+            let scoped = u.startAccessingSecurityScopedResource()
+            defer { if scoped { u.stopAccessingSecurityScopedResource() } }
+            return try Data(contentsOf: u, options: .mappedIfSafe)
+        }
+
+        var zip = ZipWriter()
+        let safeMcName = sanitizeEntryName(mcName, fallback: "chart.mc")
+        let base = (safeMcName as NSString).deletingPathExtension
+        let folder = base.isEmpty ? "chart" : base
+        var addedNames: Set<String> = []
+        try zip.addChecked(name: "\(folder)/\(safeMcName)", data: mcData, compress: true)
+        addedNames.insert(safeMcName.lowercased())
+
+        if let ou = oggURL, !oggFileName.isEmpty {
+            let safeOgg = sanitizeEntryName(oggFileName, fallback: "music.ogg")
+            if !addedNames.contains(safeOgg.lowercased()) {
+                let od = try readMediaData(from: ou)
+                try zip.addChecked(name: "\(folder)/\(safeOgg)", data: od, compress: false)
+                addedNames.insert(safeOgg.lowercased())
+            }
+        }
+        if let bu = bgURL, !bgFileName.isEmpty {
+            let safeBg = sanitizeEntryName(bgFileName, fallback: "bg.png")
+            if !addedNames.contains(safeBg.lowercased()) {
+                let bd = try readMediaData(from: bu)
+                try zip.addChecked(name: "\(folder)/\(safeBg)", data: bd, compress: false)
+                addedNames.insert(safeBg.lowercased())
+            }
         }
         let title = chartTitle.isEmpty ? folder : chartTitle
         let bad = CharacterSet(charactersIn: "/\\:*?\"<>|")
         let safe = title.components(separatedBy: bad).joined(separator: "_")
         let url = outputDirectory.appendingPathComponent("\(safe).mcz")
-        try zip.finish().write(to: url, options: .atomic)
+        try zip.finishChecked().write(to: url, options: .atomic)
         return url
     }
 }

@@ -8,6 +8,7 @@
 #include "LuaCBridgeInternal.h"
 
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -358,11 +359,8 @@ int32_t mlua_call_global(lua_State *L, const char *funcName, double deadlineCFAb
                          bool *outCalled, bool *outAborted, char *errBuf, int32_t errBufSize) {
     if (outCalled) *outCalled = false;
     if (outAborted) *outAborted = false;
-    lua_rawgeti(L, LUA_REGISTRYINDEX, LUA_RIDX_GLOBALS);
-    lua_pushstring(L, funcName);
-    lua_rawget(L, -2);
-    lua_remove(L, -2);
-    if (lua_type(L, -1) != LUA_TFUNCTION) {
+    int32_t t = mlua_getglobal_raw(L, funcName);
+    if (t != LUA_TFUNCTION) {
         lua_pop(L, 1);
         return MLUA_OK;
     }
@@ -512,6 +510,7 @@ char *mlua_tostring_copy(lua_State *L, int32_t idx, size_t *outLen) {
     const char *s = NULL;
     size_t len = 0;
     int top = lua_gettop(L);
+    char fmtBuf[96];
     switch (lua_type(L, abs)) {
         case LUA_TNIL:
         case LUA_TNONE:
@@ -522,14 +521,27 @@ char *mlua_tostring_copy(lua_State *L, int32_t idx, size_t *outLen) {
         case LUA_TSTRING:
             s = lua_tolstring(L, abs, &len);
             break;
-        case LUA_TNUMBER:
-            lua_pushvalue(L, abs);           // 元の値を書き換えないよう、コピーを文字列にする
-            s = lua_tolstring(L, -1, &len);
+        case LUA_TNUMBER: {
+            int n = 0;
+            if (lua_isinteger(L, abs)) {
+                n = snprintf(fmtBuf, sizeof(fmtBuf), "%lld", (long long)lua_tointeger(L, abs));
+            } else {
+                n = snprintf(fmtBuf, sizeof(fmtBuf), "%.14g", (double)lua_tonumber(L, abs));
+            }
+            if (n < 0) n = 0;
+            if ((size_t)n >= sizeof(fmtBuf)) n = (int)sizeof(fmtBuf) - 1;
+            s = fmtBuf;
+            len = (size_t)n;
             break;
-        default:
-            s = lua_pushfstring(L, "%s: %p", luaL_typename(L, abs), lua_topointer(L, abs));
-            len = strlen(s);
+        }
+        default: {
+            int n = snprintf(fmtBuf, sizeof(fmtBuf), "%s: %p", luaL_typename(L, abs), lua_topointer(L, abs));
+            if (n < 0) n = 0;
+            if ((size_t)n >= sizeof(fmtBuf)) n = (int)sizeof(fmtBuf) - 1;
+            s = fmtBuf;
+            len = (size_t)n;
             break;
+        }
     }
     char *copy = (char *)malloc(len + 1);
     if (copy) {
@@ -861,12 +873,28 @@ static double mlua_beat_field(lua_State *L, int tbl, const char *key, double dfl
     return v;
 }
 
+typedef struct {
+    int absIdx;
+    double m;
+    double n;
+    double d;
+} MLuaReadBeatArg;
+
+static int mlua_do_read_beat(lua_State *L) {
+    MLuaReadBeatArg *a = (MLuaReadBeatArg *)lua_touserdata(L, 1);
+    a->m = mlua_beat_field(L, a->absIdx, "beat", 0);
+    a->n = mlua_beat_field(L, a->absIdx, "numor", 0);
+    a->d = mlua_beat_field(L, a->absIdx, "denom", 1);
+    return 0;
+}
+
 bool mlua_read_beat(lua_State *L, int32_t idx, double *m, double *n, double *d) {
     if (lua_type(L, idx) != LUA_TTABLE) return false;
-    int abs = lua_absindex(L, idx);
-    if (m) *m = mlua_beat_field(L, abs, "beat", 0);
-    if (n) *n = mlua_beat_field(L, abs, "numor", 0);
-    if (d) *d = mlua_beat_field(L, abs, "denom", 1);
+    MLuaReadBeatArg a = { lua_absindex(L, idx), 0, 0, 1 };
+    if (!mlua_safe_call(L, mlua_do_read_beat, &a, 0)) return false;
+    if (m) *m = a.m;
+    if (n) *n = a.n;
+    if (d) *d = a.d;
     return true;
 }
 
