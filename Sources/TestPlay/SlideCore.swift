@@ -253,7 +253,7 @@ final class SlideChart {
     let notes: [SlideNote]          // 整列済み (§4.1)
     let carriers: [SlideCarrier]
     let baseRate: Double            // A (§9.3)
-    let hasNonMonotonePStart: Bool
+    private(set) var hasNonMonotonePStart: Bool = false
     let lengthMs: Int               // 最後のノーツの終了 ms (最大)
 
     init?(raw: SlideRawChart) {
