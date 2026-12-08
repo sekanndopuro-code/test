@@ -438,10 +438,20 @@ final class EditorState {
         document.selectedIDsProvider = { [weak self] in
             self?.tools.selectedIDs ?? []
         }
+        document.orderIDsProvider = { [weak self] in
+            self?.tools.orderIDs ?? []
+        }
         document.onChartDidChange = { [weak self] in
             guard let self = self else { return }
             let snapSel = self.isApplyingUndoRedo ? self.document.lastRestoredSelectedIDs : []
-            self.pruneSelection(preserveInStash: self.isApplyingUndoRedo, snapshotSelectedIDs: snapSel)
+            let snapOrder = self.isApplyingUndoRedo ? self.document.lastRestoredOrderIDs : []
+            let beforeIDs = self.isApplyingUndoRedo ? self.document.lastBeforeUndoRedoNoteIDs : []
+            self.pruneSelection(
+                preserveInStash: self.isApplyingUndoRedo,
+                snapshotSelectedIDs: snapSel,
+                snapshotOrderIDs: snapOrder,
+                beforeNoteIDs: beforeIDs
+            )
             self.keyDirty = true
             self.scheduleWarm()
         }
@@ -1009,7 +1019,12 @@ final class EditorState {
         document.commitChartChange()
     }
 
-    func pruneSelection(preserveInStash: Bool = false, snapshotSelectedIDs: Set<NoteID> = []) {
+    func pruneSelection(
+        preserveInStash: Bool = false,
+        snapshotSelectedIDs: Set<NoteID> = [],
+        snapshotOrderIDs: [NoteID] = [],
+        beforeNoteIDs: Set<NoteID> = []
+    ) {
         if let id = tools.modifySlideID, indexOfNote(id: id) == nil { tools.modifySlideID = nil }
         if let j = tools.modifySegIndex {
             if let i = modifySlideIndex, j < document.chart.notes[i].segs.count {} else { tools.modifySegIndex = nil }
@@ -1037,17 +1052,42 @@ final class EditorState {
             }
             tools.selectedIDs = alive
         }
-        // 削除・変換 (Slide↔Wipe)・ペースト等を Undo/Redo した結果、現在の選択が空になった場合は
-        // スナップショットに記録されていた選択ノーツ (復元後の盤面に存在するもの) を復帰させる
-        if preserveInStash && tools.selectedIDs.isEmpty && !snapshotSelectedIDs.isEmpty {
-            let restored = snapshotSelectedIDs.intersection(existingIDs())
-            if !restored.isEmpty {
-                tools.selectedIDs = restored
-                tools.stashedSelectedIDs.subtract(restored)
+        // 削除・変換 (Slide↔Wipe)・ペースト・結合プラグイン等を Undo/Redo したとき:
+        // ・現在の選択が空になった場合はスナップショットに記録されていた選択ノーツを復帰
+        // ・一部のノーツだけ残った状態（枝分かれ敷・折り返し敷など）から Undo で盤面へ戻ったノーツも再選択
+        if preserveInStash && !snapshotSelectedIDs.isEmpty {
+            let existing = existingIDs()
+            if tools.selectedIDs.isEmpty {
+                let restored = snapshotSelectedIDs.intersection(existing)
+                if !restored.isEmpty {
+                    tools.selectedIDs = restored
+                    tools.stashedSelectedIDs.subtract(restored)
+                }
+            } else {
+                let reappeared = snapshotSelectedIDs.intersection(existing).subtracting(beforeNoteIDs)
+                if !reappeared.isEmpty {
+                    tools.selectedIDs.formUnion(reappeared)
+                    tools.stashedSelectedIDs.subtract(reappeared)
+                }
             }
         }
         if !tools.orderIDs.isEmpty, let alive = aliveSubset(of: Set(tools.orderIDs)) {
             tools.orderIDs = tools.orderIDs.filter { alive.contains($0) }
+        }
+        if preserveInStash && !snapshotOrderIDs.isEmpty {
+            let existing = existingIDs()
+            let hasReappearedOrder = snapshotOrderIDs.contains { existing.contains($0) && !beforeNoteIDs.contains($0) }
+            if tools.orderIDs.isEmpty || hasReappearedOrder {
+                var merged: [NoteID] = []
+                var seen = Set<NoteID>()
+                for id in snapshotOrderIDs where existing.contains(id) {
+                    if seen.insert(id).inserted { merged.append(id) }
+                }
+                for id in tools.orderIDs where existing.contains(id) {
+                    if seen.insert(id).inserted { merged.append(id) }
+                }
+                tools.orderIDs = merged
+            }
         }
     }
 

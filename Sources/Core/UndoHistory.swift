@@ -6,6 +6,7 @@ struct ChartSnapshot {
     var times: [TimePoint]
     var effects: [EffectPoint]
     var selectedIDs: Set<NoteID> = []
+    var orderIDs: [NoteID] = []
 
     /// このスナップショットが専有しうるメモリ量の上限推定 (バイト)。
     /// Swift の Copy-on-Write により未変更の `segs` 配列は共有されるため実使用量はこれより小さいが、

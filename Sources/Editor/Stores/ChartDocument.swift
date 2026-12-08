@@ -82,8 +82,14 @@ final class ChartDocument {
     @ObservationIgnored var clampToSongLengthProvider: () -> Bool = { true }
     /// スナップショット保存時の選択ノーツ ID を問い合わせるクロージャ
     @ObservationIgnored var selectedIDsProvider: () -> Set<NoteID> = { [] }
+    /// スナップショット保存時の Order 選択ノーツ ID 列を問い合わせるクロージャ
+    @ObservationIgnored var orderIDsProvider: () -> [NoteID] = { [] }
     /// 直前の undo()/redo() で復元されたスナップショットに記録されていた選択 ID
     @ObservationIgnored private(set) var lastRestoredSelectedIDs: Set<NoteID> = []
+    /// 直前の undo()/redo() で復元されたスナップショットに記録されていた Order 選択 ID 列
+    @ObservationIgnored private(set) var lastRestoredOrderIDs: [NoteID] = []
+    /// 直前の undo()/redo() 適用直前に盤面へ存在していたノーツ ID 集合
+    @ObservationIgnored private(set) var lastBeforeUndoRedoNoteIDs: Set<NoteID> = []
     /// 譜面変更確定時に EditorState へ通知 (選択掃除・キー音ダーティ・先読み予約等)
     @ObservationIgnored var onChartDidChange: (() -> Void)?
     /// 外部変更により保存を止めたときに EditorState へ通知 (トースト表示等)
@@ -210,7 +216,8 @@ final class ChartDocument {
             notes: chart.notes,
             times: chart.times,
             effects: chart.effects,
-            selectedIDs: selectedIDsProvider()
+            selectedIDs: selectedIDsProvider(),
+            orderIDs: orderIDsProvider()
         )
     }
 
@@ -232,14 +239,18 @@ final class ChartDocument {
     func undo() -> Bool {
         let cur = makeCurrentSnapshot()
         guard let s = history.undo(current: cur, currentBytes: cur.estimatedBytes) else { return false }
+        lastBeforeUndoRedoNoteIDs = Set(chart.notes.map(\.id))
         chart.notes = s.notes
         chart.times = s.times
         chart.effects = s.effects
         lastRestoredSelectedIDs = s.selectedIDs
+        lastRestoredOrderIDs = s.orderIDs
         undoCount = history.undoCount
         redoCount = history.redoCount
         commitChartChange()
         lastRestoredSelectedIDs = []
+        lastRestoredOrderIDs = []
+        lastBeforeUndoRedoNoteIDs = []
         return true
     }
 
@@ -247,14 +258,18 @@ final class ChartDocument {
     func redo() -> Bool {
         let cur = makeCurrentSnapshot()
         guard let s = history.redo(current: cur, currentBytes: cur.estimatedBytes) else { return false }
+        lastBeforeUndoRedoNoteIDs = Set(chart.notes.map(\.id))
         chart.notes = s.notes
         chart.times = s.times
         chart.effects = s.effects
         lastRestoredSelectedIDs = s.selectedIDs
+        lastRestoredOrderIDs = s.orderIDs
         undoCount = history.undoCount
         redoCount = history.redoCount
         commitChartChange()
         lastRestoredSelectedIDs = []
+        lastRestoredOrderIDs = []
+        lastBeforeUndoRedoNoteIDs = []
         return true
     }
 

@@ -834,6 +834,48 @@ final class Milestone4Tests: XCTestCase {
         XCTAssertEqual(convState.selectedIDs, wipeIDs, "Slide→Wipe の Redo で変換後 Wipe 選択が復帰すること")
     }
 
+    func testUndoRedoRestoresPartialDeleteSelectionAndOrderIDs() {
+        let s1 = Note(beat: Beat(1, 0, 1), x: 64, w: 48, segs: [Seg(beat: Beat(1, 0, 1), x: 20)])
+        let s2 = Note(beat: Beat(2, 0, 1), x: 128, w: 48, segs: [Seg(beat: Beat(1, 0, 1), x: 20)])
+        let s3 = Note(beat: Beat(3, 0, 1), x: 192, w: 48, segs: [Seg(beat: Beat(1, 0, 1), x: -20)])
+        let state = makeEditorState(notes: [s1, s2, s3])
+        state.editing = true
+        state.tool = .note
+        state.selectedIDs = [s1.id, s2.id, s3.id]
+        state.orderIDs = [s2.id, s1.id, s3.id]
+
+        // 結合系プラグインのように s1 だけ残して s2, s3 を削除する操作を模擬
+        state.pushUndo()
+        state.chart.notes = [s1]
+        state.selectedIDs = [s1.id]
+        state.chartChanged()
+        XCTAssertEqual(state.selectedIDs, [s1.id])
+        XCTAssertEqual(state.orderIDs, [s1.id])
+
+        // Undo で s2, s3 が盤面へ戻ると、selectedIDs と orderIDs (元のタップ順) が両方復帰すること
+        state.undo()
+        XCTAssertEqual(state.selectedIDs, [s1.id, s2.id, s3.id], "部分削除の Undo で消えた側の選択も復帰すること")
+        XCTAssertEqual(state.orderIDs, [s2.id, s1.id, s3.id], "部分削除の Undo で orderIDs が元の順で復帰すること")
+
+        // Redo で再び s1 のみに絞られること
+        state.redo()
+        XCTAssertEqual(state.selectedIDs, [s1.id])
+        XCTAssertEqual(state.orderIDs, [s1.id])
+
+        // 再 Undo でも復帰すること
+        state.undo()
+        XCTAssertEqual(state.selectedIDs, [s1.id, s2.id, s3.id])
+        XCTAssertEqual(state.orderIDs, [s2.id, s1.id, s3.id])
+
+        // 一方、盤面に残っていたノーツを手動で選択解除した後に別操作を Undo しても、勝手に再選択されないこと
+        state.selectedIDs = [s1.id]
+        let extra = Note(beat: Beat(5, 0, 1), x: 100, w: 48)
+        state.addNote(extra)
+        state.selectedIDs = [s3.id]
+        state.undo()
+        XCTAssertEqual(state.selectedIDs, [s3.id], "手動で外した既存ノーツ s1 が別操作の Undo で再選択されないこと")
+    }
+
     func testAddSegmentToolInsertionAndHeadPromotion() {
         let slide = Note(
             beat: Beat(1, 0, 1),
