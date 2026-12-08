@@ -152,7 +152,7 @@ extension EditorState {
             return
         }
         let g = geo(size)
-        let moved = hypot(current.x - start.x, current.y - start.y) > tapDragThreshold
+        let moved = dragMoved || hypot(current.x - start.x, current.y - start.y) > tapDragThreshold
 
         switch tool {
         case .unselected, .lasso, .plugin:
@@ -162,10 +162,11 @@ extension EditorState {
             if ended && !moved { orderTap(at: current, g: g) }     // 「順番に選択」: タップしたスライドに番号を付ける
 
         case .note, .wipe:
-            let b = snapBeat(g.beatOf(current.y))
-            let p = snapNote(centerX: g.xOf(current.x), widthUnits: widthUnits)
             // 指を置いている間は何も描かない。指を離した時に初めてノーツが置かれる
-            if ended {
+            // tapDragThreshold 以上スワイプした場合は誤タップとみなし配置をキャンセルする
+            if ended && !moved {
+                let b = snapBeat(g.beatOf(current.y))
+                let p = snapNote(centerX: g.xOf(current.x), widthUnits: widthUnits)
                 var x = p.x
                 if tool == .note {
                     // タップは、同じ拍のタップと一部でも被るなら、1 マス空けて避けて置く。枠の中に空きを作れないときは置かない
@@ -177,24 +178,24 @@ extension EditorState {
 
         case .slide:
             // ドラッグは使わない。1点ずつ、指を離した位置に置く (指を置いている間は何も描かない)
+            // tapDragThreshold 以上スワイプした場合は配置をキャンセルする
             //   作成中でないとき: 1回目のタップ = 始点
             //   作成中のとき    : タップするたびに seg を足す (時系列の順でなくてよい)。
             //                     直前に置いた点 (終点) より前の時間 (始点より前 = beat がマイナスも) は、SETTING の「beatが時系列順でないsegを置くのを許可する」がオンのときだけ置ける。
             //                     オフのときは、終点より前の時間をタップすると「完」と同じ (seg の配置を終える)
+            guard ended && !moved else { return }
             let b = snapBeat(g.beatOf(current.y))
             if let base = slideDraftBase(), let from = slideDraftLastPoint() {
                 let p = snapNote(centerX: g.xOf(current.x), widthUnits: base.w)
                 if !allowUnorderedSeg && b < from.beat {
-                    if ended { finishSlide() }
-                } else if ended {
+                    finishSlide()
+                } else {
                     appendDraftSeg(beat: b, x: p.x)
                 }
             } else {
                 let p = snapNote(centerX: g.xOf(current.x), widthUnits: widthUnits)
-                if ended {
-                    slideDraft = SlideDraft(beat: b, x: p.x, w: p.w)
-                    showToast("始点を置きました。続けて seg をタップしてください (終わるときは「完」)")
-                }
+                slideDraft = SlideDraft(beat: b, x: p.x, w: p.w)
+                showToast("始点を置きました。続けて seg をタップしてください (終わるときは「完」)")
             }
 
         case .remove:
