@@ -283,7 +283,7 @@ struct ChartData: Sendable {
         if let arr = root["note"]?.objectsInArray {
             notes.reserveCapacity(arr.count)
             for e in arr {
-                if e["sound"] != nil {
+                if e["sound"] != nil && e["x"] == nil {
                     sounds.append(e)
                 } else if let n = Note(json: e) {
                     notes.append(n)
@@ -421,27 +421,37 @@ struct ChartData: Sendable {
         root["meta"] = .object(meta)
     }
 
+    private var primarySoundIndex: Int? {
+        soundEntries.firstIndex(where: { $0["type"]?.intValue == 1 }) ?? (soundEntries.isEmpty ? nil : 0)
+    }
+
     var soundFile: String {
-        get { soundEntries.first?["sound"]?.stringValue ?? "" }
+        get {
+            guard let idx = primarySoundIndex else { return "" }
+            return soundEntries[idx]["sound"]?.stringValue ?? ""
+        }
         set {
-            if soundEntries.isEmpty {
+            if let idx = primarySoundIndex {
+                soundEntries[idx]["sound"] = .string(newValue)
+            } else {
                 soundEntries = [["beat": .array([.int(0), .int(0), .int(1)]), "sound": .string(newValue),
                                  "vol": .int(100), "offset": .int(0), "type": .int(1)]]
-            } else {
-                soundEntries[0]["sound"] = .string(newValue)
             }
         }
     }
 
     /// 音源のオフセット(ms)。譜面時間 t の音源再生位置は t - offset/1000 (editor.html と同じ)
     var offsetMs: Int {
-        get { soundEntries.first?["offset"]?.intValue ?? 0 }
+        get {
+            guard let idx = primarySoundIndex else { return 0 }
+            return soundEntries[idx]["offset"]?.intValue ?? 0
+        }
         set {
-            if soundEntries.isEmpty {
+            if let idx = primarySoundIndex {
+                soundEntries[idx]["offset"] = .int(newValue)
+            } else {
                 soundEntries = [["beat": .array([.int(0), .int(0), .int(1)]), "sound": .string(""),
                                  "vol": .int(100), "offset": .int(newValue), "type": .int(1)]]
-            } else {
-                soundEntries[0]["offset"] = .int(newValue)
             }
         }
     }

@@ -350,6 +350,15 @@ extension EditorState {
         moveTargets = []
     }
 
+    /// 編集終了・再生開始・ツール切替時に進行中のドラッグと幅スライダーを確定・掃除する
+    func flushActiveDragAndWidth() {
+        holdCancel()
+        if dragMode == .moving { finishMove() }
+        if dragMode == .segDrag { finishSegDrag() }
+        resetDragState()
+        widthSliderEnded()
+    }
+
     /// システムジェスチャー等で LaneView の DragGesture が onEnded 無しに中断されたときの安全な後始末
     func cancelInterruptedLaneTool() {
         holdCancel()
@@ -1035,7 +1044,11 @@ extension EditorState {
                 let curB = sb + s.beat.value
                 let curX = g.px(Double(n.x + s.x))
                 let curY = g.py(curB)
-                if Self.pointInHorizontalTrapezoid(p: p, ax: prevX, ay: prevY, bx: curX, by: curY, hw: ribbonHW) {
+                if abs(curY - prevY) < 1e-3 {
+                    let minX = min(prevX, curX) - ribbonHW
+                    let maxX = max(prevX, curX) + ribbonHW
+                    if p.x >= minX && p.x <= maxX && abs(p.y - prevY) <= halfY { return true }
+                } else if Self.pointInHorizontalTrapezoid(p: p, ax: prevX, ay: prevY, bx: curX, by: curY, hw: ribbonHW) {
                     return true
                 }
                 let ddx = curX - p.x
@@ -1056,7 +1069,11 @@ extension EditorState {
         for s in segs {
             let curX = g.px(Double(n.x + s.x))
             let curY = g.py(sb + s.beat.value)
-            if Self.pointInHorizontalTrapezoid(p: p, ax: prevX, ay: prevY, bx: curX, by: curY, hw: ribbonHW) {
+            if abs(curY - prevY) < 1e-3 {
+                let minX = min(prevX, curX) - ribbonHW
+                let maxX = max(prevX, curX) + ribbonHW
+                if p.x >= minX && p.x <= maxX && abs(p.y - prevY) <= halfY { return true }
+            } else if Self.pointInHorizontalTrapezoid(p: p, ax: prevX, ay: prevY, bx: curX, by: curY, hw: ribbonHW) {
                 return true
             }
             let ddx = curX - p.x
@@ -1109,8 +1126,12 @@ extension EditorState {
     /// Time range: 始点〜終点の拍 (両端を含む) にあるノーツを選択状態にする (ノーツの先頭の拍で判定)
     func selectNotes(lo: Beat, hi: Beat) {
         var ids = Set<NoteID>()
-        for n in chart.notes where n.beat >= lo && n.beat <= hi {
-            ids.insert(n.id)
+        let allNotes = chart.notes
+        for i in notesOverlapping(lo: lo.value - 1e-9, hi: hi.value + 1e-9) {
+            let n = allNotes[i]
+            if n.beat >= lo && n.beat <= hi {
+                ids.insert(n.id)
+            }
         }
         stashedSelectedIDs.removeAll()
         selectedIDs = ids
@@ -1298,7 +1319,7 @@ extension EditorState {
     // MARK: - スライド作成 (Slide ツール。タップだけで作る)
 
     /// 作成中のスライドが、譜面に入っている位置 (最初の seg を置く前は nil)
-    private func slideDraftIndex() -> Int? {
+    func slideDraftIndex() -> Int? {
         guard let d = slideDraft else { return nil }
         return indexOfNote(id: d.noteID)
     }

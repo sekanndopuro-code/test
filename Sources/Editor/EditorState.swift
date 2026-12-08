@@ -725,6 +725,7 @@ final class EditorState {
 
     func play() {
         guard !viewport.isPlaying else { return }
+        flushActiveDragAndWidth()
         routeResyncWork?.cancel()
         routeResyncWork = nil
         resumeAfterRouteResync = false
@@ -975,10 +976,17 @@ final class EditorState {
             return
         }
         guard !pluginRunning else { return }
+        if slideDraft != nil && slideDraftIndex() == nil {
+            slideDraft = nil
+            return
+        }
         tools.modifySegIndex = nil
         isApplyingUndoRedo = true
         defer { isApplyingUndoRedo = false }
         _ = document.undo()
+        if slideDraft != nil && slideDraftIndex() == nil {
+            slideDraft = nil
+        }
     }
 
     func redo() {

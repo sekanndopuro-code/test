@@ -79,9 +79,19 @@ extension EditorState {
     /// ・スライドの無い所をタップ: 順番を全部リセットする (ほかのツールの「何も無い所をタップで選択解除」と同じ)
     func orderTap(at p: CGPoint, g: LaneGeo) {
         var hitAny = false
-        for i in chart.notes.indices.reversed() {
-            let n = chart.notes[i]
-            if !n.isSlide || !noteHit(n, at: p, g: g) { continue }
+        let allNotes = chart.notes
+        let candIndices: [Int]
+        if g.fx == nil && g.ppb.isFinite && g.ppb > 0 {
+            let b = g.beatOf(p.y)
+            let compactExtra: Double = compactLayout ? 16.0 : 0.0
+            let m = (32.0 + Double(LaneRenderer.barLift) + compactExtra + 20.0 * Double(g.noteScale - 1)) / g.ppb
+            candIndices = notesOverlapping(lo: b - m, hi: b + m)
+        } else {
+            candIndices = Array(allNotes.indices)
+        }
+        for i in candIndices.reversed() {
+            let n = allNotes[i]
+            if !n.isSlide || !noteHit(n, at: p, g: g, monotone: isNoteSegMonotone(at: i)) { continue }
             hitAny = true
             if orderIDs.contains(n.id) { continue }
             orderIDs.append(n.id)

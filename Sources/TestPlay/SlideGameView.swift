@@ -642,7 +642,11 @@ final class GameView: UIView, MTKViewDelegate {
             let note = notes[i]
             let dist = note.pStart - pNow
             // 生成条件: 時間 (開始 − 170ms) か 位置 (窓の内側)。先頭で満たさなければそこで止まる (本家と同じ)
-            if !(Double(note.startMs) <= nowMs + 170 || dist <= spawn) { break }
+            if !(Double(note.startMs) <= nowMs + 170 || dist <= spawn) {
+                if !slide.hasNonMonotonePStart { break }
+                i += 1
+                continue
+            }
             i += 1
             if note.skipped { if i - 1 == drawHead { drawHead += 1 }; continue }
             // 退場: 終了 (通常ノーツは開始) < 現在 かつ P_end < P_now − 1000

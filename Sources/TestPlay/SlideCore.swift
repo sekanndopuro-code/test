@@ -253,6 +253,7 @@ final class SlideChart {
     let notes: [SlideNote]          // 整列済み (§4.1)
     let carriers: [SlideCarrier]
     let baseRate: Double            // A (§9.3)
+    let hasNonMonotonePStart: Bool
     let lengthMs: Int               // 最後のノーツの終了 ms (最大)
 
     init?(raw: SlideRawChart) {
@@ -442,8 +443,12 @@ final class SlideChart {
 
         // ---- ノーツの P_start / P_end / seg 点ごとの P (§9.5) ----
         let basePlaneScale = 1080.0 / 632.5
+        var nonMonoPStart = false
+        var prevPStart = -Double.infinity
         for n in notes {
             n.pStart = pStatic(n.startMs)
+            if n.pStart < prevPStart - 1e-6 { nonMonoPStart = true }
+            prevPStart = n.pStart
             n.pEnd = pStatic(n.endMs)
             var prev = n.pStart
             var ps: [Double] = []
@@ -479,6 +484,7 @@ final class SlideChart {
             n.judgedSeg = judged
             n.hasDecor = decor
         }
+        hasNonMonotonePStart = nonMonoPStart
     }
 
     /// 静的な P(t) (§9.5): 開始 ms が (double)t + 1.0 以下で最大のキャリア (なければ先頭) を使う

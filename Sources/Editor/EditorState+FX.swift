@@ -44,11 +44,17 @@ extension EditorState {
 
     /// 編集モードを抜ける (右ボタン列の Back と同じ後始末)
     func leaveEdit() {
+        flushActiveDragAndWidth()
         advOpen = false
         stopInteractivePlugin()
         editing = false
         tool = .unselected
+        slideDraft = nil
         selectedIDs = []
+        orderIDs = []
+        lassoPoints = []
+        rangeStart = nil
+        rangeEnd = nil
         popup = .none
     }
 }
