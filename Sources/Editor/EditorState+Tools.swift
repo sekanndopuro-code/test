@@ -105,6 +105,7 @@ extension EditorState {
         var list: [(l: Double, r: Double)] = []
         for i in notesOverlapping(lo: v - 1e-9, hi: v + 1e-9) {
             let e = chart.notes[i]
+            if isNoteLocked(e.id) { continue }
             guard e.beat == beat, !e.isSlide, !e.isWipe else { continue }
             let h = Double(e.w) / 2
             list.append((Double(e.x) - h, Double(e.x) + h))
@@ -436,7 +437,7 @@ extension EditorState {
     /// 10pt 以上動かした時点で、移動を開始する (Undo は1回の移動につき1回分)
     private func beginMove() {
         var targets: [(index: Int, orig: Note)] = []
-        for i in chart.notes.indices where selectedIDs.contains(chart.notes[i].id) {
+        for i in chart.notes.indices where !isNoteLocked(chart.notes[i].id) && selectedIDs.contains(chart.notes[i].id) {
             targets.append((index: i, orig: chart.notes[i]))
         }
         guard let first = targets.first else {
@@ -662,7 +663,7 @@ extension EditorState {
             showToast("再生中は選択中のノーツの幅を変えられません。停止してから操作してください")
             return
         }
-        for i in chart.notes.indices where selectedIDs.contains(chart.notes[i].id) {
+        for i in chart.notes.indices where !isNoteLocked(chart.notes[i].id) && selectedIDs.contains(chart.notes[i].id) {
             widthTargets.append((index: i, orig: chart.notes[i]))
         }
     }
@@ -1195,13 +1196,17 @@ extension EditorState {
         let base = snapBeat(currentBeat())
         pushUndo()
         var pasted = Set<NoteID>()
+        pasted.reserveCapacity(clip.count)
+        var newNotes: [Note] = []
+        newNotes.reserveCapacity(clip.count)
         for n in clip {
             var m = n
             m.beat = base + n.beat
             m.id = NoteIDGen.next()          // 元のノーツと同じ id にならないように付け直す
             pasted.insert(m.id)
-            chart.notes.append(m)
+            newNotes.append(m)
         }
+        document.mutateNotesInPlace { $0.append(contentsOf: newNotes) }
         stashedSelectedIDs.removeAll()
         selectedIDs = pasted
         chartChanged()

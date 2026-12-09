@@ -102,7 +102,7 @@ enum TraceWipeConverter {
             )
         }
         let r0Base = Float(baseSlide.baseRate / baseT0.rate)
-        let baseTimeMap = TimeMap(baseChart.times)
+        let baseTimingRecs = baseSlide.timing
 
         // 4) 各管理対象ワイプの現在見かけ位置 u = P_full(tTrace) / r0Full を求め、
         //    ベース譜面上で同じ正規化見かけ位置になる時刻 tTarget >= 0 へ逆算して復元する
@@ -120,7 +120,7 @@ enum TraceWipeConverter {
             let uTarget = fullSlide.pNow(traceMs) / Double(r0Full)
 
             let targetMs = invertNormalizedPosition(uTarget, in: baseSlide, r0: Double(r0Base)) ?? max(0.0, uTarget)
-            let rawBeat = baseTimeMap.beat(atSec: targetMs / 1000.0)
+            let rawBeat = msToBeatWithTiming(targetMs, recs: baseTimingRecs)
 
             // ジャンプ量がちょうど整数拍で、復元先も元の小数部と一致するなら元の分母をそのまま維持する
             if isJumpIntegerBeats {
@@ -128,10 +128,10 @@ enum TraceWipeConverter {
                 if abs(shifted.value - rawBeat) < 1e-4 {
                     note.beat = shifted
                 } else {
-                    note.beat = snapBeat(rawBeat, timeMap: baseTimeMap)
+                    note.beat = snapBeat(rawBeat, recs: baseTimingRecs)
                 }
             } else {
-                note.beat = snapBeat(rawBeat, timeMap: baseTimeMap)
+                note.beat = snapBeat(rawBeat, recs: baseTimingRecs)
             }
             restoredNotes.append(note)
         }
@@ -194,17 +194,12 @@ enum TraceWipeConverter {
         }
 
         // 2) 戻しジャンプ (-J) の安全上限時刻を決定:
-        //    -3000ms 以下、かつ先頭 timing と既存 effect すべてより手前
-        var safeJumpBackMs = defaultJumpBackMs
-        if t0.ms <= safeJumpBackMs + 500.0 {
-            safeJumpBackMs = t0.ms - 500.0
-        }
+        //    -3000ms 以下、かつ先頭 timing と既存 effect すべてより手前（順序非依存）
+        var earliestBoundaryMs = t0.ms
         for e in baseChart.effects {
-            let ems = beatToMs(e.beat)
-            if ems <= safeJumpBackMs + 500.0 {
-                safeJumpBackMs = ems - 500.0
-            }
+            earliestBoundaryMs = min(earliestBoundaryMs, beatToMs(e.beat))
         }
+        let safeJumpBackMs = min(defaultJumpBackMs, earliestBoundaryMs - 500.0)
         let safeLatestNoteMs = min(latestTraceNoteMs, safeJumpBackMs - 500.0)
 
         // 3) 必要ジャンプ量 J (ms) を決定（先頭 timing の整数拍ぶんに切り上げ、端数を 0.001ms 単位で丸める）
@@ -220,7 +215,6 @@ enum TraceWipeConverter {
             t0.value + (ms - t0.ms) / t0.rate
         }
 
-        let baseTimeMap = TimeMap(baseChart.times)
         var convertedWipes: [Note] = []
         convertedWipes.reserveCapacity(traceWipes.count)
         var minTraceMs = Double.infinity
@@ -236,7 +230,7 @@ enum TraceWipeConverter {
             if abs(shifted.value - rawBeat) < 1e-4 {
                 wipe.beat = shifted
             } else {
-                wipe.beat = snapBeat(rawBeat, timeMap: baseTimeMap)
+                wipe.beat = snapBeat(rawBeat, recs: timingRecs)
             }
             let placedMs = beatToMs(wipe.beat)
             minTraceMs = min(minTraceMs, placedMs)
@@ -398,10 +392,39 @@ enum TraceWipeConverter {
         return search(minTimeMs: -2000.0)
     }
 
+    /// SlideChart と同じ規則で ms → Beat を計算する（t0.delay != 0 にも対応）
+    private static func msToBeatWithTiming(_ ms: Double, recs: [SlideTimingRec]) -> Double {
+        guard let first = recs.first, first.rate > 0 else { return 0 }
+        if ms <= first.ms {
+            return first.value + (ms - first.ms) / first.rate
+        }
+        var lo = 0
+        var hi = recs.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            if recs[mid].ms <= ms { lo = mid + 1 } else { hi = mid }
+        }
+        let idx = max(0, lo - 1)
+        let r = recs[idx]
+        guard r.rate > 0 else { return r.value }
+        return r.value + (ms - r.ms) / r.rate
+    }
+
     /// 誤差 0.5ms 以内なら 1/192 拍、それで足りなければ 1/1920 拍で綺麗に丸める
-    private static func snapBeat(_ rawBeat: Double, timeMap: TimeMap) -> Beat {
+    private static func snapBeat(_ rawBeat: Double, recs: [SlideTimingRec]) -> Beat {
         let b192 = Beat.nearest(rawBeat, den: 192).reduced
-        let errMs = abs(timeMap.sec(atBeat: b192.value) - timeMap.sec(atBeat: rawBeat)) * 1000.0
+        let rawMs: Double
+        if let first = recs.first {
+            // rawBeat の ms を同じ timing 配列から算出
+            var idx = 0
+            for i in recs.indices where recs[i].value <= rawBeat { idx = i }
+            let r = recs[idx]
+            rawMs = r.ms.addingProduct(r.rate, rawBeat - r.value)
+            _ = first
+        } else {
+            rawMs = 0
+        }
+        let errMs = abs(beatToMsWithTiming(b192, recs: recs) - rawMs)
         if errMs <= 0.5 { return b192 }
         return Beat.nearest(rawBeat, den: 1920).reduced
     }

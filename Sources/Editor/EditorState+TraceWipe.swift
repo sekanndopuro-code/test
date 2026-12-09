@@ -37,6 +37,13 @@ extension EditorState {
         tools.modifySlideID = nil
         tools.modifySegIndex = nil
 
+        // モード突入前に未保存の予約タイマーが残っていたら先に確定保存し、
+        // モード中に一時盤面 (editingChart) が .mc へ上書きされる競合を防ぐ
+        if document.saveState == .pending {
+            document.saveNow()
+        }
+        document.cancelScheduledSave()
+
         let entrySnapshot = document.makeSnapshot()
         let extracted = TraceWipeConverter.extractForEditing(from: document.chart)
 

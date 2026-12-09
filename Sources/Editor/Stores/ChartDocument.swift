@@ -206,6 +206,8 @@ final class ChartDocument {
 
     /// 譜面の変更を確定する (TimeMap 再構築・総尺無効化・リビジョン更新・コールバック通知・自動保存予約)
     func commitChartChange() {
+        noteIndexRevision = -1
+        memoPos = -1
         timeMap = TimeMap(chart.times)
         recomputeTotal()
         revision &+= 1
@@ -437,6 +439,7 @@ final class ChartDocument {
     }
 
     func saveInBackground() {
+        if suppressAutoSave { return }
         saveWork?.cancel()
         saveGeneration += 1
         let gen = saveGeneration

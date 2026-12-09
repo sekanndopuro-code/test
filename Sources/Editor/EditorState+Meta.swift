@@ -183,6 +183,7 @@ extension EditorState {
         var count = 0
         var first: Beat? = nil
         for n in chart.notes {
+            if isNoteLocked(n.id) { continue }
             let half = Double(n.w) / 2
             var bad = Double(n.x) - half < 0 || Double(n.x) + half > 255
             if !bad {
@@ -212,6 +213,7 @@ extension EditorState {
         mutateChart { c in
             for i in c.notes.indices {
                 let n = c.notes[i]
+                if self.isNoteLocked(n.id) { continue }
                 var relMin = 0
                 var relMax = 0
                 for s in n.segs {

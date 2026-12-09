@@ -91,7 +91,7 @@ extension EditorState {
         }
         for i in candIndices.reversed() {
             let n = allNotes[i]
-            if !n.isSlide || !noteHit(n, at: p, g: g, monotone: isNoteSegMonotone(at: i)) { continue }
+            if isNoteLocked(n.id) || !n.isSlide || !noteHit(n, at: p, g: g, monotone: isNoteSegMonotone(at: i)) { continue }
             hitAny = true
             if orderIDs.contains(n.id) { continue }
             orderIDs.append(n.id)

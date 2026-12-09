@@ -97,6 +97,8 @@ struct WorkingSnapshot {
     var orderDirty = false
     var gridLinesPending: Int? = nil
     var seekBeatPending: Double? = nil
+    /// トレースモード中に編集ロックされた既存ノーツ（プラグインから不可視・不変に保護する）
+    var preservedLockedNotes: [Note] = []
 }
 
 /// Lua の MLuaBlob (画像データの不透明ハンドル) の実体。C のメモリに 1 回だけコピーして持ち、Lua の GC (__gc) で解放される
@@ -281,15 +283,36 @@ final class PluginBridge {
             snap = nil
             return
         }
-        snap = WorkingSnapshot(chart: st.chart,
-                               selectedIDs: st.selectedIDs,
-                               orderIDs: st.orderIDs,
+        var workingChart = st.chart
+        var preservedLocked: [Note] = []
+        var selIDs = st.selectedIDs
+        var ordIDs = st.orderIDs
+        if st.traceWipeMode && !st.lockedNoteIDs.isEmpty {
+            let locked = st.lockedNoteIDs
+            var editable: [Note] = []
+            editable.reserveCapacity(workingChart.notes.count)
+            preservedLocked.reserveCapacity(locked.count)
+            for n in workingChart.notes {
+                if locked.contains(n.id) {
+                    preservedLocked.append(n)
+                } else {
+                    editable.append(n)
+                }
+            }
+            workingChart.notes = editable
+            selIDs.subtract(locked)
+            ordIDs.removeAll { locked.contains($0) }
+        }
+        snap = WorkingSnapshot(chart: workingChart,
+                               selectedIDs: selIDs,
+                               orderIDs: ordIDs,
                                currentSec: st.currentSec(),
                                currentBeatSnapped: st.snapBeat(st.currentBeat()),
                                snapDen: st.snapDen,
                                widthUnits: st.widthUnits,
                                visibleBeats: st.visibleBeats,
-                               timeMap: st.timeMap)
+                               timeMap: st.timeMap,
+                               preservedLockedNotes: preservedLocked)
         indexMap.removeAll(keepingCapacity: true)
         sortedCache = nil
         dirty = false
@@ -305,16 +328,28 @@ final class PluginBridge {
                 st.pushUndo()
                 undoPushed = true
             }
-            if let s = snap { st.chart = s.chart }
+            if let s = snap {
+                if s.preservedLockedNotes.isEmpty {
+                    st.chart = s.chart
+                } else {
+                    var merged = s.chart
+                    merged.notes = s.preservedLockedNotes + s.chart.notes
+                    st.chart = merged
+                }
+            }
             dirty = false
             chartChanged = true
         }
         if snap?.selectionDirty == true {
-            if let s = snap { st.selectedIDs = s.selectedIDs }
+            if let s = snap {
+                st.selectedIDs = st.traceWipeMode ? s.selectedIDs.subtracting(st.lockedNoteIDs) : s.selectedIDs
+            }
             snap?.selectionDirty = false
         }
         if snap?.orderDirty == true {
-            if let s = snap { st.orderIDs = s.orderIDs }
+            if let s = snap {
+                st.orderIDs = st.traceWipeMode ? s.orderIDs.filter { !st.lockedNoteIDs.contains($0) } : s.orderIDs
+            }
             snap?.orderDirty = false
         }
         if let g = snap?.gridLinesPending {

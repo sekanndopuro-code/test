@@ -1044,8 +1044,9 @@ final class EditorState {
             existingCache = e
             return e
         }
+        let locked = tools.traceWipeMode ? tools.lockedNoteIDs : []
         if preserveInStash && !tools.stashedSelectedIDs.isEmpty {
-            let restored = tools.stashedSelectedIDs.intersection(existingIDs())
+            let restored = tools.stashedSelectedIDs.intersection(existingIDs()).subtracting(locked)
             if !restored.isEmpty {
                 tools.selectedIDs.formUnion(restored)
                 tools.stashedSelectedIDs.subtract(restored)
@@ -1060,19 +1061,22 @@ final class EditorState {
             }
             tools.selectedIDs = alive
         }
+        if !locked.isEmpty && !tools.selectedIDs.isEmpty {
+            tools.selectedIDs.subtract(locked)
+        }
         // 削除・変換 (Slide↔Wipe)・ペースト・結合プラグイン等を Undo/Redo したとき:
         // ・現在の選択が空になった場合はスナップショットに記録されていた選択ノーツを復帰
         // ・一部のノーツだけ残った状態（枝分かれ敷・折り返し敷など）から Undo で盤面へ戻ったノーツも再選択
         if preserveInStash && !snapshotSelectedIDs.isEmpty {
             let existing = existingIDs()
             if tools.selectedIDs.isEmpty {
-                let restored = snapshotSelectedIDs.intersection(existing)
+                let restored = snapshotSelectedIDs.intersection(existing).subtracting(locked)
                 if !restored.isEmpty {
                     tools.selectedIDs = restored
                     tools.stashedSelectedIDs.subtract(restored)
                 }
             } else {
-                let reappeared = snapshotSelectedIDs.intersection(existing).subtracting(beforeNoteIDs)
+                let reappeared = snapshotSelectedIDs.intersection(existing).subtracting(beforeNoteIDs).subtracting(locked)
                 if !reappeared.isEmpty {
                     tools.selectedIDs.formUnion(reappeared)
                     tools.stashedSelectedIDs.subtract(reappeared)
@@ -1082,16 +1086,19 @@ final class EditorState {
         if !tools.orderIDs.isEmpty, let alive = aliveSubset(of: Set(tools.orderIDs)) {
             tools.orderIDs = tools.orderIDs.filter { alive.contains($0) }
         }
+        if !locked.isEmpty && !tools.orderIDs.isEmpty {
+            tools.orderIDs.removeAll { locked.contains($0) }
+        }
         if preserveInStash && !snapshotOrderIDs.isEmpty {
             let existing = existingIDs()
-            let hasReappearedOrder = snapshotOrderIDs.contains { existing.contains($0) && !beforeNoteIDs.contains($0) }
+            let hasReappearedOrder = snapshotOrderIDs.contains { existing.contains($0) && !beforeNoteIDs.contains($0) && !locked.contains($0) }
             if tools.orderIDs.isEmpty || hasReappearedOrder {
                 var merged: [NoteID] = []
                 var seen = Set<NoteID>()
-                for id in snapshotOrderIDs where existing.contains(id) {
+                for id in snapshotOrderIDs where existing.contains(id) && !locked.contains(id) {
                     if seen.insert(id).inserted { merged.append(id) }
                 }
-                for id in tools.orderIDs where existing.contains(id) {
+                for id in tools.orderIDs where existing.contains(id) && !locked.contains(id) {
                     if seen.insert(id).inserted { merged.append(id) }
                 }
                 tools.orderIDs = merged

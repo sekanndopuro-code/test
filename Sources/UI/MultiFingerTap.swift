@@ -80,7 +80,7 @@ struct MultiFingerTapStateMachine {
 extension EditorState {
     /// いま、2 本 / 3 本指のタップを受けつけるか
     var multiFingerTapEnabled: Bool {
-        twoFingerUndoRedo && (editing || bpmDetectMode) && sidePanel == nil && !showGridDialog && !showTestDialog && !uiAdjustMode && testLaunch == nil
+        twoFingerUndoRedo && (editing || bpmDetectMode || traceWipeMode) && sidePanel == nil && !showGridDialog && !showTestDialog && !uiAdjustMode && testLaunch == nil
     }
 
     /// 新しいタッチ (指が 0 本から 1 本になった) が始まった

@@ -146,4 +146,192 @@ final class TraceWipeTests: XCTestCase {
         XCTAssertTrue(wipe.judged)
         XCTAssertFalse(wipe.hit)
     }
+
+    // MARK: - 5. EditorState 統合テスト: 2本/3本指 Undo/Redo & セッション単位 Undo
+
+    private func makeIsolatedDefaults() -> UserDefaults {
+        let suite = "msd.tracewipe.test.\(UUID().uuidString)"
+        let ud = UserDefaults(suiteName: suite)!
+        addTeardownBlock {
+            ud.removePersistentDomain(forName: suite)
+        }
+        return ud
+    }
+
+    private func makeTempMCURL() -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: dir)
+        }
+        return dir.appendingPathComponent("test.mc")
+    }
+
+    @MainActor
+    private func makeEditorState(notes: [Note] = [], times: [TimePoint] = [TimePoint(beat: .zero, bpm: 120)]) -> EditorState {
+        let chart = makeChart(times: times, notes: notes)
+        return EditorState(
+            chart: chart,
+            mcURL: makeTempMCURL(),
+            mcName: "test.mc",
+            song: nil,
+            oggURL: nil,
+            oggFileName: "",
+            bgURL: nil,
+            bgFileName: "",
+            defaults: makeIsolatedDefaults()
+        )
+    }
+
+    @MainActor
+    func testMultiFingerUndoRedoInTraceWipeMode() {
+        let baseTap = Note(beat: Beat(4, 0, 1), x: 128, w: 64, type: nil)
+        let state = makeEditorState(notes: [baseTap])
+        state.twoFingerUndoRedo = true
+
+        state.enterTraceWipeMode()
+        XCTAssertTrue(state.traceWipeMode)
+        XCTAssertTrue(state.multiFingerTapEnabled, "トレースモード中は 2本/3本指 Undo/Redo が有効であること")
+
+        state.addNote(Note(beat: Beat(4, 0, 1), x: 64, w: 48, type: 4))
+        state.addNote(Note(beat: Beat(6, 0, 1), x: 192, w: 48, type: 4))
+        XCTAssertEqual(state.chart.notes.count, 3)
+        XCTAssertEqual(state.undoCount, 2)
+
+        // 2本指タップ = Undo
+        state.multiFingerTapped(fingers: 2)
+        XCTAssertEqual(state.chart.notes.count, 2)
+        XCTAssertEqual(state.undoCount, 1)
+        XCTAssertEqual(state.redoCount, 1)
+
+        // 3本指タップ = Redo
+        state.multiFingerTapped(fingers: 3)
+        XCTAssertEqual(state.chart.notes.count, 3)
+        XCTAssertEqual(state.undoCount, 2)
+        XCTAssertEqual(state.redoCount, 0)
+
+        // 終了後はモード全体の編集が 1 回分の Undo にまとまる
+        state.leaveTraceWipeMode()
+        XCTAssertFalse(state.traceWipeMode)
+        XCTAssertEqual(state.chart.effects.filter { $0.kind == .jump }.count, 2)
+        XCTAssertEqual(state.undoCount, 1)
+
+        state.undo()
+        XCTAssertEqual(state.chart.notes.count, 1)
+        XCTAssertTrue(state.chart.effects.isEmpty)
+    }
+
+    // MARK: - 6. Time range / Lasso 選択 → コピー → ペースト → 反転の全数維持
+
+    @MainActor
+    func testTimeRangeAndLassoCopyPasteFlipInTraceWipeMode() throws {
+        let lockedTap = Note(beat: Beat(5, 0, 1), x: 128, w: 64, type: nil)
+        let state = makeEditorState(notes: [lockedTap])
+        state.enterTraceWipeMode()
+
+        // 4 個のワイプを配置
+        let xs = [40, 60, 80, 100]
+        for (idx, x) in xs.enumerated() {
+            state.addNote(Note(beat: Beat(4 + idx, 0, 1), x: x, w: 48, type: 4))
+        }
+        XCTAssertEqual(state.chart.notes.filter { !$0.isSlide && $0.isWipe }.count, 4)
+
+        // Time range で 4〜7 拍を選択（ロック中のタップは選ばれない）
+        state.selectNotes(lo: Beat(4, 0, 1), hi: Beat(7, 0, 1))
+        XCTAssertEqual(state.selectedIDs.count, 4)
+        XCTAssertFalse(state.selectedIDs.contains(lockedTap.id))
+
+        // Copy → Paste → Flip
+        state.copySelection()
+        XCTAssertEqual(state.clip.count, 4)
+        state.setViewBeat(4.0)
+        state.paste()
+        XCTAssertEqual(state.selectedIDs.count, 4)
+        XCTAssertEqual(state.chart.notes.filter { $0.isWipe }.count, 8)
+
+        state.flipHorizontal()
+        let pastedNotes = state.chart.notes.filter { state.selectedIDs.contains($0.id) }
+        XCTAssertEqual(pastedNotes.count, 4)
+        for n in pastedNotes {
+            XCTAssertGreaterThan(n.x, 128, "反転後のペースト済みワイプはすべて右半分へ移ること")
+        }
+
+        // Lasso で 4〜7 拍の 8 個すべてを囲んで Copy → Paste
+        state.selectedIDs = []
+        state.setViewBeat(4.0)
+        let g = state.geo(CGSize(width: 400, height: 800))
+        let topY = g.py(8.0)
+        let botY = g.py(3.0)
+        let poly = [
+            CGPoint(x: 0, y: botY),
+            CGPoint(x: 400, y: botY),
+            CGPoint(x: 400, y: topY),
+            CGPoint(x: 0, y: topY)
+        ]
+        state.selectInLasso(poly, g: g)
+        XCTAssertEqual(state.selectedIDs.count, 8)
+        XCTAssertFalse(state.selectedIDs.contains(lockedTap.id))
+
+        state.copySelection()
+        state.setViewBeat(10.0)
+        state.paste()
+        XCTAssertEqual(state.selectedIDs.count, 8)
+        XCTAssertEqual(state.chart.notes.filter { $0.isWipe }.count, 16)
+
+        // 終了 → 再突入しても 16 個すべて復元される
+        state.leaveTraceWipeMode()
+        XCTAssertEqual(state.chart.notes.filter { $0.isWipe }.count, 16)
+        state.enterTraceWipeMode()
+        XCTAssertEqual(state.chart.notes.filter { !state.isNoteLocked($0.id) && $0.isWipe }.count, 16)
+        XCTAssertTrue(state.isNoteLocked(lockedTap.id))
+    }
+
+    // MARK: - 7. ロック中ノーツ保護（移動・幅・はみ出し修正・プラグイン隔離）
+
+    @MainActor
+    func testLockedNotesProtectedAcrossToolsAndPlugins() {
+        // 枠からはみ出した通常ノーツを用意
+        let lockedOverflow = Note(beat: Beat(4, 0, 1), x: 2, w: 64, type: nil)
+        let state = makeEditorState(notes: [lockedOverflow])
+        state.enterTraceWipeMode()
+        XCTAssertTrue(state.isNoteLocked(lockedOverflow.id))
+
+        // はみ出し検出・修正がロックノーツを触らないこと
+        XCTAssertEqual(state.overflowNotes().count, 0)
+        state.fixOverflowNotes()
+        XCTAssertEqual(state.chart.notes.first(where: { $0.id == lockedOverflow.id })?.x, 2)
+
+        // 誤って selectedIDs に混入しても widthSlider / removeSelected がロックノーツを触らないこと
+        state.selectedIDs = [lockedOverflow.id]
+        state.widthSliderBegan()
+        XCTAssertTrue(state.widthTargets.isEmpty)
+        state.removeSelected()
+        XCTAssertEqual(state.chart.notes.count, 1)
+
+        // PluginBridge スナップショットがロックノーツを隔離・保護すること
+        let bridge = PluginBridge(state: state)
+        bridge.captureSnapshot()
+        XCTAssertEqual(bridge.snap?.chart.notes.count, 0)
+        XCTAssertEqual(bridge.snap?.preservedLockedNotes.count, 1)
+        bridge.snap?.chart.notes.append(Note(beat: Beat(8, 0, 1), x: 128, w: 48, type: 4))
+        bridge.dirty = true
+        bridge.flushMain()
+        XCTAssertEqual(state.chart.notes.count, 2)
+        XCTAssertNotNil(state.chart.notes.first(where: { $0.id == lockedOverflow.id }))
+    }
+
+    // MARK: - 8. 先頭 timing に delay がある譜面でのラウンドトリップ
+
+    func testRoundTripWithNonZeroTimingDelay() throws {
+        let t0 = TimePoint(beat: .zero, bpm: 120, extra: ["delay": .double(350)])
+        let normal = Note(beat: Beat(8, 0, 1), x: 128, w: 64, type: nil)
+        let trace = Note(beat: Beat(6, 1, 2), x: 96, w: 48, type: 4)
+        let editing = makeChart(times: [t0], notes: [normal, trace])
+
+        let committed = TraceWipeConverter.commit(editingChart: editing, lockedNoteIDs: [normal.id])
+        let extracted = TraceWipeConverter.extractForEditing(from: committed)
+        XCTAssertEqual(extracted.restoredCount, 1)
+        let restored = try XCTUnwrap(extracted.editingChart.notes.first(where: { $0.isWipe }))
+        XCTAssertEqual(restored.beat.value, 6.5, accuracy: 1e-4)
+    }
 }

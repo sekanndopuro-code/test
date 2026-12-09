@@ -1553,7 +1553,7 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
         // MARK: - Order / プラグインスプライト / SlideModify / SlideDraft / Lasso / FX HUD
 
         private func appendOrder(into verts: inout [SolidVertex], labels: inout [LabelSpec], g: LaneGeo, ox: Float, state: EditorState) {
-            guard state.editing, !state.orderIDs.isEmpty else { return }
+            guard state.editing || state.traceWipeMode, !state.orderIDs.isEmpty else { return }
             var rank: [NoteID: Int] = [:]
             for (k, id) in state.orderIDs.enumerated() { rank[id] = k }
             let lo = g.beatOf(g.H) - 0.05
