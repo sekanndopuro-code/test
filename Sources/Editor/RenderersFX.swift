@@ -20,14 +20,14 @@ extension LaneRenderer {
 
     /// 画面 (上下に margin ずつ広げた範囲) に見える表示位置に入る、拍の範囲の一覧。
     /// effect が無ければ 1 つだけ (通常の表示と同じ範囲)。scroll / jump の区間ごとに分かれる
-    static func fxRanges(_ g: LaneGeo, _ f: FXWarp, totalSec: Double, margin: CGFloat = 24) -> [FXRange] {
+    static func fxRanges(_ g: LaneGeo, _ f: FXWarp, minSec: Double = 0.0, totalSec: Double, margin: CGFloat = 24) -> [FXRange] {
         let pps = g.fxPxPerSec(f)
         guard pps.isFinite, pps > 0 else { return [] }
         // 「ノーツの縦幅」を伸ばすと、画面の外にある拍の線の棒も、上へ伸びて画面に掛かる。そのぶん余白を広げる (100% のときは 24pt のまま)
         let m = max(margin, barTopReach(scale: g.noteScale))
         let pLo = f.pNow - Double(g.H - g.playY + m) / pps
         let pHi = f.pNow + Double(g.playY + m) / pps
-        let tMin = -1.0
+        let tMin = min(-1.0, minSec - 30.0, f.nowSec - 30.0)
         let tMax = totalSec + 30            // scroll 0 の区間は、時刻の範囲が果てしなく長くなるので、曲の終わりの少し先で切る
         var out: [FXRange] = []
         for r in f.map.timeRanges(p: pLo, pHi) {

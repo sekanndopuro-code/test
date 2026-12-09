@@ -60,6 +60,7 @@ final class ChartDocument {
     @ObservationIgnored private var memoPos = -1
 
     @ObservationIgnored private var totalCache = 1.0
+    @ObservationIgnored private var minCache = 0.0
     @ObservationIgnored private var ignoredCache = 0
     @ObservationIgnored private var totalDirty = true
 
@@ -286,6 +287,11 @@ final class ChartDocument {
         return totalCache
     }
 
+    var minSec: Double {
+        if totalDirty { computeTotal() }
+        return minCache
+    }
+
     var ignoredBeatCount: Int {
         if totalDirty { computeTotal() }
         return ignoredCache
@@ -306,11 +312,13 @@ final class ChartDocument {
         let audioSec = songDuration + Double(chart.offsetMs) / 1000.0
         let limitSec = audioSec > 1 ? audioSec + 60.0 : 3.0 * 3600.0
         let limitBeat = clamp ? timeMap.beat(atSec: limitSec) : Double.infinity
+        var first = 0.0
         var last = 0.0
         var ignored = 0
         for n in chart.notes {
             let s = n.beat.value
             if s.isFinite && abs(s) <= limitBeat {
+                if s < first { first = s }
                 if s > last { last = s }
             } else {
                 ignored += 1
@@ -319,15 +327,23 @@ final class ChartDocument {
             for g in n.segs {
                 let b = s + g.beat.value
                 if b.isFinite && abs(b) <= limitBeat {
+                    if b < first { first = b }
                     if b > last { last = b }
                 } else {
                     ignored += 1
                 }
             }
         }
+        for e in chart.effects {
+            let b = e.beat.value
+            if b.isFinite && abs(b) <= limitBeat && b < first {
+                first = b
+            }
+        }
         ignoredCache = ignored
         let noteSec = timeMap.sec(atBeat: last) + 2.0
         totalCache = max(audioSec, noteSec, 1.0)
+        minCache = min(0.0, timeMap.sec(atBeat: first))
     }
 
     func seekDensityRatios() -> [Double] {

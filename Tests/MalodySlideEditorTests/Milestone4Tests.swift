@@ -1021,3 +1021,111 @@ final class Milestone4Tests: XCTestCase {
         XCTAssertEqual(state.chart.notes[0].segs.count, 2)
     }
 }
+
+
+// MARK: - Negative Beat Editing & FX Range Tests
+
+final class NegativeBeatEditingTests: XCTestCase {
+
+    private func makeTempMCURL() -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("msd-negbeat-tests-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = dir.appendingPathComponent("test.mc")
+        try? Data("{}".utf8).write(to: url)
+        addTeardownBlock {
+            try? FileManager.default.removeItem(at: dir)
+        }
+        return url
+    }
+
+    private func makeIsolatedDefaults() -> UserDefaults {
+        let suite = "msd.negbeat.test.\(UUID().uuidString)"
+        let ud = UserDefaults(suiteName: suite)!
+        addTeardownBlock {
+            ud.removePersistentDomain(forName: suite)
+        }
+        return ud
+    }
+
+    private func makeEditorState(notes: [Note] = [], effects: [EffectPoint] = [], bpm: Double = 120) -> EditorState {
+        let chart = ChartData(
+            root: [:],
+            times: [TimePoint(beat: Beat(0, 0, 1), bpm: bpm)],
+            notes: notes,
+            soundEntries: [],
+            effects: effects
+        )
+        return EditorState(
+            chart: chart,
+            mcURL: makeTempMCURL(),
+            mcName: "test.mc",
+            song: nil,
+            oggURL: nil,
+            oggFileName: "",
+            bgURL: nil,
+            bgFileName: "",
+            defaults: makeIsolatedDefaults()
+        )
+    }
+
+    func testClampOnBlocksNegativeBeatPlacementAndSnap() {
+        let state = makeEditorState()
+        state.clampToSongLength = true
+        state.snapDen = 4
+
+        XCTAssertEqual(state.snapBeat(-1.25), Beat.zero)
+
+        state.addNote(Note(beat: Beat(-2, 3, 4), x: 128, w: 48))
+        XCTAssertTrue(state.chart.notes.isEmpty)
+    }
+
+    func testClampOffAllowsNegativeBeatNoteEffectPasteAndKeepsBPMNonNegative() {
+        let state = makeEditorState()
+        state.clampToSongLength = false
+        state.snapDen = 4
+
+        // snapBeat allows negative beats normalized as [negativeInt, nonNegativeNum, den]
+        let snapped = state.snapBeat(-1.25)
+        XCTAssertEqual(snapped, Beat(-2, 3, 4))
+        XCTAssertEqual(snapped.json, [-2, 3, 4])
+
+        // addNote accepts negative beat when clamp is off
+        state.addNote(Note(beat: snapped, x: 128, w: 48))
+        XCTAssertEqual(state.chart.notes.count, 1)
+        XCTAssertEqual(state.chart.notes[0].beat, Beat(-2, 3, 4))
+
+        // addOrReplaceEffect accepts negative beat
+        state.addOrReplaceEffect(beat: Beat(-4, 0, 1), kind: .scroll, value: 0.5)
+        XCTAssertEqual(state.chart.effects.count, 1)
+        XCTAssertEqual(state.chart.effects[0].beat, Beat(-4, 0, 1))
+
+        // BPM remains >= 0
+        state.addOrReplaceBPM(beat: Beat(-1, 0, 1), bpm: 180)
+        XCTAssertEqual(state.chart.times.count, 1)
+
+        // Paste at negative viewBeat places notes into negative beats
+        state.selectedIDs = [state.chart.notes[0].id]
+        state.copySelection()
+        state.setViewBeat(-6.0)
+        state.paste()
+        XCTAssertEqual(state.chart.notes.count, 2)
+        XCTAssertEqual(state.chart.notes[1].beat, Beat(-6, 0, 1))
+
+        // minSec reflects the earliest negative beat (BPM 120 => -6 beats = -3.0 sec)
+        XCTAssertEqual(state.minSec, -3.0, accuracy: 1e-6)
+    }
+
+    func testFXRangesCoversNegativeMinSec() {
+        let timeMap = TimeMap([TimePoint(beat: .zero, bpm: 120)]) // 0.5 sec/beat
+        let effectMap = EffectMap.make([EffectMap.Event(t: -10.0, scroll: 1.0, jumpMs: 0)])
+        let fx = FXWarp(map: effectMap, time: timeMap, nowSec: -10.0)
+        var g = LaneGeo(W: 400, H: 800, viewBeat: -20.0, ppb: 100)
+        g.showNegativeBeats = true
+        g.fx = fx
+
+        let ranges = LaneRenderer.fxRanges(g, fx, minSec: -10.0, totalSec: 60.0)
+        XCTAssertFalse(ranges.isEmpty)
+        XCTAssertTrue(ranges.contains { $0.lo <= -20.0 && $0.hi >= -20.0 })
+    }
+}

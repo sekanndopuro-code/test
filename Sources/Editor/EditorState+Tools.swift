@@ -7,7 +7,7 @@ extension EditorState {
     // MARK: - スナップ
 
     func snapBeat(_ v: Double) -> Beat {
-        Beat.nearest(max(0, v), den: snapDen)
+        Beat.nearest(clampToSongLength ? max(0, v) : v, den: snapDen)
     }
 
     /// 中心x(0...255)と幅から、保存用の (x, w) を決める。
@@ -503,8 +503,8 @@ extension EditorState {
             // オフ (初期値): 指の移動量を 1/n 拍の整数倍に丸めるだけ (固定変位)。もともとの LFB からのズレは保たれる
             delta = Beat.nearest(rawBeats, den: snapDen)
         }
-        if !(moveMinBeat < Beat.zero) && (moveMinBeat + delta) < Beat.zero {
-            delta = Beat.zero - moveMinBeat                           // 0拍より前へは行かせない
+        if clampToSongLength && !(moveMinBeat < Beat.zero) && (moveMinBeat + delta) < Beat.zero {
+            delta = Beat.zero - moveMinBeat                           // 制限オン時は 0拍より前へは行かせない
         }
 
         let rawX = g.xOf(current.x) - g.xOf(start.x)
@@ -946,7 +946,8 @@ extension EditorState {
     // MARK: - 追加 / 削除
 
     func addNote(_ n: Note) {
-        if n.beat.value < 0 { return }
+        guard n.beat.value.isFinite else { return }
+        if clampToSongLength && n.beat.value < 0 { return }
         // 同じ位置・同じ幅・同じ種類のタップがもうあれば置かない。全ノーツを調べず、同じ拍にあるものだけを調べる
         // (スライドは対象外。タップ / ウィップは、始点の拍だけの範囲を持つので、同じ拍で探すと見つかる)
         if n.segs.isEmpty {

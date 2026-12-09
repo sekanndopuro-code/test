@@ -393,8 +393,8 @@ private struct BPMWindowContent: View {
     init(state: EditorState, compact: Bool) {
         self.state = state
         self.compact = compact
-        // 開いた最初のフレームから値が入っているように、onAppear ではなくここで決める
-        self._beatText = State(initialValue: state.snapBeat(state.currentBeat()).label)
+        // 開いた最初のフレームから値が入っているように、onAppear ではなくここで決める (BPM は 0 拍以上)
+        self._beatText = State(initialValue: state.snapBeat(max(0, state.currentBeat())).label)
         self._selectedID = State(initialValue: state.chart.times.first?.id)
         let first = state.chart.times.first.map { String(format: "%.3f", $0.bpm) } ?? ""
         self._bpmText = State(initialValue: first)
@@ -447,7 +447,7 @@ private struct BPMWindowContent: View {
                 SideFormRow(label: "Beat") {
                     HStack(spacing: 8) {
                         SideSmallButton(title: "現在位置") {
-                            beatText = state.snapBeat(state.currentBeat()).label
+                            beatText = state.snapBeat(max(0, state.currentBeat())).label
                         }
                         SideField(text: $beatText, placeholder: "8:0/4", keyboard: .numbersAndPunctuation)
                     }
@@ -929,7 +929,7 @@ enum SettingItemID: String, CaseIterable, Identifiable {
         case .snapViewToLFB:
             return "オンのとき (初期値): レーン・左の帯・シークバーを動かすと、再生ラインの位置が、いつも分割 (1/n 拍) の線の上で止まります。線から線へ動かして、時刻表示の差を見れば、分割 1 マスが何 ms かが分かります (分割 1/1 なら 1 拍が何 ms か)。再生を止めた位置と、「この拍へ飛ぶ」操作の位置は、そのままです。オフにすると、指の動きに合わせて線の間にも止まります。"
         case .clampToSongLength:
-            return "オンのとき (初期値): 音源があるときは「曲の長さ + 60 秒」(音源がないときは 3 時間) より遠い点 (絶対値。マイナス側も) と有限でない値は、曲の長さの計算から除きます。再生ラインは 0 〜 曲の終わりの間だけを動き、シークバーのノーツ密度も 0 〜 曲の長さの外のノーツは数えません。オフにすると、遠い点も曲の長さに含め (nan / inf だけは除きます)、再生ラインは 0 拍より前 (マイナスの拍) にも、曲の終わりより先にも動かせます。マイナスの位置では、分割線・拍の番号・時刻に「-」が出ます。シークバーの密度は、範囲の外のノーツを両端の棒に寄せて数えます。譜面のデータは、どちらでも書き換えません。ノーツの配置は、オフでも 0 拍より前にはできません。"
+            return "オンのとき (初期値): 音源があるときは「曲の長さ + 60 秒」(音源がないときは 3 時間) より遠い点 (絶対値。マイナス側も) と有限でない値は、曲の長さの計算から除きます。再生ラインは 0 〜 曲の終わりの間だけを動き、シークバーのノーツ密度も 0 〜 曲の長さの外のノーツは数えません。オフにすると、遠い点も曲の長さに含め (nan / inf だけは除きます)、再生ラインは 0 拍より前 (マイナスの拍) にも、曲の終わりより先にも動かせます。マイナスの位置では、分割線・拍の番号・時刻に「-」が出ます。シークバーの密度は、範囲の外のノーツを両端の棒に寄せて数えます。マイナスの拍へのノーツ配置・移動・貼り付けや再生、Effect の現在位置取得もできます (BPM の追加のみ 0 拍以上)。譜面のデータは、設定を切り替えても書き換えません。"
         case .touchEffect:
             return "オンにすると、画面に触れた所に白い輪が広がって消え、触れている間は赤い半透明の丸が指についてきます (テストプレイと同じ見た目)。レーン・左の帯・シークバー・右のボタンなど、エディタのどこを触っても出ます。操作の邪魔はしません。テストプレイ中は、これまでどおりテストプレイ側の表示です。"
         case .spectrogram:

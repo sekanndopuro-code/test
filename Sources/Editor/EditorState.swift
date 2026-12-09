@@ -215,6 +215,7 @@ final class EditorState {
     var chart: ChartData { get { document.chart } set { document.chart = newValue } }
     var timeMap: TimeMap { document.timeMap }
     var totalSec: Double { document.totalSec }
+    var minSec: Double { document.minSec }
     var ignoredBeatCount: Int { document.ignoredBeatCount }
     var maxBeat: Double { document.maxBeat }
     var undoCount: Int { bpmDetect.active ? bpmDetect.undoCount : document.undoCount }
@@ -740,7 +741,10 @@ final class EditorState {
         routeResyncWork = nil
         resumeAfterRouteResync = false
         overlay.popup = .none
-        let sec = bpmDetect.active ? max(0, bpmDetect.viewSec) : max(0, timeMap.sec(atBeat: viewport.viewBeat))
+        let rawSec = timeMap.sec(atBeat: viewport.viewBeat)
+        let sec = bpmDetect.active
+            ? max(0, bpmDetect.viewSec)
+            : (settings.clampToSongLength ? max(0, rawSec) : rawSec)
         let rate = viewport.playSpeed
         let lead = Self.playLead
         let offSec = Double(document.chart.offsetMs) / 1000.0
@@ -898,7 +902,8 @@ final class EditorState {
                 skipBeforeMs = nil
             } else {
                 // この位置からテストする: エディタの現在位置から開始し、それより前の過去ノーツをスキップ (途中スライドは残す)
-                let cur = max(0.0, timeMap.sec(atBeat: viewport.viewBeat))
+                let rawCur = timeMap.sec(atBeat: viewport.viewBeat)
+                let cur = settings.clampToSongLength ? max(0.0, rawCur) : rawCur
                 startSec = cur
                 skipBeforeMs = slideTrunc(cur * 1000.0)
             }
@@ -1305,7 +1310,8 @@ final class EditorState {
         let w = DispatchWorkItem { [weak self] in
             guard let self = self, !self.viewport.isPlaying, self.overlay.testLaunch == nil else { return }
             if self.keyDirty { self.rebuildKeyTimes() }
-            let sec = max(0, self.timeMap.sec(atBeat: self.viewport.viewBeat))
+            let rawSec = self.timeMap.sec(atBeat: self.viewport.viewBeat)
+            let sec = self.settings.clampToSongLength ? max(0, rawSec) : rawSec
             let offSec = Double(self.document.chart.offsetMs) / 1000.0
             self.engineAudio?.setStretchSize(self.settings.sharpStretch ? 512 : 1024)
             self.engineAudio?.setRate(rate)

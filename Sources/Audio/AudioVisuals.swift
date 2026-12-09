@@ -309,7 +309,7 @@ extension LaneRenderer {
             return segs
         }
 
-        let ranges = fxRanges(g, f, totalSec: state.totalSec, margin: 4)
+        let ranges = fxRanges(g, f, minSec: state.minSec, totalSec: state.totalSec, margin: 4)
         if ranges.isEmpty { return [] }
         let pps = g.fxPxPerSec(f)
         let playY = Double(g.playY)

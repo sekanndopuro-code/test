@@ -666,7 +666,7 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
             }
 
             // 3) 縦グリッド線 + 4) 横拍分割線 + 5) BPM + 6) Effect + 7) Time range
-            let fxRangesList: [FXRange] = (!g.bpmDetectMode ? g.fx.map { LaneRenderer.fxRanges(g, $0, totalSec: st.totalSec) } : nil) ?? []
+            let fxRangesList: [FXRange] = (!g.bpmDetectMode ? g.fx.map { LaneRenderer.fxRanges(g, $0, minSec: st.minSec, totalSec: st.totalSec) } : nil) ?? []
             appendVLines(into: &bgSolidVerts, g: g, ox: ox, lines: st.gridLines)
             if g.bpmDetectMode {
                 appendBPMDetectOverlays(into: &bgSolidVerts, labels: &labels, g: g, ox: ox, state: st)
