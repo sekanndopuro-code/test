@@ -406,6 +406,8 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
                 _ = doc.revision
                 _ = doc.chart.notesRevision
                 _ = t.editing
+                _ = t.traceWipeMode
+                _ = t.lockedNoteIDs
                 _ = t.tool
                 _ = t.selectedIDs
                 _ = t.orderIDs
@@ -802,7 +804,8 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
                 notes: state.chart.notes,
                 notesRevision: state.chart.notesRevision,
                 selectedIDs: state.selectedIDs,
-                isDragging: isDragging
+                isDragging: isDragging,
+                lockedIDs: state.traceWipeMode ? state.lockedNoteIDs : []
             )
 
             let loBeat = g.beatOf(g.H) - 0.1
@@ -985,7 +988,7 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
                         x0: px - r, y0: py - r,
                         x1: px + r, y1: py + r,
                         u0: 0, v0: 0, u1: 1, v1: 1,
-                        tint: .white
+                        tint: d.dimmed ? RGBA8(r: 255, g: 255, b: 255, a: 72) : .white
                     )
                 }
             }
@@ -1130,7 +1133,8 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
                 if bars >= fxMaxBars { break }
                 let n = notes[i]
                 let t = fx.time.sec(atBeat: n.beat.value)
-                if t < keep - 1e-4 { continue }
+                let isTraceWipe = n.isWipe && t < -2.17
+                if !isTraceWipe && t < keep - 1e-4 { continue }
                 let yMid = LaneRenderer.barCenterY(lineY: yOf(fx.map.p(t)), isWipe: n.isWipe, scale: sc)
                 if yMid < -24 || yMid > g.H + 24 { continue }
                 let inst = NoteInstance(xNorm: Float(n.x), wNorm: Float(n.w), beatInt: 0, beatFrac: Float(yMid), flags: 2)
@@ -1617,7 +1621,7 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
             state: EditorState,
             ortho: inout MatrixUniform
         ) {
-            guard state.editing, !state.pluginSprites.isEmpty else { return }
+            guard state.editing || state.traceWipeMode, !state.pluginSprites.isEmpty else { return }
             enc.setRenderPipelineState(ctx.texturedPremulPipeline)
             enc.setVertexBytes(&ortho, length: MemoryLayout<MatrixUniform>.stride, index: 1)
             enc.setFragmentSamplerState(ctx.linearSampler, index: 0)

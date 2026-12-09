@@ -122,7 +122,7 @@ struct LaneView: View {
                 // EDIT を開いている間は、どのツール (未選択 / LASSO / Remove なども) でも常に出す。
                 // LASSO などで選んだノーツの幅を、その場で変えられるようにするため
                 .overlay(alignment: .bottom) {
-                    if state.editing || state.bpmDetectMode {
+                    if state.editing || state.bpmDetectMode || state.traceWipeMode {
                         widthBar
                     }
                 }
@@ -852,46 +852,58 @@ struct RightPanel: View {
     }
 
     static func pitch(forHeight height: CGFloat, editing: Bool, compact: Bool = false, iconScale: CGFloat = 1,
-                      hideUndoRedo: Bool = false, edgeMargin: CGFloat? = nil) -> CGFloat {
-        let base = basePitch(forHeight: height, editing: editing, compact: compact, hideUndoRedo: hideUndoRedo, edgeMargin: edgeMargin)
+                      hideUndoRedo: Bool = false, edgeMargin: CGFloat? = nil,
+                      metaOpen: Bool = false, traceWipe: Bool = false) -> CGFloat {
+        let base = basePitch(forHeight: height, editing: editing, compact: compact, hideUndoRedo: hideUndoRedo,
+                             edgeMargin: edgeMargin, metaOpen: metaOpen, traceWipe: traceWipe)
         return base + PanelIconView.refHeight * max(0, iconScale - 1)
     }
 
-    private static func topCount(editing: Bool, hideUndoRedo: Bool) -> Int {
-        guard editing else { return 6 }
-        return hideUndoRedo ? 8 : 9
+    private static func topCount(editing: Bool, hideUndoRedo: Bool, metaOpen: Bool = false, traceWipe: Bool = false) -> Int {
+        if editing { return hideUndoRedo ? 8 : 9 }
+        if traceWipe { return hideUndoRedo ? 6 : 7 }
+        if metaOpen { return 7 }
+        return 6
     }
 
     private static func basePitch(forHeight height: CGFloat, editing: Bool, compact: Bool,
-                                  hideUndoRedo: Bool, edgeMargin: CGFloat?) -> CGFloat {
-        let count = topCount(editing: editing, hideUndoRedo: hideUndoRedo)
+                                  hideUndoRedo: Bool, edgeMargin: CGFloat?,
+                                  metaOpen: Bool = false, traceWipe: Bool = false) -> CGFloat {
+        let count = topCount(editing: editing, hideUndoRedo: hideUndoRedo, metaOpen: metaOpen, traceWipe: traceWipe)
         return min(slotPitch, (height - edgeInset(compact: compact, edgeMargin: edgeMargin) * 2) / CGFloat(count + bottomCount))
     }
 
     static func iconScaleLimit(forHeight height: CGFloat, editing: Bool, compact: Bool,
-                               hideUndoRedo: Bool = false, edgeMargin: CGFloat? = nil) -> CGFloat {
-        let count = CGFloat(topCount(editing: editing, hideUndoRedo: hideUndoRedo) + bottomCount)
+                               hideUndoRedo: Bool = false, edgeMargin: CGFloat? = nil,
+                               metaOpen: Bool = false, traceWipe: Bool = false) -> CGFloat {
+        let count = CGFloat(topCount(editing: editing, hideUndoRedo: hideUndoRedo, metaOpen: metaOpen, traceWipe: traceWipe) + bottomCount)
         let room = (height - edgeInset(compact: compact, edgeMargin: edgeMargin) * 2) / count
-        let gap = basePitch(forHeight: height, editing: editing, compact: compact, hideUndoRedo: hideUndoRedo, edgeMargin: edgeMargin) - PanelIconView.refHeight
+        let gap = basePitch(forHeight: height, editing: editing, compact: compact, hideUndoRedo: hideUndoRedo,
+                            edgeMargin: edgeMargin, metaOpen: metaOpen, traceWipe: traceWipe) - PanelIconView.refHeight
         return max(1, (room - gap) / PanelIconView.refHeight)
     }
 
     static func effectiveIconScale(requested: CGFloat, forHeight height: CGFloat, editing: Bool, compact: Bool,
-                                   hideUndoRedo: Bool = false, edgeMargin: CGFloat? = nil) -> CGFloat {
+                                   hideUndoRedo: Bool = false, edgeMargin: CGFloat? = nil,
+                                   metaOpen: Bool = false, traceWipe: Bool = false) -> CGFloat {
         max(1, min(requested, iconScaleLimit(forHeight: height, editing: editing, compact: compact,
-                                             hideUndoRedo: hideUndoRedo, edgeMargin: edgeMargin)))
+                                             hideUndoRedo: hideUndoRedo, edgeMargin: edgeMargin,
+                                             metaOpen: metaOpen, traceWipe: traceWipe)))
     }
 
     static func moreCenterY(forHeight height: CGFloat, compact: Bool = false, iconScale: CGFloat = 1,
-                            hideUndoRedo: Bool = false, edgeMargin: CGFloat? = nil, bpmDetect: Bool = false) -> CGFloat {
-        let p = pitch(forHeight: height, editing: !bpmDetect, compact: compact, iconScale: iconScale,
-                      hideUndoRedo: hideUndoRedo, edgeMargin: edgeMargin)
-        return edgeInset(compact: compact, edgeMargin: edgeMargin) + p * (bpmDetect ? 3.5 : 7.5)
+                            hideUndoRedo: Bool = false, edgeMargin: CGFloat? = nil,
+                            bpmDetect: Bool = false, traceWipe: Bool = false) -> CGFloat {
+        let p = pitch(forHeight: height, editing: !bpmDetect && !traceWipe, compact: compact, iconScale: iconScale,
+                      hideUndoRedo: hideUndoRedo, edgeMargin: edgeMargin, traceWipe: traceWipe)
+        let slot: CGFloat = bpmDetect ? 3.5 : (traceWipe ? 4.5 : 7.5)
+        return edgeInset(compact: compact, edgeMargin: edgeMargin) + p * slot
     }
 
     static func reviewCenterY(forHeight height: CGFloat, compact: Bool = false, iconScale: CGFloat = 1,
                               edgeMargin: CGFloat? = nil) -> CGFloat {
-        let p = pitch(forHeight: height, editing: false, compact: compact, iconScale: iconScale, edgeMargin: edgeMargin)
+        let p = pitch(forHeight: height, editing: false, compact: compact, iconScale: iconScale,
+                      edgeMargin: edgeMargin, metaOpen: true)
         return edgeInset(compact: compact, edgeMargin: edgeMargin) + p * 3.5
     }
 
@@ -902,13 +914,18 @@ struct RightPanel: View {
             let hideUR = state.twoFingerUndoRedo
             let iconScale = Self.effectiveIconScale(requested: Self.contentWidth(panelWidth: state.rightPanelWidth, compact: compact) / Self.width,
                                                     forHeight: proxy.size.height, editing: state.editing, compact: compact,
-                                                    hideUndoRedo: hideUR, edgeMargin: margin)
+                                                    hideUndoRedo: hideUR, edgeMargin: margin,
+                                                    metaOpen: state.metaOpen, traceWipe: state.traceWipeMode)
             let pitch = Self.pitch(forHeight: proxy.size.height, editing: state.editing, compact: compact, iconScale: iconScale,
-                                   hideUndoRedo: hideUR, edgeMargin: margin)
+                                   hideUndoRedo: hideUR, edgeMargin: margin,
+                                   metaOpen: state.metaOpen, traceWipe: state.traceWipeMode)
             VStack(spacing: 0) {
                 ZStack(alignment: .top) {
                     if state.bpmDetectMode {
                         bpmDetectButtons(pitch: pitch)
+                            .transition(.panelSwap)
+                    } else if state.traceWipeMode {
+                        traceWipeButtons(pitch: pitch)
                             .transition(.panelSwap)
                     } else if state.editing {
                         editButtons(pitch: pitch)
@@ -922,6 +939,7 @@ struct RightPanel: View {
                     }
                 }
                 .animation(.easeInOut(duration: 0.2), value: state.bpmDetectMode)
+                .animation(.easeInOut(duration: 0.2), value: state.traceWipeMode)
                 .animation(.easeInOut(duration: 0.2), value: state.editing)
                 .animation(.easeInOut(duration: 0.2), value: state.metaOpen)
                 Spacer(minLength: 0)
@@ -940,6 +958,7 @@ struct RightPanel: View {
             .overlay(alignment: .topLeading) {
                 labelColumn(pitch: pitch, compact: compact, edgeMargin: margin)
                     .animation(.easeInOut(duration: 0.2), value: state.bpmDetectMode)
+                    .animation(.easeInOut(duration: 0.2), value: state.traceWipeMode)
                     .animation(.easeInOut(duration: 0.2), value: state.editing)
                     .animation(.easeInOut(duration: 0.2), value: state.metaOpen)
             }
@@ -967,6 +986,9 @@ struct RightPanel: View {
         .onChange(of: state.bpmDetectMode) { _, active in
             restartLabelTimer(active)
         }
+        .onChange(of: state.traceWipeMode) { _, active in
+            restartLabelTimer(active)
+        }
     }
 
     private var editLabels: [String] {
@@ -975,16 +997,22 @@ struct RightPanel: View {
         return state.twoFingerUndoRedo ? labels : labels + ["Undo / Redo"]
     }
 
-    private var metaLabels: [String] { ["Back", "Information", "More", "Review", "BPM detect", "Quit"] }
+    private var metaLabels: [String] { ["Back", "Information", "More", "Review", "BPM detect", "Trace Wipe", "Quit"] }
     private var bpmDetectLabels: [String] {
         let head = ["Back", "Note", "Remove", "More"]
+        return state.twoFingerUndoRedo ? head + ["Setting"] : head + ["Undo / Redo", "Setting"]
+    }
+    private var traceWipeLabels: [String] {
+        let head = ["Back", "Wipe", "Remove", "Adv.", "More"]
         return state.twoFingerUndoRedo ? head + ["Setting"] : head + ["Undo / Redo", "Setting"]
     }
 
     @ViewBuilder
     private func labelColumn(pitch: CGFloat, compact: Bool, edgeMargin: CGFloat) -> some View {
-        if state.bpmDetectMode || state.editing || state.metaOpen {
-            let activeLabels = state.bpmDetectMode ? bpmDetectLabels : (state.editing ? editLabels : metaLabels)
+        if state.bpmDetectMode || state.traceWipeMode || state.editing || state.metaOpen {
+            let activeLabels = state.bpmDetectMode
+                ? bpmDetectLabels
+                : (state.traceWipeMode ? traceWipeLabels : (state.editing ? editLabels : metaLabels))
             VStack(alignment: .trailing, spacing: 0) {
                 ForEach(Array(activeLabels.enumerated()), id: \.offset) { entry in
                     PanelEditLabel(text: entry.element)
@@ -1064,6 +1092,10 @@ struct RightPanel: View {
                 state.enterBPMDetectMode()
             }
             .frame(height: pitch)
+            PanelButton(glyph: "◆", icon: { TraceWipeIcon(color: $0) }) {
+                state.enterTraceWipeMode()
+            }
+            .frame(height: pitch)
             PanelButton(glyph: "⏻", icon: { PowerIcon(color: $0) }) {
                 state.quitEditor()
             }
@@ -1087,6 +1119,47 @@ struct RightPanel: View {
             .frame(height: pitch)
             PanelButton(glyph: "•••",
                         active: state.popup == .more || state.bpmDetect.tool == .selectRange || state.bpmDetect.tool == .lasso,
+                        icon: { PanelIconView(kind: .more, color: $0) }) {
+                state.popup = state.popup == .more ? .none : .more
+            }
+            .frame(height: pitch)
+            if !state.twoFingerUndoRedo {
+                HStack(spacing: 0) {
+                    PanelButton(glyph: "↶", dimmed: state.undoCount == 0) { state.undo() }
+                        .disabled(state.undoCount == 0)
+                    PanelButton(glyph: "↷", dimmed: state.redoCount == 0) { state.redo() }
+                        .disabled(state.redoCount == 0)
+                }
+                .frame(height: pitch)
+            }
+            PanelButton(glyph: "⚙︎", icon: { PanelIconView(kind: .setting, color: $0) }) {
+                state.openSidePanel(.setting)
+            }
+            .frame(height: pitch)
+        }
+    }
+
+    private func traceWipeButtons(pitch: CGFloat) -> some View {
+        VStack(spacing: 0) {
+            PanelButton(glyph: "←", icon: { PanelIconView(kind: .back, color: $0) }) {
+                state.leaveTraceWipeMode()
+            }
+            .frame(height: pitch)
+            PanelButton(glyph: "◆", active: state.tool == .wipe, icon: { PanelIconView(kind: .wipe, color: $0) }) {
+                state.toggleTool(.wipe)
+            }
+            .frame(height: pitch)
+            PanelButton(glyph: "✕", active: state.tool == .remove, icon: { PanelIconView(kind: .remove, color: $0) }) {
+                state.removeButtonTapped()
+            }
+            .frame(height: pitch)
+            PanelButton(glyph: "λ", active: state.advOpen) {
+                state.popup = .none
+                withAnimation(.easeInOut(duration: 0.22)) { state.advOpen.toggle() }
+            }
+            .frame(height: pitch)
+            PanelButton(glyph: "•••",
+                        active: state.popup == .more || state.tool == .selectRange || state.tool == .lasso || state.tool.isSlideEditTool,
                         icon: { PanelIconView(kind: .more, color: $0) }) {
                 state.popup = state.popup == .more ? .none : .more
             }
@@ -1434,7 +1507,7 @@ struct EditorView: View {
     }
 
     private var advWidth: CGFloat {
-        (state.editing && state.advOpen) ? CGFloat(state.advPanelWidth) : 0
+        ((state.editing || state.traceWipeMode) && state.advOpen) ? CGFloat(state.advPanelWidth) : 0
     }
 
     @ViewBuilder
@@ -1601,22 +1674,24 @@ private struct PopupOverlay: View {
 
     private func moreMenuTop(height: CGFloat, scale: CGFloat = 1) -> CGFloat {
         let isBPM = state.bpmDetectMode
+        let isTrace = state.traceWipeMode
         let hideUR = state.twoFingerUndoRedo
         let iconScale = RightPanel.effectiveIconScale(requested: RightPanel.contentWidth(panelWidth: state.rightPanelWidth, compact: layout.isCompact) / RightPanel.width,
-                                                      forHeight: height, editing: !isBPM, compact: layout.isCompact,
-                                                      hideUndoRedo: hideUR, edgeMargin: layout.edgeMargin)
+                                                      forHeight: height, editing: !isBPM && !isTrace, compact: layout.isCompact,
+                                                      hideUndoRedo: hideUR, edgeMargin: layout.edgeMargin, traceWipe: isTrace)
         let centerY = RightPanel.moreCenterY(forHeight: height, compact: layout.isCompact, iconScale: iconScale,
-                                             hideUndoRedo: hideUR, edgeMargin: layout.edgeMargin, bpmDetect: isBPM)
+                                             hideUndoRedo: hideUR, edgeMargin: layout.edgeMargin,
+                                             bpmDetect: isBPM, traceWipe: isTrace)
         let rows = isBPM ? 4 : Self.moreRowCount
         let menuHeight = (Self.moreRowHeight * CGFloat(rows) + Self.morePad * 2) * scale
-        let top = isBPM ? (centerY - menuHeight / 2) : (centerY - Self.moreTopAboveButton)
+        let top = (isBPM || isTrace) ? (centerY - menuHeight / 2) : (centerY - Self.moreTopAboveButton)
         return max(4, min(top, height - menuHeight - 4))
     }
 
     private func reviewMenuTop(height: CGFloat, scale: CGFloat = 1) -> CGFloat {
         let iconScale = RightPanel.effectiveIconScale(requested: RightPanel.contentWidth(panelWidth: state.rightPanelWidth, compact: layout.isCompact) / RightPanel.width,
                                                       forHeight: height, editing: false, compact: layout.isCompact,
-                                                      edgeMargin: layout.edgeMargin)
+                                                      edgeMargin: layout.edgeMargin, metaOpen: true)
         let centerY = RightPanel.reviewCenterY(forHeight: height, compact: layout.isCompact, iconScale: iconScale,
                                                edgeMargin: layout.edgeMargin)
         let menuHeight = (Self.reviewRowHeight * CGFloat(Self.reviewRowCount) + Self.reviewPad * 2 + 1) * scale

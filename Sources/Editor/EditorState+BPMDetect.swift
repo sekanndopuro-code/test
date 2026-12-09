@@ -13,6 +13,7 @@ extension EditorState {
         overlay.metaOpen = false
         overlay.closeSidePanel()
         if tools.editing { leaveEdit() }
+        if tools.traceWipeMode { leaveTraceWipeMode() }
         tools.lassoPoints = []
         setFX(false)
 

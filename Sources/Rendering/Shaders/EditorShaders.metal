@@ -197,7 +197,7 @@ vertex TapOut tapInstanceVertex(
 
 fragment float4 tapInstanceFragment(TapOut in [[stage_in]]) {
     bool sel = (in.flags & 1u) != 0u;
-    float alphaMul = (in.flags & 4u) != 0u ? 0.8 : 1.0;
+    float alphaMul = (in.flags & 16u) != 0u ? 0.28 : ((in.flags & 4u) != 0u ? 0.8 : 1.0);
 
     float3 outerCol = sel ? float3(1.000, 0.660, 0.660) : float3(0.643, 0.910, 1.000);
     float3 midCol   = sel ? float3(0.620, 0.100, 0.120) : float3(0.016, 0.443, 0.635);
@@ -303,7 +303,7 @@ vertex WipeOut wipeInstanceVertex(
 
 fragment float4 wipeInstanceFragment(WipeOut in [[stage_in]]) {
     bool sel = (in.flags & 1u) != 0u;
-    float alphaMul = (in.flags & 4u) != 0u ? 0.8 : 1.0;
+    float alphaMul = (in.flags & 16u) != 0u ? 0.28 : ((in.flags & 4u) != 0u ? 0.8 : 1.0);
 
     float3 outerCol = sel ? float3(1.000, 0.360, 0.360) : float3(0.969, 0.992, 0.290);
     float3 midCol   = sel ? float3(0.580, 0.250, 0.250) : float3(0.580, 0.588, 0.290);

@@ -270,6 +270,7 @@ extension EditorState {
     func quitEditor() {
         popup = .none
         if isPlaying { pause() }
+        if traceWipeMode { leaveTraceWipeMode() }
         stopPlugin()
         stopInteractivePlugin()
         settings.flushPendingSaves()

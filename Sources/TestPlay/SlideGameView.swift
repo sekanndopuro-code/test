@@ -450,7 +450,7 @@ final class GameView: UIView, MTKViewDelegate {
         if autoKeyCursor < engine.head { autoKeyCursor = engine.head }
         while autoKeyCursor < notes.count {
             let n = notes[autoKeyCursor]
-            if n.skipped || n.judged || n.startMs < autoKeyMinStartMs {
+            if n.skipped || n.judged || n.startMs < autoKeyMinStartMs || (n.isType4 && n.startMs < -2170) {
                 autoKeyCursor += 1
                 continue
             }
@@ -460,7 +460,7 @@ final class GameView: UIView, MTKViewDelegate {
             while autoKeyCursor < notes.count {
                 let m = notes[autoKeyCursor]
                 if m.startMs != tMs { break }
-                if !m.skipped && !m.judged && m.startMs >= autoKeyMinStartMs {
+                if !m.skipped && !m.judged && m.startMs >= autoKeyMinStartMs && !(m.isType4 && m.startMs < -2170) {
                     count += 1
                 }
                 autoKeyCursor += 1

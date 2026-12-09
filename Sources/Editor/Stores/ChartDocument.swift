@@ -53,6 +53,9 @@ final class ChartDocument {
     @ObservationIgnored let oggFileName: String
     @ObservationIgnored let baseline: DiskBaseline
     @ObservationIgnored private var history = UndoHistory<ChartSnapshot>()
+    @ObservationIgnored private var savedHistoryStack: [UndoHistory<ChartSnapshot>] = []
+    /// トレースモード中など、一時的な盤面状態を .mc へ自動保存したくない間 true
+    @ObservationIgnored var suppressAutoSave: Bool = false
 
     @ObservationIgnored private var noteIndexCache = NoteIndex()
     @ObservationIgnored private var noteIndexRevision = -1
@@ -280,6 +283,32 @@ final class ChartDocument {
         redoCount = 0
     }
 
+    /// 現在の譜面・選択状態のスナップショットを返す
+    func makeSnapshot() -> ChartSnapshot {
+        makeCurrentSnapshot()
+    }
+
+    /// モード専用の独立した Undo/Redo 履歴へ一時切替する（元の履歴は退避）
+    func beginScopedHistory() {
+        savedHistoryStack.append(history)
+        history = UndoHistory<ChartSnapshot>()
+        undoCount = 0
+        redoCount = 0
+    }
+
+    /// モード専用の Undo/Redo 履歴を破棄し、元の履歴へ復帰する。
+    /// `changed == true` かつ `entrySnapshot` がある場合は、モード開始前の状態を 1 回分の Undo として積む。
+    func endScopedHistory(entrySnapshot: ChartSnapshot?, changed: Bool) {
+        if let prev = savedHistoryStack.popLast() {
+            history = prev
+        }
+        if changed, let entrySnapshot {
+            history.push(entrySnapshot, estimatedBytes: entrySnapshot.estimatedBytes)
+        }
+        undoCount = history.undoCount
+        redoCount = history.redoCount
+    }
+
     // MARK: - 曲の長さ・シークバー密度
 
     var totalSec: Double {
@@ -393,6 +422,7 @@ final class ChartDocument {
     // MARK: - 保存・外部変更検知
 
     func scheduleSave() {
+        if suppressAutoSave { return }
         saveState = .pending
         saveGeneration &+= 1
         saveWork?.cancel()

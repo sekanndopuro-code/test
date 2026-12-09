@@ -20,6 +20,13 @@ final class ChartGeometryCache {
     struct DotPoint {
         let xNorm: Float
         let beat: Double
+        let dimmed: Bool
+
+        init(xNorm: Float, beat: Double, dimmed: Bool = false) {
+            self.xNorm = xNorm
+            self.beat = beat
+            self.dimmed = dimmed
+        }
     }
 
     struct DotChunk {
@@ -41,6 +48,7 @@ final class ChartGeometryCache {
     private var cachedRevision: Int = -1
     private var cachedNoteCount: Int = -1
     private var cachedSelected: Set<NoteID> = []
+    private var cachedLocked: Set<NoteID> = []
     private var hasStaticCache: Bool = false
     /// ドラッグ中の高速パスでオーバーレイのみ更新し、静的バッファが旧座標のまま未同期であることを示すフラグ
     private var staticDirty: Bool = false
@@ -92,6 +100,7 @@ final class ChartGeometryCache {
     private static let quadsPerChunk = 256
     private static let dotsPerChunk = 256
     private static let hiddenFlag: UInt32 = 8
+    private static let dimmedFlag: UInt32 = 16
 
     init(device: MTLDevice? = MetalContext.shared?.device) {
         self.device = device
@@ -100,11 +109,12 @@ final class ChartGeometryCache {
     /// 必要時のみキャッシュを同期する。
     /// - Returns: 静的層またはオーバーレイ層のいずれかを更新した場合 true
     @discardableResult
-    func sync(notes: [Note], notesRevision: Int, selectedIDs: Set<NoteID>, isDragging: Bool = false) -> Bool {
+    func sync(notes: [Note], notesRevision: Int, selectedIDs: Set<NoteID>, isDragging: Bool = false, lockedIDs: Set<NoteID> = []) -> Bool {
+        let lockedChanged = (cachedLocked != lockedIDs)
         // ドラッグ終了後に静的層が未同期 (staticDirty == true) のままなら、必ず静的層を新座標で再構築する。
         // これを怠ると、選択解除時に静的層の旧座標がそのまま再表示 (テレポート戻り) してしまう。
-        if !isDragging && staticDirty {
-            rebuildStatic(notes: notes, notesRevision: notesRevision, selectedIDs: selectedIDs)
+        if (!isDragging && staticDirty) || lockedChanged {
+            rebuildStatic(notes: notes, notesRevision: notesRevision, selectedIDs: selectedIDs, lockedIDs: lockedIDs)
             return true
         }
 
@@ -148,7 +158,7 @@ final class ChartGeometryCache {
         }
 
         // フル再構築パス (譜面の追加・削除・Undo/Redo・ドラッグ確定など)
-        rebuildStatic(notes: notes, notesRevision: notesRevision, selectedIDs: selectedIDs)
+        rebuildStatic(notes: notes, notesRevision: notesRevision, selectedIDs: selectedIDs, lockedIDs: lockedIDs)
         return true
     }
 
@@ -167,6 +177,7 @@ final class ChartGeometryCache {
         cachedRevision = -1
         cachedNoteCount = -1
         cachedSelected.removeAll()
+        cachedLocked.removeAll()
         hasStaticCache = false
         staticDirty = false
         maskedIDs.removeAll(keepingCapacity: false)
@@ -199,10 +210,11 @@ final class ChartGeometryCache {
 
     // MARK: - 静的層フル再構築 (3 スロット容量成長型バッファ再利用)
 
-    private func rebuildStatic(notes: [Note], notesRevision: Int, selectedIDs: Set<NoteID>) {
+    private func rebuildStatic(notes: [Note], notesRevision: Int, selectedIDs: Set<NoteID>, lockedIDs: Set<NoteID>) {
         cachedRevision = notesRevision
         cachedNoteCount = notes.count
         cachedSelected = selectedIDs
+        cachedLocked = lockedIDs
         hasStaticCache = true
         staticDirty = false
         buildCount += 1
@@ -246,10 +258,15 @@ final class ChartGeometryCache {
         }
 
         let hasSel = !selectedIDs.isEmpty
+        let hasLocked = !lockedIDs.isEmpty
+        let dimmedRibbonAlpha = UInt8(round(Double(RGBA8.ribbonNormal.a) * 0.28))
+        let ribbonDimmed = RGBA8(r: RGBA8.ribbonNormal.r, g: RGBA8.ribbonNormal.g, b: RGBA8.ribbonNormal.b, a: dimmedRibbonAlpha)
         for n in notes {
             let isMasked = hasSel && selectedIDs.contains(n.id)
+            let isDimmed = hasLocked && lockedIDs.contains(n.id)
             if n.isSlide {
-                let col = isMasked ? RGBA8(r: RGBA8.ribbonNormal.r, g: RGBA8.ribbonNormal.g, b: RGBA8.ribbonNormal.b, a: 0) : RGBA8.ribbonNormal
+                let baseCol = isDimmed ? ribbonDimmed : RGBA8.ribbonNormal
+                let col = isMasked ? RGBA8(r: baseCol.r, g: baseCol.g, b: baseCol.b, a: 0) : baseCol
                 let sb = n.beat.value
                 let hwNorm = Float(n.w) * 0.5
                 var prevB = sb
@@ -257,7 +274,7 @@ final class ChartGeometryCache {
                 var prevSplit = SplitBeat.split(prevB)
 
                 let dotStart = nDots.count
-                nDots.append(DotPoint(xNorm: prevX, beat: prevB))
+                nDots.append(DotPoint(xNorm: prevX, beat: prevB, dimmed: isDimmed))
                 hiddenFlags.append(isMasked)
 
                 let vertStart = ribbonVerts.count
@@ -265,7 +282,7 @@ final class ChartGeometryCache {
                     let curB = sb + s.beat.value
                     let curX = Float(n.x + s.x)
                     let curSplit = SplitBeat.split(curB)
-                    nDots.append(DotPoint(xNorm: curX, beat: curB))
+                    nDots.append(DotPoint(xNorm: curX, beat: curB, dimmed: isDimmed))
                     hiddenFlags.append(isMasked)
 
                     if abs(curB - prevB) > 1e-12 {
@@ -307,12 +324,13 @@ final class ChartGeometryCache {
             } else {
                 let b = n.beat.value
                 let sp = SplitBeat.split(b)
+                let baseFlags: UInt32 = isDimmed ? Self.dimmedFlag : 0
                 let inst = NoteInstance(
                     xNorm: Float(n.x),
                     wNorm: Float(n.w),
                     beatInt: sp.int,
                     beatFrac: sp.frac,
-                    flags: isMasked ? Self.hiddenFlag : 0
+                    flags: isMasked ? (baseFlags | Self.hiddenFlag) : baseFlags
                 )
                 if n.isWipe {
                     wipeEntries.append((beat: b, id: n.id, inst: inst))
@@ -419,7 +437,8 @@ final class ChartGeometryCache {
         guard let slot = noteSlots[noteID] else { return }
         if let range = slot.ribbonRange, let buf = ribbonBuffer {
             let ptr = buf.contents().assumingMemoryBound(to: BeatRibbonVertex.self)
-            let alpha: UInt8 = hidden ? 0 : RGBA8.ribbonNormal.a
+            let normalAlpha: UInt8 = cachedLocked.contains(noteID) ? UInt8(round(Double(RGBA8.ribbonNormal.a) * 0.28)) : RGBA8.ribbonNormal.a
+            let alpha: UInt8 = hidden ? 0 : normalAlpha
             for i in range {
                 ptr[i].a = alpha
             }

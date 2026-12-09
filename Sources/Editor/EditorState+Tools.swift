@@ -768,7 +768,7 @@ extension EditorState {
             showToast("再生中は編集できません。停止してから操作してください")
             return false
         }
-        let ids = selectedIDs
+        let ids = selectedIDs.filter { !isNoteLocked($0) }
         let before = chart.notes.count
         if !chart.notes.contains(where: { ids.contains($0.id) }) {
             selectedIDs = []
@@ -851,6 +851,7 @@ extension EditorState {
         let allNotes = chart.notes
         for idx in candIndices {
             let n = allNotes[idx]
+            if isNoteLocked(n.id) { continue }
             // タップ / ウィップは、描かれている棒の真ん中 (「ノーツの縦幅」の倍率も反映) で判定する。スライドは始点の点の位置
             let yHead = n.isSlide
                 ? g.py(n.beat.value)
@@ -940,7 +941,7 @@ extension EditorState {
     /// (FX 表示のあいだは、見るだけなので、ツールを選んでいても false)
     var laneToolActive: Bool {
         if bpmDetect.active { return bpmDetect.tool != .unselected }
-        return editing && tool != .unselected && !fxMode
+        return (editing || traceWipeMode) && tool != .unselected && !fxMode
     }
 
     // MARK: - 追加 / 削除
@@ -954,6 +955,7 @@ extension EditorState {
             let v = n.beat.value
             for i in notesOverlapping(lo: v - 1e-9, hi: v + 1e-9) {
                 let e = chart.notes[i]
+                if isNoteLocked(e.id) { continue }
                 if e.beat == n.beat && e.x == n.x && e.w == n.w && e.type == n.type && e.segs.isEmpty { return }
             }
         }
@@ -965,7 +967,7 @@ extension EditorState {
     func hitNote(at p: CGPoint, g: LaneGeo) -> Int? {
         let ppb = g.ppb
         guard ppb.isFinite, ppb > 0 else {
-            for i in chart.notes.indices.reversed() where noteHit(chart.notes[i], at: p, g: g) { return i }
+            for i in chart.notes.indices.reversed() where !isNoteLocked(chart.notes[i].id) && noteHit(chart.notes[i], at: p, g: g) { return i }
             return nil
         }
         // 触れた高さの前後 (棒の持ち上げ・当たり判定の幅・点の半径を足した分) に掛かるノーツだけを調べる。
@@ -977,6 +979,7 @@ extension EditorState {
         let m = (32.0 + Double(LaneRenderer.barLift) + compactExtra + 20.0 * Double(g.noteScale - 1)) / ppb
         let allNotes = chart.notes
         for i in notesOverlapping(lo: b - m, hi: b + m).reversed() {
+            if isNoteLocked(allNotes[i].id) { continue }
             if noteHit(allNotes[i], at: p, g: g, monotone: isNoteSegMonotone(at: i)) {
                 return i
             }
@@ -1121,7 +1124,7 @@ extension EditorState {
     /// 選択中のノーツの添字 (譜面上の並び順)
     private func selectedIndices() -> [Int] {
         if selectedIDs.isEmpty { return [] }
-        return chart.notes.indices.filter { selectedIDs.contains(chart.notes[$0].id) }
+        return chart.notes.indices.filter { !isNoteLocked(chart.notes[$0].id) && selectedIDs.contains(chart.notes[$0].id) }
     }
 
     /// Time range: 始点〜終点の拍 (両端を含む) にあるノーツを選択状態にする (ノーツの先頭の拍で判定)
@@ -1130,6 +1133,7 @@ extension EditorState {
         let allNotes = chart.notes
         for i in notesOverlapping(lo: lo.value - 1e-9, hi: hi.value + 1e-9) {
             let n = allNotes[i]
+            if isNoteLocked(n.id) { continue }
             if n.beat >= lo && n.beat <= hi {
                 ids.insert(n.id)
             }
@@ -1141,7 +1145,7 @@ extension EditorState {
 
     /// Time range ツールを始める (始点 → 終点の順にレーンをタップ)
     func beginSelectRange() {
-        editing = true
+        if !traceWipeMode { editing = true }
         tool = .selectRange
         rangeStart = nil
         rangeEnd = nil
@@ -1428,6 +1432,7 @@ extension EditorState {
         }
         for i in candIndices.reversed() {
             let n = allNotes[i]
+            if isNoteLocked(n.id) { continue }
             if n.isSlide && n.id != modifySlideID && noteHit(n, at: p, g: g, monotone: isNoteSegMonotone(at: i)) {
                 selectModifySlide(n.id)
                 return
@@ -1482,6 +1487,7 @@ extension EditorState {
         }
         for i in candIndices.reversed() {
             let n = allNotes[i]
+            if isNoteLocked(n.id) { continue }
             if n.isSlide && n.id != excludeID && noteHit(n, at: p, g: g, monotone: isNoteSegMonotone(at: i)) {
                 return n.id
             }
@@ -1605,7 +1611,7 @@ extension EditorState {
         }
         for i in candIndices.reversed() {
             let n = allNotes[i]
-            if !n.isSlide { continue }
+            if isNoteLocked(n.id) || !n.isSlide { continue }
             let sb = n.beat.value
             let bonus: CGFloat = (n.id == modifySlideID) ? 3 : 0
             let segs = n.segs

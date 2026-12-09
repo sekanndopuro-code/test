@@ -7,6 +7,12 @@ import Observation
 final class ToolState {
     // MARK: 監視対象プロパティ
     var editing: Bool = false
+    /// トレースモード（飾りワイプ設置モード）中かどうか
+    var traceWipeMode: Bool = false
+    /// トレースモード中に編集ロックするノーツ ID 集合（半透明表示・選択不可）
+    var lockedNoteIDs: Set<NoteID> = []
+    /// トレースモード開始前のスナップショット（終了時に 1 回分の Undo として積む）
+    @ObservationIgnored var traceWipeEntrySnapshot: ChartSnapshot? = nil
     var tool: EditTool = .unselected {
         didSet { handleToolTransition(from: oldValue, to: tool) }
     }
@@ -79,6 +85,9 @@ final class ToolState {
 
     /// 譜面リロード時に選択・一時操作状態を全クリアする
     func resetForReload() {
+        traceWipeMode = false
+        lockedNoteIDs = []
+        traceWipeEntrySnapshot = nil
         selectedIDs = []
         stashedSelectedIDs = []
         multiFingerTouchActive = false

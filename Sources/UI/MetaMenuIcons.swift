@@ -144,3 +144,40 @@ struct BPMDetectIcon: View {
         .frame(width: compact ? 24 : 42, height: compact ? 22 : 36)
     }
 }
+
+/// トレースモード (Trace Wipe): 飾りワイプを表す六角バー + 軌跡の点線。他のMETAアイコンと同じ線幅・角丸で統一
+struct TraceWipeIcon: View {
+    let color: Color
+
+    var body: some View {
+        Canvas { ctx, size in
+            let cx = size.width / 2
+            let cy = size.height / 2
+
+            // 中央のワイプ六角形（塗りなし・太線）
+            var hex = Path()
+            hex.move(to: CGPoint(x: cx - 15, y: cy))
+            hex.addLine(to: CGPoint(x: cx - 9, y: cy - 6.5))
+            hex.addLine(to: CGPoint(x: cx + 9, y: cy - 6.5))
+            hex.addLine(to: CGPoint(x: cx + 15, y: cy))
+            hex.addLine(to: CGPoint(x: cx + 9, y: cy + 6.5))
+            hex.addLine(to: CGPoint(x: cx - 9, y: cy + 6.5))
+            hex.closeSubpath()
+            ctx.stroke(hex, with: .color(color), style: StrokeStyle(lineWidth: 3.4, lineCap: .round, lineJoin: .round))
+
+            // 上下にうっすら軌跡ライン（飾りワイプ＝トレースの象徴）
+            var ghostTop = Path()
+            ghostTop.move(to: CGPoint(x: cx - 9, y: cy - 13))
+            ghostTop.addLine(to: CGPoint(x: cx + 9, y: cy - 13))
+            ctx.stroke(ghostTop, with: .color(color.opacity(0.6)),
+                       style: StrokeStyle(lineWidth: 2.6, lineCap: .round, dash: [4, 4]))
+
+            var ghostBot = Path()
+            ghostBot.move(to: CGPoint(x: cx - 9, y: cy + 13))
+            ghostBot.addLine(to: CGPoint(x: cx + 9, y: cy + 13))
+            ctx.stroke(ghostBot, with: .color(color.opacity(0.6)),
+                       style: StrokeStyle(lineWidth: 2.6, lineCap: .round, dash: [4, 4]))
+        }
+        .frame(width: 42, height: 36)
+    }
+}

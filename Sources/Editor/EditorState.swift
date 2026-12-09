@@ -254,6 +254,8 @@ final class EditorState {
 
     // ToolState
     var editing: Bool { get { tools.editing } set { tools.editing = newValue } }
+    var traceWipeMode: Bool { get { tools.traceWipeMode } set { tools.traceWipeMode = newValue } }
+    var lockedNoteIDs: Set<NoteID> { get { tools.lockedNoteIDs } set { tools.lockedNoteIDs = newValue } }
     var tool: EditTool { get { tools.tool } set { tools.tool = newValue } }
     var slideDraft: SlideDraft? { get { tools.slideDraft } set { tools.slideDraft = newValue } }
     var selectedIDs: Set<NoteID> { get { tools.selectedIDs } set { tools.selectedIDs = newValue } }
@@ -420,7 +422,9 @@ final class EditorState {
                 guard let self = self else { return }
                 if self.isPlaying { self.pause() }
                 self.settings.flushPendingSaves()
-                self.document.flushForBackground()
+                if !self.tools.traceWipeMode {
+                    self.document.flushForBackground()
+                }
             },
             NotificationCenter.default.addObserver(
                 forName: UIApplication.didBecomeActiveNotification,
@@ -896,9 +900,8 @@ final class EditorState {
             let startSec: Double
             let skipBeforeMs: Int?
             if fromBeginning {
-                // 曲の最初からテストする: 全ノーツを判定対象にし、曲頭・0秒・先頭ノーツの最も早い位置から開始
-                let firstNoteSec = Double(played.slide.notes.first?.startMs ?? 0) / 1000.0
-                startSec = song != nil ? min(0.0, played.offset, firstNoteSec) : min(0.0, firstNoteSec)
+                // 曲の最初からテストする: 本家 Malody と同じく -2.0 秒から開始（マイナス側の飾りワイプで無音待ちにならないようにする）
+                startSec = song != nil ? min(-2.0, played.offset) : -2.0
                 skipBeforeMs = nil
             } else {
                 // この位置からテストする: エディタの現在位置から開始し、それより前の過去ノーツをスキップ (途中スライドは残す)
@@ -1157,6 +1160,10 @@ final class EditorState {
             return false
         }
         if viewport.isPlaying { pause() }
+        if tools.traceWipeMode {
+            document.endScopedHistory(entrySnapshot: nil, changed: false)
+            document.suppressAutoSave = false
+        }
         document.applyReloadedChart(c, rawData: data)
         if let d = document.chart.testInt("divide"), Self.divideRange.contains(d) {
             viewport.snapDen = d

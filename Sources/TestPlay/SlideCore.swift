@@ -665,7 +665,11 @@ final class SlideEngine {
                     }
                 } else if n.startMs < s {
                     n.state = 0x1
-                    n.skipped = true
+                    if n.isType4 && n.startMs < -2170 && n.pStart >= chart.pNow(Double(s)) - 1000.0 {
+                        n.skipped = false
+                    } else {
+                        n.skipped = true
+                    }
                 }
             }
         }
@@ -974,7 +978,13 @@ final class SlideEngine {
                     emit(judgeTick(n, nowI), n, now)
                 }
             } else if n.state & 1 == 0 {
-                emit(judgeHead(n, n.startMs), n, Double(n.startMs))
+                if n.isType4 && n.startMs < -2170 {
+                    // 本家 Malody と同じく -2170ms 未満の type: 4 は無判定・無音・コンボ加算なしで処理済みとする
+                    n.state |= 1
+                    n.hit = false
+                } else {
+                    emit(judgeHead(n, n.startMs), n, Double(n.startMs))
+                }
             }
         }
     }

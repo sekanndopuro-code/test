@@ -36,6 +36,7 @@ extension EditorState {
         if fxMode == on { return }
         if on {
             if editing { leaveEdit() }
+            if traceWipeMode { leaveTraceWipeMode() }
             popup = .none
             showToast("FX: scroll / jump を反映して表示します (見るだけ。編集するときは FX を切ってください)")
         }
