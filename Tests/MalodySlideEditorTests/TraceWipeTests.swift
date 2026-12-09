@@ -309,7 +309,7 @@ final class TraceWipeTests: XCTestCase {
         XCTAssertEqual(state.chart.notes.count, 1)
 
         // PluginBridge スナップショットがロックノーツを隔離・保護すること
-        let bridge = PluginBridge(state: state)
+        let bridge = PluginBridge(state: state, pluginName: "TraceWipeTest")
         bridge.captureSnapshot()
         XCTAssertEqual(bridge.snap?.chart.notes.count, 0)
         XCTAssertEqual(bridge.snap?.preservedLockedNotes.count, 1)
