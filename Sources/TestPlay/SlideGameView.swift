@@ -269,6 +269,7 @@ final class GameView: UIView, MTKViewDelegate {
         engine.onHitSound = { [weak self] note in
             guard let s = self, s.session.hitSound else { return }
             if s.session.autoPlay { return }
+            if note.isType4 && note.startMs < -2170 { return }
             if note.isType4 && s.scheduledWipeNoteSet.contains(note.index) { return }
             KeySound.shared.playNow()
         }
@@ -516,7 +517,7 @@ final class GameView: UIView, MTKViewDelegate {
         while i < notes.count {
             let n = notes[i]
             if Double(n.startMs) > horizonMs { break }
-            if !n.isType4 || n.skipped || n.judged || scheduledWipeNoteSet.contains(n.index) || Double(n.startMs) <= renderNowMs {
+            if !n.isType4 || n.startMs < -2170 || n.skipped || n.judged || scheduledWipeNoteSet.contains(n.index) || Double(n.startMs) <= renderNowMs {
                 i += 1
                 continue
             }
@@ -524,7 +525,7 @@ final class GameView: UIView, MTKViewDelegate {
             var coveredIndices: [Int] = []
             while i < notes.count && notes[i].startMs == tMs {
                 let m = notes[i]
-                if m.isType4 && !m.skipped && !m.judged && !scheduledWipeNoteSet.contains(m.index) && engine.isTouchCovering(m) {
+                if m.isType4 && m.startMs >= -2170 && !m.skipped && !m.judged && !scheduledWipeNoteSet.contains(m.index) && engine.isTouchCovering(m) {
                     coveredIndices.append(m.index)
                 }
                 i += 1

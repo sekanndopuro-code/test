@@ -1344,15 +1344,26 @@ final class EditorState {
         keyDirty = true
     }
 
-    private func rebuildKeyTimes() {
+    /// エディタ再生時に鳴らすノーツ SE の時刻と同時押し数（本体ノーツのみ対象・トレースwipeは除外）
+    func editorKeySoundEvents() -> (times: [Double], counts: [Int]) {
         var out: [Double]
         if bpmDetect.active {
             out = bpmDetectKeySoundTimes()
         } else {
+            let traceCutoffSec = TraceWipeConverter.autoJudgeCutoffMs / 1000.0
             out = []
             out.reserveCapacity(document.chart.notes.count)
             for n in document.chart.notes {
-                out.append(timeMap.sec(atBeat: n.beat.value))
+                if tools.traceWipeMode {
+                    // トレースモード中は本体ノーツ（ロック済み）の音だけを鳴らし、編集中のトレースwipe等は鳴らさない
+                    guard isNoteLocked(n.id) else { continue }
+                    out.append(timeMap.sec(atBeat: n.beat.value))
+                    continue
+                }
+                let t = timeMap.sec(atBeat: n.beat.value)
+                // 通常モードでもマイナス側に退避済みのトレースwipe（< -2.17s）は鳴らさない
+                if n.isWipe && !n.isSlide && t < traceCutoffSec { continue }
+                out.append(t)
             }
         }
         out.sort()
@@ -1368,8 +1379,13 @@ final class EditorState {
             uniq.append(t)
             counts.append(1)
         }
-        keyTimes = uniq
-        keyCounts = counts
+        return (uniq, counts)
+    }
+
+    private func rebuildKeyTimes() {
+        let events = editorKeySoundEvents()
+        keyTimes = events.times
+        keyCounts = events.counts
         keyDirty = false
     }
 

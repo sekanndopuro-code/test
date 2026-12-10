@@ -57,6 +57,7 @@ extension EditorState {
 
         tools.traceWipeMode = true
         tools.tool = .wipe
+        markKeySoundsDirty()
 
         if extracted.restoredCount > 0 {
             showToast("トレースモード: 既存の飾りワイプ \(extracted.restoredCount) 個を編集位置へ戻しました")
