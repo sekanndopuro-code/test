@@ -410,6 +410,58 @@ int32_t mlua_pcall_callback(lua_State *L, int32_t fnStackIdx, int32_t nargs, boo
     return MLUA_ERROR;
 }
 
+static int mlua_do_ref(lua_State *L) {
+    int32_t *outRef = (int32_t *)lua_touserdata(L, 1);
+    lua_pushvalue(L, 2);
+    *outRef = (int32_t)luaL_ref(L, LUA_REGISTRYINDEX);
+    return 0;
+}
+
+int32_t mlua_ref_value(lua_State *L, int32_t idx) {
+    MLuaContext *ctx = mlua_ctx(L);
+    if (ctx->oom || lua_type(L, idx) <= LUA_TNIL) return LUA_NOREF;
+    int absIdx = lua_absindex(L, idx);
+    if (!lua_checkstack(L, 4)) {
+        ctx->oom = true;
+        return LUA_NOREF;
+    }
+    int32_t ref = LUA_NOREF;
+    lua_pushcfunction(L, mlua_do_ref);
+    lua_pushlightuserdata(L, &ref);
+    lua_pushvalue(L, absIdx);
+    int st = lua_pcall(L, 2, 0, 0);
+    if (st != LUA_OK) {
+        if (st == LUA_ERRMEM) ctx->oom = true;
+        lua_pop(L, 1);
+        return LUA_NOREF;
+    }
+    return ref;
+}
+
+void mlua_unref_value(lua_State *L, int32_t ref) {
+    if (ref < 0) return;
+    luaL_unref(L, LUA_REGISTRYINDEX, (int)ref);
+}
+
+int32_t mlua_call_ref_string(lua_State *L, int32_t ref, const char *arg, size_t argLen,
+                             double deadlineCFAbsTime, bool *outAborted,
+                             char *errBuf, int32_t errBufSize) {
+    if (outAborted) *outAborted = false;
+    if (ref < 0) return MLUA_OK;
+    int t = lua_rawgeti(L, LUA_REGISTRYINDEX, (lua_Integer)ref);
+    luaL_unref(L, LUA_REGISTRYINDEX, (int)ref);
+    if (t != LUA_TFUNCTION) {
+        lua_pop(L, 1);
+        return MLUA_OK;
+    }
+    if (arg != NULL) {
+        mlua_pushlstring(L, arg, argLen);
+    } else {
+        mlua_pushnil(L);
+    }
+    return mlua_pcall_guarded(L, 1, 0, deadlineCFAbsTime, outAborted, errBuf, errBufSize);
+}
+
 // ============================================================
 // スタック操作 (longjmp しないラッパー)
 // ============================================================

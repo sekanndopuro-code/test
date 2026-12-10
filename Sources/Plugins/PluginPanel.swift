@@ -277,6 +277,10 @@ struct PluginDialogLayer: View {
                 // ShowImagePreview: 画像のプレビュー + 長さ / 分割数 / しきい値 / 反転 (PluginImagePreview.swift)
                 PluginImagePreviewCard(state: state, dialog: d)
                     .id(d.id)
+            } else if d.kind == .scrollInput {
+                // AddScroll 用: 始点scroll / 終点scroll / 個数 の3欄専用数値ダイアログ
+                PluginScrollInputCard(state: state, dialog: d, keyboard: keyboard)
+                    .id(d.id)
             } else {
                 PluginDialogCard(state: state, dialog: d, keyboard: keyboard)
                     .id(d.id)
@@ -388,6 +392,299 @@ struct PluginDialogCard: View {
     }
 }
 
+
+// MARK: - AddScroll 用 3項目専用数値ダイアログ
+
+struct PluginScrollInputCard: View {
+    let state: EditorState
+    let dialog: PluginDialog
+    let keyboard: KeyboardObserver
+
+    @State private var startText: String
+    @State private var endText: String
+    @State private var countText: String
+    @State private var errorMessage: String = ""
+
+    private let scrollPresets = ["0", "0.5", "1", "2"]
+    private let countPresets = ["2", "4", "8", "16", "32"]
+
+    init(state: EditorState, dialog: PluginDialog, keyboard: KeyboardObserver) {
+        self.state = state
+        self.dialog = dialog
+        self.keyboard = keyboard
+        let parts = Self.splitInitial(dialog.defaultText)
+        _startText = State(initialValue: parts.0)
+        _endText = State(initialValue: parts.1)
+        _countText = State(initialValue: parts.2)
+    }
+
+    private static func splitInitial(_ raw: String) -> (String, String, String) {
+        let half = raw.applyingTransform(.fullwidthToHalfwidth, reverse: false) ?? raw
+        let normalized = half
+            .replacingOccurrences(of: "、", with: " ")
+            .replacingOccurrences(of: ",", with: " ")
+            .replacingOccurrences(of: "\t", with: " ")
+        let tokens = normalized.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        let s = tokens.count >= 1 ? tokens[0] : "1"
+        let e = tokens.count >= 2 ? tokens[1] : "0.5"
+        let c = tokens.count >= 3 ? tokens[2] : "8"
+        return (s, e, c)
+    }
+
+    private static func normalizeNumeric(_ raw: String) -> String {
+        let half = raw.applyingTransform(.fullwidthToHalfwidth, reverse: false) ?? raw
+        return half
+            .replacingOccurrences(of: "ー", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 小数または分数 (例: "-1/2") を数値として検証する
+    private static func parseScrollValue(_ raw: String) -> (value: Double, normalizedText: String)? {
+        let s = normalizeNumeric(raw)
+        guard !s.isEmpty else { return nil }
+        if s.contains("/") {
+            let parts = s.split(separator: "/", omittingEmptySubsequences: false)
+            guard parts.count == 2 else { return nil }
+            let lhsStr = parts[0].trimmingCharacters(in: .whitespaces)
+            let rhsStr = parts[1].trimmingCharacters(in: .whitespaces)
+            guard !lhsStr.isEmpty, !rhsStr.isEmpty,
+                  let lhs = Double(lhsStr), let rhs = Double(rhsStr),
+                  lhs.isFinite, rhs.isFinite, rhs != 0 else { return nil }
+            let val = lhs / rhs
+            guard val.isFinite else { return nil }
+            return (val, s)
+        }
+        guard let val = Double(s), val.isFinite else { return nil }
+        return (val, s)
+    }
+
+    private static func parseCount(_ raw: String) -> Int? {
+        let s = normalizeNumeric(raw)
+        guard !s.isEmpty, let v = Int(s), (1...10000).contains(v) else { return nil }
+        return v
+    }
+
+    private static func toggleSign(_ raw: String) -> String {
+        let s = normalizeNumeric(raw)
+        if s.isEmpty { return "-" }
+        if s.hasPrefix("-") { return String(s.dropFirst()) }
+        if s.hasPrefix("+") { return "-" + String(s.dropFirst()) }
+        return "-" + s
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            let bottomOverlap: CGFloat = {
+                guard keyboard.overlapHeight > 0 else { return 0 }
+                if let kbMinY = keyboard.keyboardMinY {
+                    return max(0, proxy.frame(in: .global).maxY - kbMinY)
+                }
+                return keyboard.overlapHeight
+            }()
+            let availableH = max(140, proxy.size.height - bottomOverlap - 24)
+
+            ZStack(alignment: .top) {
+                Color.black.opacity(0.55)
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture {}
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 12) {
+                        VStack(spacing: 4) {
+                            Text(dialog.title)
+                                .font(.system(size: 15, weight: .bold))
+                                .foregroundColor(Color.laneCyan)
+                                .frame(maxWidth: .infinity, alignment: .center)
+                            if !dialog.message.isEmpty {
+                                Text(dialog.message)
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .foregroundColor(Color.white.opacity(0.75))
+                                    .frame(maxWidth: .infinity, alignment: .center)
+                            }
+                        }
+
+                        // 1) 始点 scroll
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("始点 scroll")
+                                    .font(.system(size: 13, weight: .bold))
+                                    .foregroundColor(.white)
+                                Spacer(minLength: 0)
+                                Button("±") {
+                                    startText = Self.toggleSign(startText)
+                                    errorMessage = ""
+                                }
+                                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 3)
+                                .background(RoundedRectangle(cornerRadius: 5).fill(Color.white.opacity(0.14)))
+                                .buttonStyle(.plain)
+                            }
+                            TextField("1", text: $startText)
+                                .keyboardType(.numbersAndPunctuation)
+                                .textFieldStyle(.roundedBorder)
+                                .onChange(of: startText) { _, _ in errorMessage = "" }
+                            presetRow(scrollPresets, current: Self.normalizeNumeric(startText)) { val in
+                                startText = val
+                                errorMessage = ""
+                            }
+                        }
+
+                        // 始点・終点の入れ替えボタン
+                        HStack {
+                            Spacer(minLength: 0)
+                            Button {
+                                let tmp = startText
+                                startText = endText
+                                endText = tmp
+                                errorMessage = ""
+                            } label: {
+                                Label("始点と終点を入れ替え", systemImage: "arrow.up.arrow.down")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundColor(Color.laneCyan)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 4)
+                                    .background(RoundedRectangle(cornerRadius: 6).fill(Color.laneCyan.opacity(0.14)))
+                            }
+                            .buttonStyle(.plain)
+                            Spacer(minLength: 0)
+                        }
+
+                        // 2) 終点 scroll
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("終点 scroll")
+                                    .font(.system(size: 13, weight: .bold))
+                                    .foregroundColor(.white)
+                                Spacer(minLength: 0)
+                                Button("±") {
+                                    endText = Self.toggleSign(endText)
+                                    errorMessage = ""
+                                }
+                                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 3)
+                                .background(RoundedRectangle(cornerRadius: 5).fill(Color.white.opacity(0.14)))
+                                .buttonStyle(.plain)
+                            }
+                            TextField("0.5", text: $endText)
+                                .keyboardType(.numbersAndPunctuation)
+                                .textFieldStyle(.roundedBorder)
+                                .onChange(of: endText) { _, _ in errorMessage = "" }
+                            presetRow(scrollPresets, current: Self.normalizeNumeric(endText)) { val in
+                                endText = val
+                                errorMessage = ""
+                            }
+                        }
+
+                        // 3) 個数
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("個数（始点〜終点）")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundColor(.white)
+                            HStack(spacing: 8) {
+                                Button("−") {
+                                    let cur = Self.parseCount(countText) ?? 2
+                                    countText = String(max(1, cur - 1))
+                                    errorMessage = ""
+                                }
+                                .font(.system(size: 16, weight: .bold))
+                                .foregroundColor(.white)
+                                .frame(width: 34, height: 32)
+                                .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.14)))
+                                .buttonStyle(.plain)
+
+                                TextField("8", text: $countText)
+                                    .keyboardType(.numberPad)
+                                    .textFieldStyle(.roundedBorder)
+                                    .onChange(of: countText) { _, _ in errorMessage = "" }
+
+                                Button("+") {
+                                    let cur = Self.parseCount(countText) ?? 1
+                                    countText = String(min(10000, cur + 1))
+                                    errorMessage = ""
+                                }
+                                .font(.system(size: 16, weight: .bold))
+                                .foregroundColor(.white)
+                                .frame(width: 34, height: 32)
+                                .background(RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.14)))
+                                .buttonStyle(.plain)
+                            }
+                            presetRow(countPresets, current: Self.normalizeNumeric(countText)) { val in
+                                countText = val
+                                errorMessage = ""
+                            }
+                        }
+
+                        if !errorMessage.isEmpty {
+                            Text(errorMessage)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(Color.red.opacity(0.95))
+                        }
+
+                        HStack(spacing: 12) {
+                            Spacer(minLength: 0)
+                            Button("キャンセル") {
+                                state.resolvePluginDialog(nil)
+                            }
+                            .buttonStyle(.bordered)
+                            Button("配置する") {
+                                submit()
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                        .padding(.top, 2)
+                    }
+                    .padding(16)
+                }
+                .frame(maxWidth: 420, maxHeight: availableH)
+                .fixedSize(horizontal: false, vertical: true)
+                .background(RoundedRectangle(cornerRadius: 12).fill(Color(white: 0.12)))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.35), lineWidth: 1))
+                .padding(.top, bottomOverlap > 0 ? 12 : 24)
+                .padding(.horizontal, 16)
+            }
+            .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
+        }
+    }
+
+    private func presetRow(_ presets: [String], current: String, onSelect: @escaping (String) -> Void) -> some View {
+        HStack(spacing: 6) {
+            ForEach(presets, id: \.self) { value in
+                let selected = current == value
+                Button {
+                    onSelect(value)
+                } label: {
+                    Text(value)
+                        .font(.system(size: 11, weight: selected ? .bold : .medium, design: .monospaced))
+                        .foregroundColor(selected ? .black : .white.opacity(0.85))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 4)
+                        .background(RoundedRectangle(cornerRadius: 5).fill(selected ? Color.laneCyan : Color.white.opacity(0.1)))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func submit() {
+        guard let start = Self.parseScrollValue(startText) else {
+            errorMessage = "始点 scroll は数値または分数（例: 1, -0.5, 1/2）で入力してください"
+            return
+        }
+        guard let end = Self.parseScrollValue(endText) else {
+            errorMessage = "終点 scroll は数値または分数（例: 0.5, 0, -1）で入力してください"
+            return
+        }
+        guard let count = Self.parseCount(countText) else {
+            errorMessage = "個数は 1〜10000 の整数で入力してください"
+            return
+        }
+        state.resolvePluginDialog("\(start.normalizedText), \(end.normalizedText), \(count)")
+    }
+}
 
 // MARK: - 内蔵プラグイン設定ダイアログ (quad_InOut / quad_OutIn)
 

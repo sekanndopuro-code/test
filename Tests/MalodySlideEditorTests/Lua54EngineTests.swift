@@ -488,4 +488,85 @@ final class Lua54EngineTests: XCTestCase {
             XCTAssertGreaterThan(fineCount, coarseCount, "\(fileName): MIN_INTERVAL=0 should generate more wipes than 1/4")
         }
     }
+
+    func testInteractivePluginAsyncGetUserInputWithScroll3Dialog() {
+        let state = makeEditorState()
+        let src = """
+        PluginName = 'AddScrollTest'
+        PluginMode = 7
+        PluginType = 2
+        local startB = nil
+        function OnActive() end
+        function OnClick()
+            local b = Editor:GetClickBeat()
+            if startB == nil then
+                startB = b
+                return
+            end
+            local s = startB
+            local e = b
+            startB = nil
+            Editor:GetUserInput('[scroll3]範囲 0:0/1 〜 1:0/1', '1, 0.5, 5', function(ans)
+                local a, bVal, c = ans:match('^%s*([^,]+),%s*([^,]+),%s*([^,]+)%s*$')
+                local sv, ev, cnt = tonumber(a), tonumber(bVal), tonumber(c)
+                Editor:StartBatch()
+                for i = 0, cnt - 1 do
+                    local ratio = i / (cnt - 1)
+                    local beat = { beat = 0, numor = i, denom = cnt - 1 }
+                    Editor:AddEffect(beat, 'scroll', sv + ratio * (ev - sv))
+                end
+                Editor:FinishBatch()
+            end)
+        end
+        """
+        let item = PluginItem(
+            id: "test/add_scroll_test",
+            fileName: "AddScrollTest.lua",
+            source: src,
+            isBuiltin: false,
+            baseDir: nil,
+            relPath: "",
+            info: PluginInfo(name: "AddScrollTest", mode: 7, type: 2, require: "5.2.6", hasRun: false, hasTool: true, icon: "", error: "")
+        )
+        let session = PluginSession(item: item, state: state)
+        XCTAssertTrue(session.start())
+
+        // 1回目タップ: 始点 (0:0/1)
+        session.bridge.setClick(x: 127, snapped: Beat(0, 0, 1), free: 0)
+        session.call("OnClick")
+        XCTAssertNil(state.pluginDialog)
+
+        // 2回目タップ: 終点 (1:0/1) -> [scroll3] 専用ダイアログが開く
+        session.bridge.setClick(x: 127, snapped: Beat(1, 0, 1), free: 1)
+        session.call("OnClick")
+        guard let dialog = state.pluginDialog else {
+            XCTFail("Expected scrollInput dialog on 2nd click")
+            return
+        }
+        XCTAssertEqual(dialog.kind, .scrollInput)
+        XCTAssertEqual(dialog.message, "範囲 0:0/1 〜 1:0/1")
+        XCTAssertEqual(dialog.defaultText, "1, 0.5, 5")
+
+        // OK 押下 -> Lua コールバックが実行されて 5 個の scroll effect が配置される
+        state.resolvePluginDialog("2, 0, 5")
+        XCTAssertNil(state.pluginDialog)
+        XCTAssertEqual(state.chart.effects.count, 5)
+        XCTAssertEqual(state.chart.effects[0].beat, Beat(0, 0, 1))
+        XCTAssertEqual(state.chart.effects[0].value, 2.0, accuracy: 1e-9)
+        XCTAssertEqual(state.chart.effects[2].beat, Beat(0, 1, 2))
+        XCTAssertEqual(state.chart.effects[2].value, 1.0, accuracy: 1e-9)
+        XCTAssertEqual(state.chart.effects[4].beat, Beat(1, 0, 1))
+        XCTAssertEqual(state.chart.effects[4].value, 0.0, accuracy: 1e-9)
+
+        // キャンセル時はコールバックを呼ばず参照だけ解放される
+        session.bridge.setClick(x: 127, snapped: Beat(2, 0, 1), free: 2)
+        session.call("OnClick")
+        session.bridge.setClick(x: 127, snapped: Beat(3, 0, 1), free: 3)
+        session.call("OnClick")
+        XCTAssertNotNil(state.pluginDialog)
+        state.resolvePluginDialog(nil)
+        XCTAssertEqual(state.chart.effects.count, 5)
+
+        session.stop()
+    }
 }

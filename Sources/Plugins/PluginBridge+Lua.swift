@@ -704,14 +704,27 @@ extension PluginBridge {
             }
             let title = a.isNil(2) ? "" : a.str(2)
             var answer: String? = nil
+            let isScrollInput = title.hasPrefix(PluginBridge.scrollInputTag)
+            let displayTitle = isScrollInput
+                ? String(title.dropFirst(PluginBridge.scrollInputTag.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                : title
+            let dialogKind: PluginDialog.Kind = isScrollInput ? .scrollInput : .input
             if title.hasPrefix(PluginBridge.bulkHoldsTag) || title.hasPrefix(PluginBridge.bulkWipesTag) {
                 answer = bulkAnswer(title: title, text: initial)
             } else if state != nil {
                 if Thread.isMainThread {
-                    // 操作型プラグインはメインスレッドで動くので、答えを待てない: 表示だけして、すぐ続ける (入力は nil になる)
-                    dialogOnMain(message: title)
+                    if mlua_isfunction(L, cbIdx), let handler = onMainInputRequest {
+                        // 操作型プラグイン (メインスレッド): コールバックを退避して入力ダイアログを非同期表示する
+                        let cbRef = mlua_ref_value(L, cbIdx)
+                        if cbRef >= 0 {
+                            handler(dialogKind, displayTitle, initial, cbRef)
+                        }
+                    } else {
+                        // コールバック無しの場合は表示だけしてすぐ続ける
+                        dialogOnMain(message: displayTitle)
+                    }
                 } else {
-                    answer = askInput(message: title, defaultText: initial)
+                    answer = askInput(kind: dialogKind, message: displayTitle, defaultText: initial)
                     if cancel.isCancelled { return -2 }
                 }
             }

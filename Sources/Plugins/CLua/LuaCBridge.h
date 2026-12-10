@@ -79,6 +79,12 @@ int32_t mlua_pcall_guarded(lua_State *L, int32_t nargs, int32_t nresults, double
 int32_t mlua_call_global(lua_State *L, const char *funcName, double deadlineCFAbsTime, bool *outCalled, bool *outAborted, char *errBuf, int32_t errBufSize);
 /// dispatch の中 (Swift) から Lua のコールバックを呼ぶ。fnStackIdx の関数のコピーを、すでに積んである nargs 個の引数の下に差し込んで呼ぶ (戻り値は捨てる)
 int32_t mlua_pcall_callback(lua_State *L, int32_t fnStackIdx, int32_t nargs, bool *outAborted, char *errBuf, int32_t errBufSize);
+/// 値 (主にコールバック関数) を Lua レジストリへ退避し、参照番号を返す (nil や失敗時は負値)
+int32_t mlua_ref_value(lua_State *L, int32_t idx);
+/// mlua_ref_value で退避した参照を解放する
+void mlua_unref_value(lua_State *L, int32_t ref);
+/// 退避したコールバック関数に文字列引数 1 つを渡して保護呼び出しし、参照を解放する
+int32_t mlua_call_ref_string(lua_State *L, int32_t ref, const char *arg, size_t argLen, double deadlineCFAbsTime, bool *outAborted, char *errBuf, int32_t errBufSize);
 /// 中断状態か (フックが立てた / 停止ボタン / 期限切れ)
 bool mlua_is_aborted(lua_State *L);
 

@@ -90,13 +90,35 @@ final class PluginSession {
     let item: PluginItem
     let bridge: PluginBridge
     private weak var state: EditorState?
+    private struct PendingDialogRequest {
+        let kind: PluginDialog.Kind
+        let message: String
+        let defaultText: String
+        let callbackRef: Int32
+    }
+
     private var vm: LuaVM?
     private var lastError = ""
+    private var pendingDialogRequest: PendingDialogRequest? = nil
+    private var activeDialogID: UUID? = nil
+    private var activeDialogCallbackRef: Int32? = nil
 
     init(item: PluginItem, state: EditorState) {
         self.item = item
         self.state = state
         self.bridge = PluginBridge(state: state, pluginName: item.title, assetDir: item.baseDir)
+        self.bridge.onMainInputRequest = { [weak self] kind, message, defaultText, cbRef in
+            guard let self = self else { return }
+            if let old = self.pendingDialogRequest {
+                self.vm?.releaseCallbackRef(old.callbackRef)
+            }
+            self.pendingDialogRequest = PendingDialogRequest(
+                kind: kind,
+                message: message,
+                defaultText: defaultText,
+                callbackRef: cbRef
+            )
+        }
     }
 
     /// プラグインを読み込んで、OnActive を呼ぶ。読み込めなければ false
@@ -130,20 +152,90 @@ final class PluginSession {
         case .ok:
             bridge.flushMain()                                 // 書き換えを画面に反映する (1イベント = 1回)
             lastError = ""
+            presentPendingDialogIfNeeded()
         case .aborted:
+            discardPendingDialogRequest()
             bridge.discardSnapshot()
             if name == "OnDeactive" { return }
             report(name + " に時間が掛かりすぎたので止めました")
         case .failed(let msg):
+            discardPendingDialogRequest()
             bridge.discardSnapshot()
             if name == "OnDeactive" { return }                  // 終わるときのエラーは、気にしない
             report(name + ": " + msg)
         }
     }
 
+    private func discardPendingDialogRequest() {
+        if let req = pendingDialogRequest {
+            pendingDialogRequest = nil
+            vm?.releaseCallbackRef(req.callbackRef)
+        }
+    }
+
+    private func presentPendingDialogIfNeeded() {
+        guard let req = pendingDialogRequest else { return }
+        pendingDialogRequest = nil
+        guard let st = state, vm != nil else {
+            vm?.releaseCallbackRef(req.callbackRef)
+            return
+        }
+        if let oldRef = activeDialogCallbackRef {
+            activeDialogCallbackRef = nil
+            vm?.releaseCallbackRef(oldRef)
+        }
+        activeDialogCallbackRef = req.callbackRef
+        let dialog = PluginDialog(
+            kind: req.kind,
+            title: item.title,
+            message: req.message,
+            defaultText: req.defaultText
+        ) { [weak self] answer in
+            guard let self = self else { return }
+            self.activeDialogID = nil
+            guard let cbRef = self.activeDialogCallbackRef else { return }
+            self.activeDialogCallbackRef = nil
+            guard let machine = self.vm else { return }
+            guard let ans = answer else {
+                machine.releaseCallbackRef(cbRef)
+                return
+            }
+            self.bridge.beginGesture()
+            self.bridge.captureSnapshot()
+            let r = machine.callCallbackRef(cbRef, stringArg: ans, timeout: 2.0)
+            switch r {
+            case .ok:
+                self.bridge.flushMain()
+                self.lastError = ""
+                self.presentPendingDialogIfNeeded()
+            case .aborted:
+                self.discardPendingDialogRequest()
+                self.bridge.discardSnapshot()
+                self.report("入力コールバックに時間が掛かりすぎたので止めました")
+            case .failed(let msg):
+                self.discardPendingDialogRequest()
+                self.bridge.discardSnapshot()
+                self.report("入力コールバック: " + msg)
+            }
+        }
+        activeDialogID = dialog.id
+        st.pluginDialog = dialog
+    }
+
     /// 終了。OnDeactive を呼んで、エンジンを手放す
     func stop() {
+        discardPendingDialogRequest()
+        if let id = activeDialogID, state?.pluginDialog?.id == id {
+            state?.pluginDialog = nil
+        }
+        activeDialogID = nil
+        if let ref = activeDialogCallbackRef {
+            activeDialogCallbackRef = nil
+            vm?.releaseCallbackRef(ref)
+        }
         call("OnDeactive")
+        discardPendingDialogRequest()
+        bridge.onMainInputRequest = nil
         bridge.cancel.cancel()
         vm = nil
     }

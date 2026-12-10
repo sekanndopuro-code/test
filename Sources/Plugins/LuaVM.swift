@@ -354,6 +354,34 @@ final class LuaVM {
         return (.failed(LuaVM.string(from: err)), called)
     }
 
+    /// 退避しておいたコールバック (GetUserInput の非同期応答) を文字列引数 1 つで呼び出し、参照を解放する
+    func callCallbackRef(_ ref: Int32, stringArg: String?, timeout: TimeInterval) -> PluginRunResult {
+        guard let L = L else { return .failed("Lua を起動できませんでした") }
+        guard ref >= 0 else { return .ok }
+        var err = [CChar](repeating: 0, count: 2048)
+        let cap = Int32(err.count)
+        var aborted = false
+        let deadline = timeout > 0 ? mlua_abs_time_now() + timeout : 0
+        let rc: Int32
+        if let arg = stringArg {
+            let count = arg.utf8.count
+            rc = arg.withCString { p in
+                mlua_call_ref_string(L, ref, p, count, deadline, &aborted, &err, cap)
+            }
+        } else {
+            rc = mlua_call_ref_string(L, ref, nil, 0, deadline, &aborted, &err, cap)
+        }
+        if rc == MLUA_OK { return .ok }
+        if rc == MLUA_ABORTED { return .aborted }
+        return .failed(LuaVM.string(from: err))
+    }
+
+    /// 退避しておいたコールバック参照を呼ばずに解放する (キャンセル / OnDeactive 時)
+    func releaseCallbackRef(_ ref: Int32) {
+        guard let L = L, ref >= 0 else { return }
+        mlua_unref_value(L, ref)
+    }
+
     // MARK: 内部
 
     private func loadAndExec(_ L: OpaquePointer, source: String, chunkName: String, timeout: TimeInterval) -> PluginRunResult {

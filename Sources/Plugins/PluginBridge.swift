@@ -42,6 +42,7 @@ final class PluginDialog: Identifiable {
     enum Kind {
         case message
         case input
+        case scrollInput // AddScroll 用: 始点scroll / 終点scroll / 個数 の3欄専用数値ダイアログ (答えは "始点, 終点, 個数")
         case choice // GetUserOption: 選択肢の一覧から1つ選ばせる (答えは、選んだ番号を文字列にしたもの)
         case imagePreview // ShowImagePreview: 画像のプレビューを見ながら 長さ / 分割数 / しきい値 / 反転 を決めさせる (答えは "長さ 分割数 しきい値 反転(0/1)")
     }
@@ -163,7 +164,11 @@ final class PluginBridge {
 
     /// quad_InOut / quad_OutIn 用の合図 (このエディタ独自)。見出しがこれで始まる GetUserInput は、ダイアログを出さずに、ウィップを全部まとめて置く
     static let bulkWipesTag = "@@MSE_ADD_WIPES@@"
+    /// AddScroll 用の合図 (このエディタ独自)。見出しがこれで始まる GetUserInput は、3項目（始点scroll / 終点scroll / 個数）専用の数値ダイアログを出す
+    static let scrollInputTag = "[scroll3]"
 
+    /// 操作型プラグイン (メインスレッド) から GetUserInput がコールバック付きで呼ばれたときの受け皿 (PluginSession が設定)
+    var onMainInputRequest: ((PluginDialog.Kind, String, String, Int32) -> Void)?
     init(state: EditorState?, pluginName: String, assetDir: URL? = nil) {
         self.state = state
         self.pluginName = pluginName
@@ -579,10 +584,10 @@ final class PluginBridge {
     }
 
     /// GetUserInput: 文字を入力させる。キャンセルは nil
-    func askInput(message: String, defaultText: String) -> String? {
+    func askInput(kind: PluginDialog.Kind = .input, message: String, defaultText: String) -> String? {
         let title = pluginName
         return runDialogAndWait { _, done in
-            PluginDialog(kind: .input, title: title, message: message, defaultText: defaultText, completion: done)
+            PluginDialog(kind: kind, title: title, message: message, defaultText: defaultText, completion: done)
         }
     }
 
