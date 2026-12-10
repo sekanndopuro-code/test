@@ -462,7 +462,7 @@ final class Lua54EngineTests: XCTestCase {
             rCoarse.bridge.flushMain()
             let coarseCount = stateCoarse.chart.notes.count
             for n in stateCoarse.chart.notes {
-                XCTAssertEqual(192 % n.beat.den, 0, "\(fileName): denom should divide 192, got \(n.beat.den)")
+                XCTAssertEqual(192 % n.beat.d, 0, "\(fileName): denom should divide 192, got \(n.beat.d)")
             }
 
             // 2) MIN_INTERVAL = 0 (間引きなし) でより多くのワイプが生成されることを確認
