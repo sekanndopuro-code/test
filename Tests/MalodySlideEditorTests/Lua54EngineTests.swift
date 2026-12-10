@@ -454,13 +454,17 @@ final class Lua54EngineTests: XCTestCase {
             let stateCoarse = makeEditorState(notes: [w1, w2])
             stateCoarse.selectedIDs = [w1.id, w2.id]
             let srcCoarse = store.applyingOverrides(to: entry.source, for: pluginID)
-            let rCoarse = runLua(srcCoarse, state: stateCoarse)
-            if case .ok = rCoarse.result {} else {
-                XCTFail("\(fileName) coarse failed: \(rCoarse.result)")
+            let bridgeCoarse = PluginBridge(state: stateCoarse, pluginName: fileName)
+            bridgeCoarse.captureSnapshot()
+            let resCoarse = LuaVM(bridge: bridgeCoarse).run(source: srcCoarse, chunkName: fileName)
+            if case .ok = resCoarse {} else {
+                XCTFail("\(fileName) coarse failed: \(resCoarse)")
                 continue
             }
-            rCoarse.bridge.flushMain()
+            bridgeCoarse.flushMain()
             let coarseCount = stateCoarse.chart.notes.count
+            XCTAssertGreaterThan(coarseCount, 2, "\(fileName): should generate wipes")
+            XCTAssertTrue(bridgeCoarse.takeLog().contains("間隔1/4未満"), "\(fileName): log should report custom MIN_INTERVAL label")
             for n in stateCoarse.chart.notes {
                 XCTAssertEqual(192 % n.beat.d, 0, "\(fileName): denom should divide 192, got \(n.beat.d)")
             }
@@ -472,12 +476,14 @@ final class Lua54EngineTests: XCTestCase {
             let stateFine = makeEditorState(notes: [w3, w4])
             stateFine.selectedIDs = [w3.id, w4.id]
             let srcFine = store.applyingOverrides(to: entry.source, for: pluginID)
-            let rFine = runLua(srcFine, state: stateFine)
-            if case .ok = rFine.result {} else {
-                XCTFail("\(fileName) fine failed: \(rFine.result)")
+            let bridgeFine = PluginBridge(state: stateFine, pluginName: fileName)
+            bridgeFine.captureSnapshot()
+            let resFine = LuaVM(bridge: bridgeFine).run(source: srcFine, chunkName: fileName)
+            if case .ok = resFine {} else {
+                XCTFail("\(fileName) fine failed: \(resFine)")
                 continue
             }
-            rFine.bridge.flushMain()
+            bridgeFine.flushMain()
             let fineCount = stateFine.chart.notes.count
             XCTAssertGreaterThan(fineCount, coarseCount, "\(fileName): MIN_INTERVAL=0 should generate more wipes than 1/4")
         }
