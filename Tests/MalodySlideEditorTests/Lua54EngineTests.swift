@@ -490,7 +490,7 @@ final class Lua54EngineTests: XCTestCase {
     }
 
     func testInteractivePluginAsyncGetUserInputWithScroll3Dialog() {
-        let state = makeEditorState()
+        let state = makeEditorState(notes: [])
         let src = """
         PluginName = 'AddScrollTest'
         PluginMode = 7
@@ -543,7 +543,7 @@ final class Lua54EngineTests: XCTestCase {
             XCTFail("Expected scrollInput dialog on 2nd click")
             return
         }
-        XCTAssertEqual(dialog.kind, .scrollInput)
+        XCTAssertEqual(dialog.kind, PluginDialog.Kind.scrollInput)
         XCTAssertEqual(dialog.message, "範囲 0:0/1 〜 1:0/1")
         XCTAssertEqual(dialog.defaultText, "1, 0.5, 5")
 
