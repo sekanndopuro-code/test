@@ -14,6 +14,7 @@ struct AdvPanel: View {
 
     let state: EditorState
     @ObservedObject private var store = PluginStore.shared
+    @ObservedObject private var pluginSettings = PluginSettingsStore.shared
 
     /// 小さい文字の拡大率 (SETTING の「小さい文字の大きさ」。iPhone 表示のときだけ 1 より大きい)
     private var textBoost: CGFloat { state.smallTextBoost }
@@ -100,52 +101,79 @@ struct AdvPanel: View {
         let isActive = state.activePluginID == item.id
         // 操作型は、実行中のプラグイン (Run) が無ければ、いつでも ON/OFF できる。Run 型は、何も実行していないときだけ
         let runnable = item.isRunnable && !state.pluginRunning
-        Button {
-            if item.isInteractive {
-                state.toggleInteractivePlugin(item)
-            } else {
-                state.runPlugin(item)
+        let hasSettings = PluginSettingsStore.supportsSettings(pluginID: item.id)
+        let isCustomized = hasSettings && pluginSettings.isCustomized(pluginID: item.id)
+        HStack(spacing: 0) {
+            Button {
+                if item.isInteractive {
+                    state.toggleInteractivePlugin(item)
+                } else {
+                    state.runPlugin(item)
+                }
+            } label: {
+                HStack(spacing: isCompact ? 10 : 8) {
+                    if let name = item.info?.icon, !name.isEmpty,
+                       let ui = PluginImageCache.shared.image(dir: item.baseDir, name: name) {
+                        Image(uiImage: ui)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: isCompact ? 44 : 30, height: isCompact ? 44 : 30)
+                    }
+                    VStack(alignment: .leading, spacing: isCompact ? 4 : 2) {
+                        Text(item.title)
+                            .font(.system(size: 13 * rowTextBoost, weight: .semibold))
+                            .foregroundColor(item.hasError ? Color.red.opacity(0.9) : Color.white)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                        Text(item.subtitle)
+                            .font(.system(size: 9 * rowTextBoost, design: .monospaced))
+                            .foregroundColor(Color.white.opacity(0.5))
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                    }
+                    Spacer(minLength: 0)
+                    if isActive {
+                        Text("ON")
+                            .font(.system(size: 10 * rowTextBoost, weight: .bold, design: .monospaced))
+                            .foregroundColor(.black)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 2)
+                            .background(RoundedRectangle(cornerRadius: 4).fill(Color.laneCyan))
+                    }
+                }
+                .frame(maxWidth: .infinity, minHeight: isCompact ? 76 : nil, alignment: .leading)
+                .padding(.leading, isCompact ? 12 : 9)
+                .padding(.trailing, hasSettings ? (isCompact ? 6 : 4) : (isCompact ? 12 : 9))
+                .padding(.vertical, isCompact ? 13 : 7)
+                .contentShape(Rectangle())
             }
-        } label: {
-            HStack(spacing: isCompact ? 10 : 8) {
-                if let name = item.info?.icon, !name.isEmpty,
-                   let ui = PluginImageCache.shared.image(dir: item.baseDir, name: name) {
-                    Image(uiImage: ui)
-                        .resizable()
-                        .scaledToFit()
-                        .frame(width: isCompact ? 44 : 30, height: isCompact ? 44 : 30)
+            .buttonStyle(.plain)
+            .disabled(!runnable)
+
+            if hasSettings {
+                Rectangle()
+                    .fill(Color.white.opacity(0.14))
+                    .frame(width: 1)
+                    .padding(.vertical, isCompact ? 10 : 6)
+                Button {
+                    state.pluginSettingsItem = item
+                } label: {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: isCompact ? 15 : 12, weight: .medium))
+                        .foregroundColor(isCustomized ? Color.laneCyan : Color.white.opacity(0.65))
+                        .frame(width: isCompact ? 36 : 28)
+                        .frame(maxHeight: .infinity)
+                        .contentShape(Rectangle())
                 }
-                VStack(alignment: .leading, spacing: isCompact ? 4 : 2) {
-                    Text(item.title)
-                        .font(.system(size: 13 * rowTextBoost, weight: .semibold))
-                        .foregroundColor(item.hasError ? Color.red.opacity(0.9) : Color.white)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                    Text(item.subtitle)
-                        .font(.system(size: 9 * rowTextBoost, design: .monospaced))
-                        .foregroundColor(Color.white.opacity(0.5))
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                }
-                Spacer(minLength: 0)
-                if isActive {
-                    Text("ON")
-                        .font(.system(size: 10 * rowTextBoost, weight: .bold, design: .monospaced))
-                        .foregroundColor(.black)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 2)
-                        .background(RoundedRectangle(cornerRadius: 4).fill(Color.laneCyan))
-                }
+                .buttonStyle(.plain)
+                .disabled(state.pluginRunning)
+                .accessibilityLabel("\(item.title) の設定")
             }
-            .frame(maxWidth: .infinity, minHeight: isCompact ? 76 : nil, alignment: .leading)
-            .padding(.horizontal, isCompact ? 12 : 9)
-            .padding(.vertical, isCompact ? 13 : 7)
-            .background(RoundedRectangle(cornerRadius: isCompact ? 10 : 7).fill(isActive ? Color.laneCyan.opacity(0.18) : Color.white.opacity(0.07)))
-            .overlay(RoundedRectangle(cornerRadius: isCompact ? 10 : 7).stroke(isActive ? Color.laneCyan : Color.white.opacity(0.25), lineWidth: isActive ? 2 : 1))
-            .opacity(runnable || item.info == nil ? 1.0 : 0.5)
         }
-        .buttonStyle(.plain)
-        .disabled(!runnable)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(RoundedRectangle(cornerRadius: isCompact ? 10 : 7).fill(isActive ? Color.laneCyan.opacity(0.18) : Color.white.opacity(0.07)))
+        .overlay(RoundedRectangle(cornerRadius: isCompact ? 10 : 7).stroke(isActive ? Color.laneCyan : Color.white.opacity(0.25), lineWidth: isActive ? 2 : 1))
+        .opacity(runnable || item.info == nil ? 1.0 : 0.5)
         .contextMenu {
             if !item.isBuiltin {
                 Button(role: .destructive) {
@@ -253,6 +281,9 @@ struct PluginDialogLayer: View {
                 PluginDialogCard(state: state, dialog: d, keyboard: keyboard)
                     .id(d.id)
             }
+        } else if let item = state.pluginSettingsItem {
+            PluginSettingsDialogCard(state: state, item: item, keyboard: keyboard)
+                .id(item.id)
         }
     }
 }
@@ -354,5 +385,166 @@ struct PluginDialogCard: View {
             }
             .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
         }
+    }
+}
+
+
+// MARK: - 内蔵プラグイン設定ダイアログ (quad_InOut / quad_OutIn)
+
+struct PluginSettingsDialogCard: View {
+    let state: EditorState
+    let item: PluginItem
+    let keyboard: KeyboardObserver
+
+    @State private var beatDenomText: String
+    @State private var minIntervalText: String
+    @State private var errorMessage: String = ""
+
+    private let beatDenomPresets = ["192", "288", "1048576"]
+    private let minIntervalPresets = ["0", "1/128", "1/96", "1/64", "1/48"]
+
+    init(state: EditorState, item: PluginItem, keyboard: KeyboardObserver) {
+        self.state = state
+        self.item = item
+        self.keyboard = keyboard
+        let current = PluginSettingsStore.shared.quadEaseSettings(for: item.id)
+        _beatDenomText = State(initialValue: String(current.beatDenom))
+        _minIntervalText = State(initialValue: current.normalizedMinIntervalText)
+    }
+
+    var body: some View {
+        GeometryReader { proxy in
+            let bottomOverlap: CGFloat = {
+                guard keyboard.overlapHeight > 0 else { return 0 }
+                if let kbMinY = keyboard.keyboardMinY {
+                    return max(0, proxy.frame(in: .global).maxY - kbMinY)
+                }
+                return keyboard.overlapHeight
+            }()
+            let availableH = max(120, proxy.size.height - bottomOverlap - 24)
+
+            ZStack(alignment: .top) {
+                Color.black.opacity(0.55)
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        state.pluginSettingsItem = nil
+                    }
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text("\(item.title) の設定")
+                            .font(.system(size: 15, weight: .bold))
+                            .foregroundColor(Color.laneCyan)
+                            .frame(maxWidth: .infinity, alignment: .center)
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("BEAT_DENOM")
+                                .font(.system(size: 13, weight: .bold, design: .monospaced))
+                                .foregroundColor(.white)
+                            Text("拍の分割精度（正の整数 / 初期値: \(QuadEaseSettings.defaultBeatDenom)）")
+                                .font(.system(size: 11))
+                                .foregroundColor(Color.white.opacity(0.6))
+                            TextField("1048576", text: $beatDenomText)
+                                .keyboardType(.numberPad)
+                                .textFieldStyle(.roundedBorder)
+                                .onChange(of: beatDenomText) { _, _ in errorMessage = "" }
+                            presetRow(beatDenomPresets, current: QuadEaseSettings.normalizeNumericInput(beatDenomText)) { val in
+                                beatDenomText = val
+                                errorMessage = ""
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("MIN_INTERVAL")
+                                .font(.system(size: 13, weight: .bold, design: .monospaced))
+                                .foregroundColor(.white)
+                            Text("間引く最小間隔（分数・小数どちらでも可 / 0 で間引きなし / 初期値: \(QuadEaseSettings.defaultMinIntervalText)）")
+                                .font(.system(size: 11))
+                                .foregroundColor(Color.white.opacity(0.6))
+                            TextField("1/48", text: $minIntervalText)
+                                .keyboardType(.numbersAndPunctuation)
+                                .textFieldStyle(.roundedBorder)
+                                .onChange(of: minIntervalText) { _, _ in errorMessage = "" }
+                            presetRow(minIntervalPresets, current: QuadEaseSettings.normalizeNumericInput(minIntervalText)) { val in
+                                minIntervalText = val
+                                errorMessage = ""
+                            }
+                        }
+
+                        if !errorMessage.isEmpty {
+                            Text(errorMessage)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(Color.red.opacity(0.95))
+                        }
+
+                        HStack(spacing: 10) {
+                            Button("初期値に戻す") {
+                                beatDenomText = String(QuadEaseSettings.defaultBeatDenom)
+                                minIntervalText = QuadEaseSettings.defaultMinIntervalText
+                                errorMessage = ""
+                            }
+                            .font(.system(size: 12))
+                            .foregroundColor(Color.white.opacity(0.75))
+                            .buttonStyle(.plain)
+
+                            Spacer(minLength: 0)
+
+                            Button("キャンセル") {
+                                state.pluginSettingsItem = nil
+                            }
+                            .buttonStyle(.bordered)
+
+                            Button("保存") {
+                                save()
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                        .padding(.top, 2)
+                    }
+                    .padding(16)
+                }
+                .frame(maxWidth: 420, maxHeight: availableH)
+                .fixedSize(horizontal: false, vertical: true)
+                .background(RoundedRectangle(cornerRadius: 12).fill(Color(white: 0.12)))
+                .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.35), lineWidth: 1))
+                .padding(.top, bottomOverlap > 0 ? 12 : 24)
+                .padding(.horizontal, 16)
+            }
+            .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
+        }
+    }
+
+    private func presetRow(_ presets: [String], current: String, onSelect: @escaping (String) -> Void) -> some View {
+        HStack(spacing: 6) {
+            ForEach(presets, id: \.self) { value in
+                let selected = current == value
+                Button {
+                    onSelect(value)
+                } label: {
+                    Text(value)
+                        .font(.system(size: 11, weight: selected ? .bold : .medium, design: .monospaced))
+                        .foregroundColor(selected ? .black : .white.opacity(0.85))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(RoundedRectangle(cornerRadius: 5).fill(selected ? Color.laneCyan : Color.white.opacity(0.1)))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func save() {
+        guard let denom = QuadEaseSettings.parseBeatDenom(beatDenomText) else {
+            errorMessage = "BEAT_DENOM は 1〜\(QuadEaseSettings.maxBeatDenom) の整数で入力してください"
+            return
+        }
+        guard let interval = QuadEaseSettings.parseMinInterval(minIntervalText) else {
+            errorMessage = "MIN_INTERVAL は 0 以上の数値、または分数（例: 1/48）で入力してください"
+            return
+        }
+        let settings = QuadEaseSettings(beatDenom: denom, minIntervalText: interval.normalizedText)
+        PluginSettingsStore.shared.setQuadEaseSettings(settings, for: item.id)
+        state.pluginSettingsItem = nil
+        state.showToast("「\(item.title)」の設定を保存しました")
     }
 }

@@ -388,4 +388,98 @@ final class Lua54EngineTests: XCTestCase {
             XCTFail("expected .failed on bridge OOM, got \(result)")
         }
     }
+
+    // MARK: - 内蔵プラグイン設定 (quad_InOut / quad_OutIn)
+
+    func testQuadEaseSettingsParsingAndPersistence() {
+        XCTAssertEqual(QuadEaseSettings.parseBeatDenom("192"), 192)
+        XCTAssertEqual(QuadEaseSettings.parseBeatDenom(" １０４８５７６ "), 1_048_576)
+        XCTAssertNil(QuadEaseSettings.parseBeatDenom("0"))
+        XCTAssertNil(QuadEaseSettings.parseBeatDenom("-10"))
+        XCTAssertNil(QuadEaseSettings.parseBeatDenom("abc"))
+
+        let frac = QuadEaseSettings.parseMinInterval(" １／１２８ ")
+        XCTAssertNotNil(frac)
+        XCTAssertEqual(frac?.normalizedText, "1/128")
+        XCTAssertEqual(frac!.value, 1.0 / 128.0, accuracy: 1e-12)
+
+        let zero = QuadEaseSettings.parseMinInterval("0")
+        XCTAssertEqual(zero?.value, 0)
+        XCTAssertEqual(zero?.normalizedText, "0")
+
+        let dec = QuadEaseSettings.parseMinInterval("0.05")
+        XCTAssertEqual(dec?.value ?? -1, 0.05, accuracy: 1e-12)
+
+        XCTAssertNil(QuadEaseSettings.parseMinInterval("1/0"))
+        XCTAssertNil(QuadEaseSettings.parseMinInterval("-1/48"))
+        XCTAssertNil(QuadEaseSettings.parseMinInterval("1/2/3"))
+
+        let ud = makeIsolatedDefaults()
+        let store1 = PluginSettingsStore(defaults: ud)
+        let id = "builtin/quad_InOut.lua"
+        XCTAssertTrue(PluginSettingsStore.supportsSettings(pluginID: id))
+        XCTAssertTrue(PluginSettingsStore.supportsSettings(pluginID: "builtin/quad_OutIn.lua"))
+        XCTAssertFalse(PluginSettingsStore.supportsSettings(pluginID: "builtin/fold_join.lua"))
+        XCTAssertFalse(store1.isCustomized(pluginID: id))
+
+        let custom = QuadEaseSettings(beatDenom: 192, minIntervalText: "1/128")
+        store1.setQuadEaseSettings(custom, for: id)
+        XCTAssertTrue(store1.isCustomized(pluginID: id))
+
+        let store2 = PluginSettingsStore(defaults: ud)
+        XCTAssertEqual(store2.quadEaseSettings(for: id), custom)
+        XCTAssertEqual(store2.quadEaseSettings(for: "builtin/quad_OutIn.lua"), .default)
+
+        store2.resetQuadEaseSettings(for: id)
+        XCTAssertFalse(store2.isCustomized(pluginID: id))
+        XCTAssertEqual(store2.quadEaseSettings(for: id), .default)
+    }
+
+    func testQuadEaseCustomSettingsAffectLuaExecution() throws {
+        let entries = BuiltinPlugins.loadAll()
+        let ud = makeIsolatedDefaults()
+        let store = PluginSettingsStore(defaults: ud)
+
+        for fileName in ["quad_InOut.lua", "quad_OutIn.lua"] {
+            guard let entry = entries.first(where: { $0.fileName == fileName }) else {
+                XCTFail("\(fileName) が見つからない")
+                continue
+            }
+            let pluginID = "builtin/" + fileName
+
+            // 1) MIN_INTERVAL = 1/4, BEAT_DENOM = 192 で大きく間引かれることを確認
+            store.setQuadEaseSettings(QuadEaseSettings(beatDenom: 192, minIntervalText: "1/4"), for: pluginID)
+            let w1 = Note(beat: Beat(0, 0, 1), x: 40, w: 32, type: 4)
+            let w2 = Note(beat: Beat(2, 0, 1), x: 160, w: 32, type: 4)
+            let stateCoarse = makeEditorState(notes: [w1, w2])
+            stateCoarse.selectedIDs = [w1.id, w2.id]
+            let srcCoarse = store.applyingOverrides(to: entry.source, for: pluginID)
+            let rCoarse = runLua(srcCoarse, state: stateCoarse)
+            if case .ok = rCoarse.result {} else {
+                XCTFail("\(fileName) coarse failed: \(rCoarse.result)")
+                continue
+            }
+            rCoarse.bridge.flushMain()
+            let coarseCount = stateCoarse.chart.notes.count
+            for n in stateCoarse.chart.notes {
+                XCTAssertEqual(192 % n.beat.den, 0, "\(fileName): denom should divide 192, got \(n.beat.den)")
+            }
+
+            // 2) MIN_INTERVAL = 0 (間引きなし) でより多くのワイプが生成されることを確認
+            store.setQuadEaseSettings(QuadEaseSettings(beatDenom: 192, minIntervalText: "0"), for: pluginID)
+            let w3 = Note(beat: Beat(0, 0, 1), x: 40, w: 32, type: 4)
+            let w4 = Note(beat: Beat(2, 0, 1), x: 160, w: 32, type: 4)
+            let stateFine = makeEditorState(notes: [w3, w4])
+            stateFine.selectedIDs = [w3.id, w4.id]
+            let srcFine = store.applyingOverrides(to: entry.source, for: pluginID)
+            let rFine = runLua(srcFine, state: stateFine)
+            if case .ok = rFine.result {} else {
+                XCTFail("\(fileName) fine failed: \(rFine.result)")
+                continue
+            }
+            rFine.bridge.flushMain()
+            let fineCount = stateFine.chart.notes.count
+            XCTAssertGreaterThan(fineCount, coarseCount, "\(fileName): MIN_INTERVAL=0 should generate more wipes than 1/4")
+        }
+    }
 }

@@ -307,6 +307,7 @@ final class EditorState {
     var pluginRunning: Bool { get { overlay.pluginRunning } set { overlay.pluginRunning = newValue } }
     var pluginLog: String { get { overlay.pluginLog } set { overlay.pluginLog = newValue } }
     var pluginDialog: PluginDialog? { get { overlay.pluginDialog } set { overlay.pluginDialog = newValue } }
+    var pluginSettingsItem: PluginItem? { get { overlay.pluginSettingsItem } set { overlay.pluginSettingsItem = newValue } }
     var activePluginID: String? { get { overlay.activePluginID } set { overlay.activePluginID = newValue } }
     var pluginSprites: [PluginSprite] { get { overlay.pluginSprites } set { overlay.pluginSprites = newValue } }
 

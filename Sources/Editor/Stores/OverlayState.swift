@@ -26,6 +26,7 @@ final class OverlayState {
             if oldValue !== pluginDialog { oldValue?.finish(nil) }
         }
     }
+    var pluginSettingsItem: PluginItem? = nil
     var activePluginID: String? = nil
     var pluginSprites: [PluginSprite] = []
 

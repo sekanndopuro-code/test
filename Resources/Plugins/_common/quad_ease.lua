@@ -3,9 +3,10 @@ PluginType=0
 PluginRequire="5.2.6"
 
 wipe=1024
-BEAT_DENOM=1048576
+if BEAT_DENOM==nil then BEAT_DENOM=1048576 end
 
-MIN_INTERVAL=1/48
+if MIN_INTERVAL==nil then MIN_INTERVAL=1/48 end
+if MIN_INTERVAL_LABEL==nil then MIN_INTERVAL_LABEL="1/48" end
 
 function lerp(a,b,t)
 	return a+(b-a)*t
@@ -273,7 +274,7 @@ function Run()
 		msg=msg..droppedByEndpoint.."個が端点と同beatのため除外されました\n"
 	end
 	if skippedByIntervalCount>0 then
-		msg=msg..skippedByIntervalCount.."個が間隔1/48未満のため間引かれました\n"
+		msg=msg..skippedByIntervalCount.."個が間隔"..MIN_INTERVAL_LABEL.."未満のため間引かれました\n"
 	end
 	if msg~="" then
 		Editor:ShowMessage(msg)
