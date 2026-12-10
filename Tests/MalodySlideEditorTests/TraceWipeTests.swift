@@ -339,18 +339,14 @@ final class TraceWipeTests: XCTestCase {
 
     @MainActor
     func testEditorKeySoundsPlayBaseChartOnlyAndMuteTraceWipes() {
-        let state = EditorState()
         let baseTap = Note(beat: Beat(4, 0, 1), x: 128, w: 64, type: nil)       // 2.0s (BPM 120)
         let baseWipe = Note(beat: Beat(8, 0, 1), x: 192, w: 48, type: 4)        // 4.0s (通常ワイプ)
-        state.document.chart = makeChart(notes: [baseTap, baseWipe])
-        state.document.commitChartChange()
+        let state = makeEditorState(notes: [baseTap, baseWipe])
 
         // トレースモードへ入り、曲中の 6 拍目 (3.0s) と 4 拍目同時 (2.0s) にトレースwipeを追加
         state.enterTraceWipeMode()
-        state.document.mutateNotesInPlace { notes in
-            notes.append(Note(beat: Beat(6, 0, 1), x: 64, w: 48, type: 4))
-            notes.append(Note(beat: Beat(4, 0, 1), x: 256, w: 48, type: 4))
-        }
+        state.addNote(Note(beat: Beat(6, 0, 1), x: 64, w: 48, type: 4))
+        state.addNote(Note(beat: Beat(4, 0, 1), x: 256, w: 48, type: 4))
 
         // トレースモード中: 本体ノーツ (2.0s, 4.0s) だけが鳴り、トレースwipe (3.0s) や同時押し加算は入らない
         let inMode = state.editorKeySoundEvents()
