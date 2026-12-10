@@ -326,6 +326,61 @@ final class SlideCoreTests: XCTestCase {
         XCTAssertFalse(GameView.shouldCoalesceHitFX(existingX: 120, existingBorn: 1.0, newX: 120, newWall: 1.05))
     }
 
+    func testAppend3SliceNoteMatchesMalodySpec() {
+        let uL: Float = 0.25
+        let uR: Float = 0.75
+        let capL: Float = 30.0
+        let capR: Float = 20.0
+
+        // 1. 通常幅 (w > capL + capR)
+        var wide: [TexturedVertex] = []
+        GameView.append3SliceNote(&wide, cx: 100, cy: 50, width: 100, height: 24, uL: uL, uR: uR, capL: capL, capR: capR)
+        XCTAssertEqual(wide.count, 18)
+        // 左キャップ: [50, 80], UV 0...uL
+        XCTAssertEqual(wide[0].x, 50, accuracy: 1e-4)
+        XCTAssertEqual(wide[1].x, 80, accuracy: 1e-4)
+        XCTAssertEqual(wide[0].u, 0, accuracy: 1e-4)
+        XCTAssertEqual(wide[1].u, uL, accuracy: 1e-4)
+        // 中央: [80, 130], UV uL...uR
+        XCTAssertEqual(wide[6].x, 80, accuracy: 1e-4)
+        XCTAssertEqual(wide[7].x, 130, accuracy: 1e-4)
+        XCTAssertEqual(wide[6].u, uL, accuracy: 1e-4)
+        XCTAssertEqual(wide[7].u, uR, accuracy: 1e-4)
+        // 右キャップ: [130, 150], UV uR...1
+        XCTAssertEqual(wide[12].x, 130, accuracy: 1e-4)
+        XCTAssertEqual(wide[13].x, 150, accuracy: 1e-4)
+        XCTAssertEqual(wide[12].u, uR, accuracy: 1e-4)
+        XCTAssertEqual(wide[13].u, 1, accuracy: 1e-4)
+
+        // 2. 狭い幅 (w < capL + capR): キャップを縮小せず、中央は頂点順を正規化しつつ UV 反転
+        var narrow: [TexturedVertex] = []
+        GameView.append3SliceNote(&narrow, cx: 100, cy: 50, width: 10, height: 24, uL: uL, uR: uR, capL: capL, capR: capR)
+        XCTAssertEqual(narrow.count, 18)
+        // x0 = 95, x3 = 105, x1 = 125, x2 = 85
+        XCTAssertEqual(narrow[0].x, 95, accuracy: 1e-4)
+        XCTAssertEqual(narrow[1].x, 125, accuracy: 1e-4)
+        XCTAssertEqual(narrow[6].x, 85, accuracy: 1e-4)
+        XCTAssertEqual(narrow[7].x, 125, accuracy: 1e-4)
+        XCTAssertEqual(narrow[6].u, uR, accuracy: 1e-4)
+        XCTAssertEqual(narrow[7].u, uL, accuracy: 1e-4)
+        XCTAssertEqual(narrow[12].x, 85, accuracy: 1e-4)
+        XCTAssertEqual(narrow[13].x, 105, accuracy: 1e-4)
+
+        // 3. w == 0 でも非表示にせず描画する
+        var zero: [TexturedVertex] = []
+        GameView.append3SliceNote(&zero, cx: 100, cy: 50, width: 0, height: 24, uL: uL, uR: uR, capL: capL, capR: capR)
+        XCTAssertEqual(zero.count, 18)
+        // x0 = 100, x3 = 100, x1 = 130, x2 = 80
+        XCTAssertEqual(zero[0].x, 100, accuracy: 1e-4)
+        XCTAssertEqual(zero[1].x, 130, accuracy: 1e-4)
+        XCTAssertEqual(zero[6].x, 80, accuracy: 1e-4)
+        XCTAssertEqual(zero[7].x, 130, accuracy: 1e-4)
+        XCTAssertEqual(zero[6].u, uR, accuracy: 1e-4)
+        XCTAssertEqual(zero[7].u, uL, accuracy: 1e-4)
+        XCTAssertEqual(zero[12].x, 80, accuracy: 1e-4)
+        XCTAssertEqual(zero[13].x, 100, accuracy: 1e-4)
+    }
+
     func testSlideFinishSummaryRankLabels() {
         let ss = SlideFinishSummary(score: 100000, maxCombo: 50, acc: 100.0, rank: 1, n2: 50, n4: 0, n8: 0, n1: 0)
         XCTAssertEqual(ss.rankLabel, "SS")

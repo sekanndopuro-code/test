@@ -1359,31 +1359,26 @@ final class GameView: UIView, MTKViewDelegate {
         out.append(a); out.append(d); out.append(e)
     }
 
-    /// 3 スライス (左右キャップ固定＋中央引き伸ばし) でノーツを 3 枚のクワッドとして追加する
-    private static func append3SliceNote(
+    /// 3 スライス (本家 Malody FUN_003b49bc 準拠: 左右キャップ固定幅＋中央パーツ描画、w = 0 も描画)
+    static func append3SliceNote(
         _ out: inout [TexturedVertex],
         cx: Float, cy: Float,
         width w: Float, height h: Float,
         uL: Float, uR: Float,
         capL: Float, capR: Float
     ) {
-        guard w > 0.5 else { return }
         let x0 = cx - w * 0.5
         let x3 = cx + w * 0.5
         let y0 = cy - h * 0.5
         let y1 = cy + h * 0.5
-        let capSum = capL + capR
-        if w <= capSum {
-            let ratio = w / max(capSum, 1e-4)
-            let midX = x0 + capL * ratio
-            appendTexturedQuad(&out, x0: x0, y0: y0, x1: midX, y1: y1, u0: 0, v0: 0, u1: uL, v1: 1, tint: .white)
-            appendTexturedQuad(&out, x0: midX, y0: y0, x1: x3, y1: y1, u0: uR, v0: 0, u1: 1, v1: 1, tint: .white)
-        } else {
-            let x1 = x0 + capL
-            let x2 = x3 - capR
-            appendTexturedQuad(&out, x0: x0, y0: y0, x1: x1, y1: y1, u0: 0, v0: 0, u1: uL, v1: 1, tint: .white)
+        let x1 = x0 + capL
+        let x2 = x3 - capR
+        appendTexturedQuad(&out, x0: x0, y0: y0, x1: x1, y1: y1, u0: 0, v0: 0, u1: uL, v1: 1, tint: .white)
+        if x1 <= x2 {
             appendTexturedQuad(&out, x0: x1, y0: y0, x1: x2, y1: y1, u0: uL, v0: 0, u1: uR, v1: 1, tint: .white)
-            appendTexturedQuad(&out, x0: x2, y0: y0, x1: x3, y1: y1, u0: uR, v0: 0, u1: 1, v1: 1, tint: .white)
+        } else {
+            appendTexturedQuad(&out, x0: x2, y0: y0, x1: x1, y1: y1, u0: uR, v0: 0, u1: uL, v1: 1, tint: .white)
         }
+        appendTexturedQuad(&out, x0: x2, y0: y0, x1: x3, y1: y1, u0: uR, v0: 0, u1: 1, v1: 1, tint: .white)
     }
 }
