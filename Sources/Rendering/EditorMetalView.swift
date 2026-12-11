@@ -408,6 +408,8 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
                 _ = t.editing
                 _ = t.traceWipeMode
                 _ = t.lockedNoteIDs
+                _ = t.hasLayer2
+                _ = t.activeLayer
                 _ = t.tool
                 _ = t.selectedIDs
                 _ = t.orderIDs
@@ -805,7 +807,7 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
                 notesRevision: state.chart.notesRevision,
                 selectedIDs: state.selectedIDs,
                 isDragging: isDragging,
-                lockedIDs: state.traceWipeMode ? state.lockedNoteIDs : []
+                lockedIDs: state.effectiveLockedNoteIDs
             )
 
             let loBeat = g.beatOf(g.H) - 0.1

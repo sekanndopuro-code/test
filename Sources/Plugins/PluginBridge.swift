@@ -292,8 +292,8 @@ final class PluginBridge {
         var preservedLocked: [Note] = []
         var selIDs = st.selectedIDs
         var ordIDs = st.orderIDs
-        if st.traceWipeMode && !st.lockedNoteIDs.isEmpty {
-            let locked = st.lockedNoteIDs
+        let locked = st.effectiveLockedNoteIDs
+        if !locked.isEmpty {
             var editable: [Note] = []
             editable.reserveCapacity(workingChart.notes.count)
             preservedLocked.reserveCapacity(locked.count)
@@ -334,26 +334,33 @@ final class PluginBridge {
                 undoPushed = true
             }
             if let s = snap {
+                var editedChart = s.chart
+                if st.isLayerLockActive {
+                    let targetLayer = st.activeLayer
+                    for i in editedChart.notes.indices {
+                        editedChart.notes[i].layer = targetLayer
+                    }
+                }
                 if s.preservedLockedNotes.isEmpty {
-                    st.chart = s.chart
+                    st.chart = editedChart
                 } else {
-                    var merged = s.chart
-                    merged.notes = s.preservedLockedNotes + s.chart.notes
-                    st.chart = merged
+                    editedChart.notes = s.preservedLockedNotes + editedChart.notes
+                    st.chart = editedChart
                 }
             }
             dirty = false
             chartChanged = true
         }
+        let lockedNow = st.effectiveLockedNoteIDs
         if snap?.selectionDirty == true {
             if let s = snap {
-                st.selectedIDs = st.traceWipeMode ? s.selectedIDs.subtracting(st.lockedNoteIDs) : s.selectedIDs
+                st.selectedIDs = lockedNow.isEmpty ? s.selectedIDs : s.selectedIDs.subtracting(lockedNow)
             }
             snap?.selectionDirty = false
         }
         if snap?.orderDirty == true {
             if let s = snap {
-                st.orderIDs = st.traceWipeMode ? s.orderIDs.filter { !st.lockedNoteIDs.contains($0) } : s.orderIDs
+                st.orderIDs = lockedNow.isEmpty ? s.orderIDs : s.orderIDs.filter { !lockedNow.contains($0) }
             }
             snap?.orderDirty = false
         }

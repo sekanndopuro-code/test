@@ -44,6 +44,7 @@ struct Note: Sendable {
     var segs: [Seg] = []
     var extra: [String: JSONValue] = [:]   // 未知のキーは保存時にそのまま書き戻す
     var id: NoteID = NoteIDGen.next()      // 選択状態の管理用 (mc には書き出さない。コピーした時は付け直す)
+    var layer: Int = 1                     // エディタ内レイヤー番号 (1 or 2。mc / mcz には書き出さない)
 }
 
 extension Note {
@@ -326,9 +327,14 @@ struct ChartData: Sendable {
     private static let timeBeatPrefix = Array("{\"beat\":".utf8)
     private static let timeBpmPrefix = Array(",\"bpm\":".utf8)
 
+    /// `.mc` 書き出し時と同じ拍昇順のノーツ配列 (レイヤー永続化のインデックス基準にも使う)
+    var sortedNotesForSerialization: [Note] {
+        notes.sorted { $0.beat < $1.beat }
+    }
+
     func serialized() throws -> Data {
         // 並べ替えたあとの順番。note は拍の順、そのあとに sound の行
-        let sortedNotes = notes.sorted { $0.beat < $1.beat }
+        let sortedNotes = sortedNotesForSerialization
         var fx: [JSONValue] = effects.sorted { $0.beat < $1.beat }.map { e -> JSONValue in
             var d = e.extra
             d["beat"] = e.beat.jsonValue

@@ -129,6 +129,8 @@ struct LaneView: View {
                 .overlay(alignment: .top) {
                     if state.bpmDetectMode {
                         BPMDetectOverlay(state: state)
+                    } else if state.editing && !state.traceWipeMode && state.hasLayer2 {
+                        LayerSwitchOverlay(state: state)
                     }
                 }
         }
@@ -1384,6 +1386,12 @@ struct EditorHostView: View {
         } message: {
             Text("空き容量不足などの理由で譜面を保存できませんでした。このまま閉じると未保存の編集が失われます。")
         }
+        .alert("レイヤー2を削除しますか？", isPresented: $overlay.showDeleteLayer2Alert) {
+            Button("削除", role: .destructive) { state.deleteLayer2Confirmed() }
+            Button("キャンセル", role: .cancel) {}
+        } message: {
+            Text("レイヤー2にある \(state.layerNoteCount(2)) 個のノーツも一緒に削除されます。（Undo で元に戻せます）")
+        }
         .fullScreenCover(item: $overlay.testLaunch, onDismiss: { state.testPlayDidEnd() }) { launch in
             TestPlayScreen(launch: launch) { state.overlay.testLaunch = nil }
         }
@@ -1658,7 +1666,7 @@ private struct PopupOverlay: View {
             base = listHeight(EditorState.divides.count + 1)
             room = screenHeight - RightPanel.popupBottomInset - 4
         case .more:
-            let rows = state.bpmDetectMode ? 4 : Self.moreRowCount
+            let rows = currentMoreRowCount
             base = Self.moreRowHeight * CGFloat(rows) + Self.morePad * 2
             room = screenHeight - 8
             let maxWScale = max(1, maxRoomW / effectiveMoreWidth(maxRoomW: maxRoomW))
@@ -1672,6 +1680,12 @@ private struct PopupOverlay: View {
         return max(1, min(want, room / base))
     }
 
+    private var currentMoreRowCount: Int {
+        if state.bpmDetectMode { return 4 }
+        if state.traceWipeMode { return Self.moreRowCount }
+        return Self.moreRowCount + (state.hasLayer2 ? 2 : 1)
+    }
+
     private func moreMenuTop(height: CGFloat, scale: CGFloat = 1) -> CGFloat {
         let isBPM = state.bpmDetectMode
         let isTrace = state.traceWipeMode
@@ -1682,7 +1696,7 @@ private struct PopupOverlay: View {
         let centerY = RightPanel.moreCenterY(forHeight: height, compact: layout.isCompact, iconScale: iconScale,
                                              hideUndoRedo: hideUR, edgeMargin: layout.edgeMargin,
                                              bpmDetect: isBPM, traceWipe: isTrace)
-        let rows = isBPM ? 4 : Self.moreRowCount
+        let rows = currentMoreRowCount
         let menuHeight = (Self.moreRowHeight * CGFloat(rows) + Self.morePad * 2) * scale
         let top = (isBPM || isTrace) ? (centerY - menuHeight / 2) : (centerY - Self.moreTopAboveButton)
         return max(4, min(top, height - menuHeight - 4))
@@ -1797,6 +1811,23 @@ private struct PopupOverlay: View {
             }
             moreItem("Slide to Wipe", icon: .slideToWipe) { state.popup = .none; state.slideToWipe() }
             moreItem("Wipe to Slide", icon: .wipeToSlide) { state.popup = .none; state.wipeToSlide() }
+            if !state.traceWipeMode {
+                if !state.hasLayer2 {
+                    moreItem("Add Layer", icon: .layerAdd) {
+                        state.popup = .none
+                        state.createLayer2()
+                    }
+                } else {
+                    moreItem("Merge Layer 2", icon: .layerMerge) {
+                        state.popup = .none
+                        state.mergeLayer2IntoLayer1()
+                    }
+                    moreItem("Delete Layer 2", icon: .layerDelete) {
+                        state.popup = .none
+                        state.requestDeleteLayer2()
+                    }
+                }
+            }
             }
         }
         .padding(.vertical, Self.morePad)

@@ -13,6 +13,10 @@ final class ToolState {
     var lockedNoteIDs: Set<NoteID> = []
     /// トレースモード開始前のスナップショット（終了時に 1 回分の Undo として積む）
     @ObservationIgnored var traceWipeEntrySnapshot: ChartSnapshot? = nil
+    /// レイヤー2が作成されているかどうか (アプリ内補助領域に永続化)
+    var hasLayer2: Bool = false
+    /// 現在編集中のアクティブレイヤー (1 or 2)
+    var activeLayer: Int = 1
     var tool: EditTool = .unselected {
         didSet { handleToolTransition(from: oldValue, to: tool) }
     }
@@ -88,6 +92,8 @@ final class ToolState {
         traceWipeMode = false
         lockedNoteIDs = []
         traceWipeEntrySnapshot = nil
+        hasLayer2 = false
+        activeLayer = 1
         selectedIDs = []
         stashedSelectedIDs = []
         multiFingerTouchActive = false

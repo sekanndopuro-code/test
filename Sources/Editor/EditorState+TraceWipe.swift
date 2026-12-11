@@ -11,11 +11,6 @@ import Foundation
 //          +jump / -jump ペアを 1 組だけ生成。モード全体の編集を 1 回分の Undo にまとめて保存する。
 
 extension EditorState {
-    /// 指定ノーツが現在ロック中（トレースモード中の既存ノーツ）かどうか
-    func isNoteLocked(_ id: NoteID) -> Bool {
-        tools.traceWipeMode && tools.lockedNoteIDs.contains(id)
-    }
-
     /// トレースモードへ入る（META メニューの「Trace Wipe」から起動）。
     func enterTraceWipeMode() {
         guard !tools.traceWipeMode else { return }

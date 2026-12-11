@@ -11,6 +11,7 @@ import SwiftUI
 
 enum MoreMenuIconKind {
     case copy, paste, timeRange, lasso, flip, grid, slideModify, addSegment, slideToWipe, wipeToSlide, clearAll
+    case layerAdd, layerMerge, layerDelete
 }
 
 struct MoreMenuIcon: View {
@@ -35,6 +36,9 @@ struct MoreMenuIcon: View {
             case .slideToWipe: VectorIconPath.draw(MoreMenuIconData.slideToWipePath, in: ctx, at: center, color: color)
             case .wipeToSlide: VectorIconPath.draw(MoreMenuIconData.wipeToSlidePath, in: ctx, at: center, color: color)
             case .clearAll:    Self.drawClearAll(ctx, center: center, color: color)
+            case .layerAdd:    Self.drawLayerAdd(ctx, center: center, color: color)
+            case .layerMerge:  Self.drawLayerMerge(ctx, center: center, color: color)
+            case .layerDelete: Self.drawLayerDelete(ctx, center: center, color: color)
             }
         }
     }
@@ -123,6 +127,81 @@ struct MoreMenuIcon: View {
     /// Add segment: スライド線の中央に中継点の丸と、右下に「+」記号
     private static func drawAddSegment(_ ctx: GraphicsContext, center c: CGPoint, color: Color) {
         VectorIconPath.stroke(Self.addSegmentPath, in: ctx, at: c, color: color, style: Self.addSegmentStyle)
+    }
+
+    private static let layerStyle = StrokeStyle(lineWidth: 3.1, lineCap: .round, lineJoin: .round)
+
+    private static let layerAddPath: Path = {
+        var p = Path()
+        // 上のレイヤー (ひし形)
+        p.move(to: CGPoint(x: -1.5, y: -12.5))
+        p.addLine(to: CGPoint(x: 11.0, y: -5.5))
+        p.addLine(to: CGPoint(x: -1.5, y: 1.5))
+        p.addLine(to: CGPoint(x: -14.0, y: -5.5))
+        p.closeSubpath()
+        // 下のレイヤー (左〜下の折れ線)
+        p.move(to: CGPoint(x: -14.0, y: 2.5))
+        p.addLine(to: CGPoint(x: -1.5, y: 9.5))
+        p.addLine(to: CGPoint(x: 3.5, y: 6.7))
+        // 右下の「+」
+        p.move(to: CGPoint(x: 5.0, y: 8.5))
+        p.addLine(to: CGPoint(x: 14.0, y: 8.5))
+        p.move(to: CGPoint(x: 9.5, y: 4.0))
+        p.addLine(to: CGPoint(x: 9.5, y: 13.0))
+        return p
+    }()
+
+    private static let layerMergePath: Path = {
+        var p = Path()
+        // 上のレイヤー
+        p.move(to: CGPoint(x: 0, y: -12.5))
+        p.addLine(to: CGPoint(x: 12.5, y: -5.5))
+        p.addLine(to: CGPoint(x: 0, y: 1.5))
+        p.addLine(to: CGPoint(x: -12.5, y: -5.5))
+        p.closeSubpath()
+        // 下のレイヤー
+        p.move(to: CGPoint(x: -12.5, y: 3.5))
+        p.addLine(to: CGPoint(x: 0, y: 10.5))
+        p.addLine(to: CGPoint(x: 12.5, y: 3.5))
+        // 統合の下向き矢印 (中央)
+        p.move(to: CGPoint(x: 0, y: -6.0))
+        p.addLine(to: CGPoint(x: 0, y: 6.0))
+        p.move(to: CGPoint(x: -4.0, y: 2.0))
+        p.addLine(to: CGPoint(x: 0, y: 6.0))
+        p.addLine(to: CGPoint(x: 4.0, y: 2.0))
+        return p
+    }()
+
+    private static let layerDeletePath: Path = {
+        var p = Path()
+        // 上のレイヤー (ひし形)
+        p.move(to: CGPoint(x: -1.5, y: -12.5))
+        p.addLine(to: CGPoint(x: 11.0, y: -5.5))
+        p.addLine(to: CGPoint(x: -1.5, y: 1.5))
+        p.addLine(to: CGPoint(x: -14.0, y: -5.5))
+        p.closeSubpath()
+        // 下のレイヤー
+        p.move(to: CGPoint(x: -14.0, y: 2.5))
+        p.addLine(to: CGPoint(x: -1.5, y: 9.5))
+        p.addLine(to: CGPoint(x: 3.5, y: 6.7))
+        // 右下の「×」
+        p.move(to: CGPoint(x: 6.0, y: 5.0))
+        p.addLine(to: CGPoint(x: 13.0, y: 12.0))
+        p.move(to: CGPoint(x: 13.0, y: 5.0))
+        p.addLine(to: CGPoint(x: 6.0, y: 12.0))
+        return p
+    }()
+
+    private static func drawLayerAdd(_ ctx: GraphicsContext, center c: CGPoint, color: Color) {
+        VectorIconPath.stroke(Self.layerAddPath, in: ctx, at: c, color: color, style: Self.layerStyle)
+    }
+
+    private static func drawLayerMerge(_ ctx: GraphicsContext, center c: CGPoint, color: Color) {
+        VectorIconPath.stroke(Self.layerMergePath, in: ctx, at: c, color: color, style: Self.layerStyle)
+    }
+
+    private static func drawLayerDelete(_ ctx: GraphicsContext, center c: CGPoint, color: Color) {
+        VectorIconPath.stroke(Self.layerDeletePath, in: ctx, at: c, color: color, style: Self.layerStyle)
     }
 }
 

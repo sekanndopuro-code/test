@@ -397,6 +397,7 @@ final class EditorState {
         }
 
         wireStores()
+        self.restorePersistedLayers()
         self.document.recomputeTotal()
 
         audioVisuals.onReady = { [weak self] in self?.viewport.audioVisualRevision += 1 }
@@ -425,6 +426,7 @@ final class EditorState {
                 self.settings.flushPendingSaves()
                 if !self.tools.traceWipeMode {
                     self.document.flushForBackground()
+                    self.persistLayers()
                 }
             },
             NotificationCenter.default.addObserver(
@@ -447,8 +449,16 @@ final class EditorState {
         document.orderIDsProvider = { [weak self] in
             self?.tools.orderIDs ?? []
         }
+        document.layerStateProvider = { [weak self] in
+            guard let self = self else { return (false, 1) }
+            return (self.tools.hasLayer2, self.tools.activeLayer)
+        }
         document.onChartDidChange = { [weak self] in
             guard let self = self else { return }
+            if self.isApplyingUndoRedo, !self.tools.traceWipeMode, let ls = self.document.lastRestoredLayerState {
+                self.tools.hasLayer2 = ls.hasLayer2
+                self.tools.activeLayer = ls.hasLayer2 ? ls.activeLayer : 1
+            }
             let snapSel = self.isApplyingUndoRedo ? self.document.lastRestoredSelectedIDs : []
             let snapOrder = self.isApplyingUndoRedo ? self.document.lastRestoredOrderIDs : []
             let beforeIDs = self.isApplyingUndoRedo ? self.document.lastBeforeUndoRedoNoteIDs : []
@@ -1045,7 +1055,7 @@ final class EditorState {
             existingCache = e
             return e
         }
-        let locked = tools.traceWipeMode ? tools.lockedNoteIDs : []
+        let locked = effectiveLockedNoteIDs
         if preserveInStash && !tools.stashedSelectedIDs.isEmpty {
             let restored = tools.stashedSelectedIDs.intersection(existingIDs()).subtracting(locked)
             if !restored.isEmpty {
@@ -1177,6 +1187,7 @@ final class EditorState {
             viewport.snapDen = d
         }
         tools.resetForReload()
+        restorePersistedLayers(rawMCData: data)
         keyDirty = true
         scheduleWarm()
         return true

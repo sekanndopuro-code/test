@@ -88,10 +88,14 @@ final class ChartDocument {
     @ObservationIgnored var selectedIDsProvider: () -> Set<NoteID> = { [] }
     /// スナップショット保存時の Order 選択ノーツ ID 列を問い合わせるクロージャ
     @ObservationIgnored var orderIDsProvider: () -> [NoteID] = { [] }
+    /// スナップショット・保存時のレイヤー状態を問い合わせるクロージャ
+    @ObservationIgnored var layerStateProvider: () -> (hasLayer2: Bool, activeLayer: Int) = { (false, 1) }
     /// 直前の undo()/redo() で復元されたスナップショットに記録されていた選択 ID
     @ObservationIgnored private(set) var lastRestoredSelectedIDs: Set<NoteID> = []
     /// 直前の undo()/redo() で復元されたスナップショットに記録されていた Order 選択 ID 列
     @ObservationIgnored private(set) var lastRestoredOrderIDs: [NoteID] = []
+    /// 直前の undo()/redo() で復元されたレイヤー状態
+    @ObservationIgnored private(set) var lastRestoredLayerState: (hasLayer2: Bool, activeLayer: Int)? = nil
     /// 直前の undo()/redo() 適用直前に盤面へ存在していたノーツ ID 集合
     @ObservationIgnored private(set) var lastBeforeUndoRedoNoteIDs: Set<NoteID> = []
     /// 譜面変更確定時に EditorState へ通知 (選択掃除・キー音ダーティ・先読み予約等)
@@ -218,12 +222,15 @@ final class ChartDocument {
     // MARK: - Undo / Redo
 
     private func makeCurrentSnapshot() -> ChartSnapshot {
-        ChartSnapshot(
+        let ls = layerStateProvider()
+        return ChartSnapshot(
             notes: chart.notes,
             times: chart.times,
             effects: chart.effects,
             selectedIDs: selectedIDsProvider(),
-            orderIDs: orderIDsProvider()
+            orderIDs: orderIDsProvider(),
+            hasLayer2: ls.hasLayer2,
+            activeLayer: ls.activeLayer
         )
     }
 
@@ -251,11 +258,13 @@ final class ChartDocument {
         chart.effects = s.effects
         lastRestoredSelectedIDs = s.selectedIDs
         lastRestoredOrderIDs = s.orderIDs
+        lastRestoredLayerState = (s.hasLayer2, s.activeLayer)
         undoCount = history.undoCount
         redoCount = history.redoCount
         commitChartChange()
         lastRestoredSelectedIDs = []
         lastRestoredOrderIDs = []
+        lastRestoredLayerState = nil
         lastBeforeUndoRedoNoteIDs = []
         return true
     }
@@ -270,11 +279,13 @@ final class ChartDocument {
         chart.effects = s.effects
         lastRestoredSelectedIDs = s.selectedIDs
         lastRestoredOrderIDs = s.orderIDs
+        lastRestoredLayerState = (s.hasLayer2, s.activeLayer)
         undoCount = history.undoCount
         redoCount = history.redoCount
         commitChartChange()
         lastRestoredSelectedIDs = []
         lastRestoredOrderIDs = []
+        lastRestoredLayerState = nil
         lastBeforeUndoRedoNoteIDs = []
         return true
     }
@@ -447,8 +458,9 @@ final class ChartDocument {
         let name = mcName
         let url = mcURL
         let base = baseline
+        let ls = layerStateProvider()
         Self.saveQueue.async { [weak self] in
-            let r = Self.writeChart(snapshot, name: name, url: url, baseline: base)
+            let r = Self.writeChart(snapshot, name: name, url: url, baseline: base, layerState: ls)
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 guard self.saveGeneration == gen else { return }
@@ -466,7 +478,8 @@ final class ChartDocument {
         let name = mcName
         let url = mcURL
         let base = baseline
-        let r = Self.saveQueue.sync { Self.writeChart(snapshot, name: name, url: url, baseline: base) }
+        let ls = layerStateProvider()
+        let r = Self.saveQueue.sync { Self.writeChart(snapshot, name: name, url: url, baseline: base, layerState: ls) }
         saveState = r.state
         if r.conflict { onConflictDetected?() }
     }
@@ -483,6 +496,7 @@ final class ChartDocument {
         let name = mcName
         let url = mcURL
         let base = baseline
+        let ls = layerStateProvider()
 
         var bgTaskID: UIBackgroundTaskIdentifier = .invalid
         let finishTask = {
@@ -497,7 +511,7 @@ final class ChartDocument {
         }
 
         Self.saveQueue.async { [weak self] in
-            let r = Self.writeChart(snapshot, name: name, url: url, baseline: base)
+            let r = Self.writeChart(snapshot, name: name, url: url, baseline: base, layerState: ls)
             DispatchQueue.main.async {
                 defer { finishTask() }
                 guard let self = self else { return }
@@ -575,6 +589,7 @@ final class ChartDocument {
         let name = mcName
         let url = mcURL
         let base = baseline
+        let ls = layerStateProvider()
         let audioURL = oggURL
         let audioName = snapshot.soundFile.isEmpty ? oggFileName : snapshot.soundFile
         let imageURL = bgURL
@@ -586,7 +601,9 @@ final class ChartDocument {
             () throws -> (url: URL, state: SaveState, conflict: Bool) in
             let mcData = try snapshot.serialized()
             let saveResult = Self.saveQueue.sync {
-                Self.writeSerializedChart(mcData, name: name, url: url, baseline: base)
+                let r = Self.writeSerializedChart(mcData, name: name, url: url, baseline: base)
+                Self.persistLayerSidecar(chart: snapshot, serializedMCData: mcData, url: url, layerState: ls)
+                return r
             }
             let mczURL = try Self.buildPackage(
                 mcData: mcData,
@@ -609,10 +626,52 @@ final class ChartDocument {
 
     // MARK: - 静的 I/O ヘルパー
 
-    private static func writeChart(_ chart: ChartData, name: String, url: URL, baseline: DiskBaseline) -> (state: SaveState, conflict: Bool) {
+    /// レイヤー作成・切替・統合など `.mc` 自体を書き換えない操作時に補助ファイルだけ保存する
+    func saveLayers(hasLayer2: Bool, activeLayer: Int, sync: Bool = false) {
+        let snapshot = chart
+        let url = mcURL
+        let ls = (hasLayer2: hasLayer2, activeLayer: activeLayer)
+        let work = {
+            Self.persistLayerSidecar(chart: snapshot, serializedMCData: nil, url: url, layerState: ls)
+        }
+        if sync {
+            Self.saveQueue.sync(execute: work)
+        } else {
+            Self.saveQueue.async(execute: work)
+        }
+    }
+
+    private static func persistLayerSidecar(
+        chart: ChartData,
+        serializedMCData: Data?,
+        url: URL,
+        layerState: (hasLayer2: Bool, activeLayer: Int)
+    ) {
+        if layerState.hasLayer2 {
+            let store = LayerPersistence.makeStoreData(
+                from: chart,
+                serializedMCData: serializedMCData,
+                hasLayer2: true,
+                activeLayer: layerState.activeLayer
+            )
+            LayerPersistence.save(store, for: url)
+        } else {
+            LayerPersistence.delete(for: url)
+        }
+    }
+
+    private static func writeChart(
+        _ chart: ChartData,
+        name: String,
+        url: URL,
+        baseline: DiskBaseline,
+        layerState: (hasLayer2: Bool, activeLayer: Int) = (false, 1)
+    ) -> (state: SaveState, conflict: Bool) {
         do {
             let data = try chart.serialized()
-            return writeSerializedChart(data, name: name, url: url, baseline: baseline)
+            let r = writeSerializedChart(data, name: name, url: url, baseline: baseline)
+            persistLayerSidecar(chart: chart, serializedMCData: data, url: url, layerState: layerState)
+            return r
         } catch {
             return (.failed, false)
         }

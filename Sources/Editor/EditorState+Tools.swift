@@ -950,18 +950,20 @@ extension EditorState {
     func addNote(_ n: Note) {
         guard n.beat.value.isFinite else { return }
         if clampToSongLength && n.beat.value < 0 { return }
+        var note = n
+        note.layer = currentPlacementLayer
         // 同じ位置・同じ幅・同じ種類のタップがもうあれば置かない。全ノーツを調べず、同じ拍にあるものだけを調べる
         // (スライドは対象外。タップ / ウィップは、始点の拍だけの範囲を持つので、同じ拍で探すと見つかる)
-        if n.segs.isEmpty {
-            let v = n.beat.value
+        if note.segs.isEmpty {
+            let v = note.beat.value
             for i in notesOverlapping(lo: v - 1e-9, hi: v + 1e-9) {
                 let e = chart.notes[i]
-                if isNoteLocked(e.id) { continue }
-                if e.beat == n.beat && e.x == n.x && e.w == n.w && e.type == n.type && e.segs.isEmpty { return }
+                if isNoteLocked(e) { continue }
+                if e.beat == note.beat && e.x == note.x && e.w == note.w && e.type == note.type && e.segs.isEmpty { return }
             }
         }
         pushUndo()
-        chart.notes.append(n)
+        chart.notes.append(note)
         chartChanged()
     }
 
@@ -1199,10 +1201,12 @@ extension EditorState {
         pasted.reserveCapacity(clip.count)
         var newNotes: [Note] = []
         newNotes.reserveCapacity(clip.count)
+        let targetLayer = currentPlacementLayer
         for n in clip {
             var m = n
             m.beat = base + n.beat
             m.id = NoteIDGen.next()          // 元のノーツと同じ id にならないように付け直す
+            m.layer = targetLayer            // 貼り付け先は現在のアクティブレイヤー
             pasted.insert(m.id)
             newNotes.append(m)
         }
@@ -1285,9 +1289,9 @@ extension EditorState {
         var created: [Note] = []
         for i in slides {
             let n = chart.notes[i]
-            created.append(Note(beat: n.beat, x: n.x, w: n.w, type: 4))
+            created.append(Note(beat: n.beat, x: n.x, w: n.w, type: 4, layer: n.layer))
             for s in n.segs {
-                created.append(Note(beat: n.beat + s.beat, x: max(0, min(255, n.x + s.x)), w: n.w, type: 4))
+                created.append(Note(beat: n.beat + s.beat, x: max(0, min(255, n.x + s.x)), w: n.w, type: 4, layer: n.layer))
             }
         }
         for i in slides.sorted(by: >) { chart.notes.remove(at: i) }
@@ -1318,7 +1322,7 @@ extension EditorState {
             segs.append(Seg(beat: n.beat - first.beat, x: n.x - first.x))
         }
         pushUndo()
-        let slide = Note(beat: first.beat, x: first.x, w: first.w, type: nil, segs: segs)
+        let slide = Note(beat: first.beat, x: first.x, w: first.w, type: nil, segs: segs, layer: first.layer)
         for i in wipes.sorted(by: >) { chart.notes.remove(at: i) }
         chart.notes.append(slide)
         selectedIDs.insert(slide.id)                       // 消えたWipeの分は chartChanged の中で選択から外れる
@@ -1366,7 +1370,7 @@ extension EditorState {
         if let i = slideDraftIndex() {
             chart.notes[i].segs.append(seg)
         } else {
-            var n = Note(beat: base.beat, x: base.x, w: base.w, type: nil, segs: [seg])
+            var n = Note(beat: base.beat, x: base.x, w: base.w, type: nil, segs: [seg], layer: currentPlacementLayer)
             n.id = d.noteID
             chart.notes.append(n)
         }
