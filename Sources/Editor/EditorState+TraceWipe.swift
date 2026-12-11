@@ -30,7 +30,7 @@ extension EditorState {
         tools.rangeEnd = nil
         tools.slideDraft = nil
         tools.modifySlideID = nil
-        tools.modifySegIndex = nil
+        tools.modifyPoint = nil
 
         // モード突入前に未保存の予約タイマーが残っていたら先に確定保存し、
         // モード中に一時盤面 (editingChart) が .mc へ上書きされる競合を防ぐ
@@ -75,7 +75,7 @@ extension EditorState {
         tools.stashedSelectedIDs = []
         tools.orderIDs = []
         tools.modifySlideID = nil
-        tools.modifySegIndex = nil
+        tools.modifyPoint = nil
         tools.lassoPoints = []
         tools.rangeStart = nil
         tools.rangeEnd = nil

@@ -204,13 +204,13 @@ final class Milestone2Tests: XCTestCase {
         tools.selectedIDs = [42]
         tools.tool = .slideModify
         XCTAssertEqual(tools.modifySlideID, 42)
-        tools.modifySegIndex = 1
+        tools.modifyPoint = .seg(1)
         tools.tool = .addSegment
         XCTAssertEqual(tools.modifySlideID, 42, ".slideModify -> .addSegment でターゲットが維持されること")
-        XCTAssertNil(tools.modifySegIndex)
+        XCTAssertNil(tools.modifyPoint)
         tools.tool = .unselected
         XCTAssertNil(tools.modifySlideID)
-        XCTAssertNil(tools.modifySegIndex)
+        XCTAssertNil(tools.modifyPoint)
 
         // .addSegment への直接突入でも単一選択スライドが自動ターゲット化される
         tools.selectedIDs = [42]

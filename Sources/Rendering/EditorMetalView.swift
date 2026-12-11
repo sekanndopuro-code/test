@@ -415,7 +415,7 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
                 _ = t.orderIDs
                 _ = t.slideDraft
                 _ = t.modifySlideID
-                _ = t.modifySegIndex
+                _ = t.modifyPoint
                 _ = t.gridLines
                 _ = t.lassoPoints
                 _ = t.rangeStart
@@ -1670,8 +1670,24 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
             guard state.tool.isSlideEditTool, let id = state.modifySlideID,
                   let ni = state.indexOfNote(id: id) else { return }
             let n = state.chart.notes[ni]
+            let headGrabbed = (state.modifyPoint == .head)
+            if headGrabbed || LaneRenderer.drawSegRings {
+                let py = g.py(n.beat.value)
+                if py >= -20 && py <= g.H + 20 {
+                    let px = ox + Float(g.px(Double(n.x)))
+                    Self.appendCircleRing(
+                        &verts,
+                        cx: px,
+                        cy: Float(py),
+                        radius: 15,
+                        lineWidth: headGrabbed ? 3.0 : 2.0,
+                        segments: 28,
+                        color: headGrabbed ? .white : .laneCyan
+                    )
+                }
+            }
             for j in n.segs.indices {
-                let grabbed = (j == state.modifySegIndex)
+                let grabbed = (state.modifyPoint == .seg(j))
                 if !grabbed && !LaneRenderer.drawSegRings { continue }
                 let s = n.segs[j]
                 let py = g.py(n.beat.value + s.beat.value)

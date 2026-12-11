@@ -318,7 +318,7 @@ extension EditorState {
             return false
         case .segDrag:
             if dragMoved || segDragUndoPushed { return false }
-            modifySegIndex = nil
+            modifyPoint = nil
             segDragNoteID = nil
             segDragOrig = nil
             segDragUndoPushed = false
@@ -403,19 +403,29 @@ extension EditorState {
                 dragMode = .place
             }
         case .slideModify, .addSegment:
-            // seg (点) に触れたら、そのスライドが選択状態になり、そのまま点を動かせる (本家と同じ。先にスライドを選ぶ操作は要らない)。
-            // 点はどのスライドのものでもよい。点以外はタップ (始点で選択解除 / 別のスライドを選ぶ / seg を追加)
-            if let (i, j) = hitSegAny(at: p, g: g) {
+            // 始点または seg (点) に触れたら、そのスライドが選択状態になり、そのまま点を動かせる (先にスライドを選ぶ操作は要らない)。
+            // 点はどのスライドのものでもよい。点以外はタップ (リボンで選択解除 / 別のスライドを選ぶ / seg を追加)
+            if let (i, pt) = hitSegAny(at: p, g: g) {
                 let n = chart.notes[i]
-                let s = n.segs[j]
                 if modifySlideID != n.id { selectModifySlide(n.id) }
-                modifySegIndex = j                  // 掴んでいる点 (離すまで白い輪で目印)
+                modifyPoint = pt                    // 掴んでいる点 (離すまで白い輪で目印)
                 segDragNoteID = n.id
-                segDragIndex = j
-                segDragOrig = s
+                segDragPoint = pt
+                segDragOrig = SegDragSnapshot(headBeat: n.beat, headX: n.x, segs: n.segs)
+                let ptX: Int
+                let ptBeat: Double
+                switch pt {
+                case .head:
+                    ptX = n.x
+                    ptBeat = n.beat.value
+                case .seg(let j):
+                    let s = n.segs[j]
+                    ptX = n.x + s.x
+                    ptBeat = n.beat.value + s.beat.value
+                }
                 // 点の中心と指のずれを保つ (点が指の下に隠れても、触った瞬間に飛ばないように)
-                segDragGrab = CGSize(width: g.px(Double(n.x + s.x)) - p.x,
-                                     height: g.py(n.beat.value + s.beat.value) - p.y)
+                segDragGrab = CGSize(width: g.px(Double(ptX)) - p.x,
+                                     height: g.py(ptBeat) - p.y)
                 segDragUndoPushed = false
                 dragMode = .segDrag
             } else {
@@ -1409,15 +1419,15 @@ extension EditorState {
 
     func selectModifySlide(_ id: NoteID) {
         modifySlideID = id
-        modifySegIndex = nil
+        modifyPoint = nil
         selectedIDs = [id]
     }
 
-    /// 編集中のスライドの選択を外す (始点のタップ)
+    /// 編集中のスライドの選択を外す (リボン部分のタップ)
     func deselectModifySlide() {
         if let id = modifySlideID { selectedIDs.remove(id) }
         modifySlideID = nil
-        modifySegIndex = nil
+        modifyPoint = nil
     }
 
     /// Slide modify 中にレーンをタップしたとき (点の掴み・ドラッグは beginTouch で別に扱う)。
@@ -1600,11 +1610,11 @@ extension EditorState {
         return true
     }
 
-    /// 触れた位置にいちばん近い点 (seg) を、NoteIndex で近傍スライドに絞り込んで探す (26pt 以内)。(譜面上のインデックス, seg のインデックス)。
+    /// 触れた位置にいちばん近い点 (始点または seg) を、NoteIndex で近傍スライドに絞り込んで探す (26pt 以内)。
     /// ほぼ同じ距離なら、選択中のスライドの点を優先する (重なっていても、いま触っているスライドを動かせるように)
-    private func hitSegAny(at p: CGPoint, g: LaneGeo) -> (Int, Int)? {
+    private func hitSegAny(at p: CGPoint, g: LaneGeo) -> (Int, SlideModifyPoint)? {
         let reach: CGFloat = compactLayout ? 38 : 26
-        var best: (Int, Int)? = nil
+        var best: (Int, SlideModifyPoint)? = nil
         var bestScore = CGFloat.greatestFiniteMagnitude
         let allNotes = chart.notes
         let useSpatial = (g.fx == nil && g.ppb.isFinite && g.ppb > 0)
@@ -1623,6 +1633,21 @@ extension EditorState {
             if isNoteLocked(n.id) || !n.isSlide { continue }
             let sb = n.beat.value
             let bonus: CGFloat = (n.id == modifySlideID) ? 3 : 0
+
+            // 始点 (二分探索の外で判定する)
+            let hy = g.py(sb)
+            if abs(hy - p.y) <= reach {
+                let hx = g.px(Double(n.x))
+                let d = hypot(hx - p.x, hy - p.y)
+                if d < reach {
+                    let score = d - bonus
+                    if score < bestScore {
+                        bestScore = score
+                        best = (i, .head)
+                    }
+                }
+            }
+
             let segs = n.segs
             var startJ = 0
             let mono = useSpatial && segs.count > 16 && isNoteSegMonotone(at: i)
@@ -1647,70 +1672,120 @@ extension EditorState {
                 let score = d - bonus
                 if score < bestScore {
                     bestScore = score
-                    best = (i, j)
+                    best = (i, .seg(j))
                 }
             }
         }
         return best
     }
 
-    /// 点を指に合わせて動かす (10pt 以上動かしてから)。
+    /// 始点または seg を指に合わせて動かす (10pt 以上動かしてから)。
     /// 縦 (時間) は、SETTING の allowSegVerticalMove がオンのときだけ動かす。オフのときは掴んだ時の拍のまま、横だけ動く
     private func dragSeg(current: CGPoint, g: LaneGeo) {
         guard let id = segDragNoteID,
               let i = indexOfNote(id: id),
-              segDragIndex < chart.notes[i].segs.count else {
+              let snap = segDragOrig else {
             dragMode = .ignore                          // 対象が入れ替わっていたら (別の指で Undo された等) 中止する
             return
         }
         let n = chart.notes[i]
-        let cur = n.segs[segDragIndex]
-        var segBeat = segDragOrig?.beat ?? cur.beat     // 縦を許可しないときは、掴んだ時の拍 (吸着もさせない)
-        if allowSegVerticalMove {
-            var b = snapBeat(g.beatOf(current.y + segDragGrab.height))
-            if !allowUnorderedSeg {
-                // 時系列順でない位置には動かせない: 1つ前の点 (j == 0 なら始点) と、1つ後ろの seg の時間のあいだで止まる。
-                // もともと順番が崩れている側は縛らない (動かして直せるように)
-                let myBeat = n.beat + cur.beat
-                let j = segDragIndex
-                let prevBeat = j == 0 ? n.beat : n.beat + n.segs[j - 1].beat
-                if prevBeat <= myBeat && b < prevBeat { b = prevBeat }
-                if j + 1 < n.segs.count {
-                    let nextBeat = n.beat + n.segs[j + 1].beat
-                    if nextBeat >= myBeat && b > nextBeat { b = nextBeat }
+        switch segDragPoint {
+        case .head:
+            guard n.segs.count == snap.segs.count else {
+                dragMode = .ignore
+                return
+            }
+            var newBeat = snap.headBeat                 // 縦を許可しないときは、掴んだ時の拍 (吸着もさせない)
+            if allowSegVerticalMove {
+                var b = snapBeat(g.beatOf(current.y + segDragGrab.height))
+                if !allowUnorderedSeg, let first = snap.segs.first {
+                    // 時系列順でない位置には動かせない: 最初の seg (segs[0]) の時間を越えないように止める。
+                    // もともと順番が崩れている側は縛らない (動かして直せるように)
+                    let firstAbs = snap.headBeat + first.beat
+                    if firstAbs >= snap.headBeat && b > firstAbs { b = firstAbs }
+                }
+                newBeat = b
+            }
+            let q = snapNote(centerX: g.xOf(current.x + segDragGrab.width), widthUnits: n.w)
+            if newBeat == n.beat && q.x == n.x { return }
+            if !segDragUndoPushed {
+                pushUndo()                              // 動かす前の状態を積む (指を離すまでが Undo 1回分)
+                segDragUndoPushed = true
+            }
+            let dBeat = newBeat - snap.headBeat
+            let dX = q.x - snap.headX
+            document.mutateNotesInPlace { notes in
+                notes[i].beat = newBeat
+                notes[i].x = q.x
+                for k in notes[i].segs.indices {
+                    notes[i].segs[k].beat = snap.segs[k].beat - dBeat
+                    notes[i].segs[k].x = snap.segs[k].x - dX
                 }
             }
-            segBeat = b - n.beat
-        }
-        let q = snapNote(centerX: g.xOf(current.x + segDragGrab.width), widthUnits: n.w)
-        let newSeg = Seg(beat: segBeat, x: q.x - n.x)
-        if newSeg.beat == cur.beat && newSeg.x == cur.x { return }
-        if !segDragUndoPushed {
-            pushUndo()                                  // 動かす前の状態を積む (指を離すまでが Undo 1回分)
-            segDragUndoPushed = true
-        }
-        let segIdx = segDragIndex
-        document.mutateNotesInPlace { notes in
-            notes[i].segs[segIdx] = newSeg
+
+        case .seg(let segIdx):
+            guard segIdx < n.segs.count, segIdx < snap.segs.count else {
+                dragMode = .ignore
+                return
+            }
+            let cur = n.segs[segIdx]
+            var segBeat = snap.segs[segIdx].beat        // 縦を許可しないときは、掴んだ時の拍 (吸着もさせない)
+            if allowSegVerticalMove {
+                var b = snapBeat(g.beatOf(current.y + segDragGrab.height))
+                if !allowUnorderedSeg {
+                    // 時系列順でない位置には動かせない: 1つ前の点 (j == 0 なら始点) と、1つ後ろの seg の時間のあいだで止まる。
+                    // もともと順番が崩れている側は縛らない (動かして直せるように)
+                    let myBeat = n.beat + cur.beat
+                    let prevBeat = segIdx == 0 ? n.beat : n.beat + n.segs[segIdx - 1].beat
+                    if prevBeat <= myBeat && b < prevBeat { b = prevBeat }
+                    if segIdx + 1 < n.segs.count {
+                        let nextBeat = n.beat + n.segs[segIdx + 1].beat
+                        if nextBeat >= myBeat && b > nextBeat { b = nextBeat }
+                    }
+                }
+                segBeat = b - n.beat
+            }
+            let q = snapNote(centerX: g.xOf(current.x + segDragGrab.width), widthUnits: n.w)
+            let newX = q.x - n.x
+            if segBeat == cur.beat && newX == cur.x { return }
+            if !segDragUndoPushed {
+                pushUndo()                              // 動かす前の状態を積む (指を離すまでが Undo 1回分)
+                segDragUndoPushed = true
+            }
+            document.mutateNotesInPlace { notes in
+                notes[i].segs[segIdx].beat = segBeat
+                notes[i].segs[segIdx].x = newX
+            }
         }
     }
 
     private func finishSegDrag() {
-        modifySegIndex = nil                            // 掴んでいた点の目印 (白い輪) を消す
+        modifyPoint = nil                               // 掴んでいた点の目印 (白い輪) を消す
         let pushed = segDragUndoPushed
         let orig = segDragOrig
         let id = segDragNoteID
+        let pt = segDragPoint
         segDragNoteID = nil
         segDragOrig = nil
         segDragUndoPushed = false
         if !pushed { return }
-        if let id = id, let o = orig,
-           let i = indexOfNote(id: id),
-           segDragIndex < chart.notes[i].segs.count {
-            let s = chart.notes[i].segs[segDragIndex]
-            if s.beat == o.beat && s.x == o.x {
-                dropLastUndo()                          // 元の位置に戻して離した → 何も変わっていない
-                return
+        if let id = id, let o = orig, let i = indexOfNote(id: id) {
+            let n = chart.notes[i]
+            switch pt {
+            case .head:
+                if n.beat == o.headBeat && n.x == o.headX {
+                    dropLastUndo()                      // 元の位置に戻して離した → 何も変わっていない
+                    return
+                }
+            case .seg(let segIdx):
+                if segIdx < n.segs.count, segIdx < o.segs.count {
+                    let s = n.segs[segIdx]
+                    let os = o.segs[segIdx]
+                    if s.beat == os.beat && s.x == os.x {
+                        dropLastUndo()                  // 元の位置に戻して離した → 何も変わっていない
+                        return
+                    }
+                }
             }
         }
         chartChanged()

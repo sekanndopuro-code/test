@@ -261,7 +261,7 @@ final class EditorState {
     var selectedIDs: Set<NoteID> { get { tools.selectedIDs } set { tools.selectedIDs = newValue } }
     var orderIDs: [NoteID] { get { tools.orderIDs } set { tools.orderIDs = newValue } }
     var modifySlideID: NoteID? { get { tools.modifySlideID } set { tools.modifySlideID = newValue } }
-    var modifySegIndex: Int? { get { tools.modifySegIndex } set { tools.modifySegIndex = newValue } }
+    var modifyPoint: SlideModifyPoint? { get { tools.modifyPoint } set { tools.modifyPoint = newValue } }
     var gridLines: Int { get { tools.gridLines } set { tools.gridLines = newValue } }
     var gridAlign: Bool { get { tools.gridAlign } set { tools.gridAlign = newValue } }
     var widthUnits: Int { get { tools.widthUnits } set { tools.widthUnits = newValue } }
@@ -286,8 +286,8 @@ final class EditorState {
     var moveLastDelta: Beat { get { tools.moveLastDelta } set { tools.moveLastDelta = newValue } }
     var moveLastDX: Int { get { tools.moveLastDX } set { tools.moveLastDX = newValue } }
     var segDragNoteID: NoteID? { get { tools.segDragNoteID } set { tools.segDragNoteID = newValue } }
-    var segDragIndex: Int { get { tools.segDragIndex } set { tools.segDragIndex = newValue } }
-    var segDragOrig: Seg? { get { tools.segDragOrig } set { tools.segDragOrig = newValue } }
+    var segDragPoint: SlideModifyPoint { get { tools.segDragPoint } set { tools.segDragPoint = newValue } }
+    var segDragOrig: SegDragSnapshot? { get { tools.segDragOrig } set { tools.segDragOrig = newValue } }
     var segDragGrab: CGSize { get { tools.segDragGrab } set { tools.segDragGrab = newValue } }
     var segDragUndoPushed: Bool { get { tools.segDragUndoPushed } set { tools.segDragUndoPushed = newValue } }
     var widthTargets: [(index: Int, orig: Note)] { get { tools.widthTargets } set { tools.widthTargets = newValue } }
@@ -1009,7 +1009,7 @@ final class EditorState {
             slideDraft = nil
             return
         }
-        tools.modifySegIndex = nil
+        tools.modifyPoint = nil
         isApplyingUndoRedo = true
         defer { isApplyingUndoRedo = false }
         _ = document.undo()
@@ -1028,7 +1028,7 @@ final class EditorState {
             return
         }
         guard !pluginRunning else { return }
-        tools.modifySegIndex = nil
+        tools.modifyPoint = nil
         isApplyingUndoRedo = true
         defer { isApplyingUndoRedo = false }
         _ = document.redo()
@@ -1045,8 +1045,13 @@ final class EditorState {
         beforeNoteIDs: Set<NoteID> = []
     ) {
         if let id = tools.modifySlideID, indexOfNote(id: id) == nil { tools.modifySlideID = nil }
-        if let j = tools.modifySegIndex {
-            if let i = modifySlideIndex, j < document.chart.notes[i].segs.count {} else { tools.modifySegIndex = nil }
+        if let pt = tools.modifyPoint {
+            switch pt {
+            case .head:
+                if modifySlideIndex == nil { tools.modifyPoint = nil }
+            case .seg(let j):
+                if let i = modifySlideIndex, j >= 0, j < document.chart.notes[i].segs.count {} else { tools.modifyPoint = nil }
+            }
         }
         var existingCache: Set<NoteID>? = nil
         func existingIDs() -> Set<NoteID> {

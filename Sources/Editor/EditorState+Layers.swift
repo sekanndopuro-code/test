@@ -80,7 +80,7 @@ extension EditorState {
         tools.orderIDs = []
         tools.slideDraft = nil
         tools.modifySlideID = nil
-        tools.modifySegIndex = nil
+        tools.modifyPoint = nil
         tools.lassoPoints = []
         tools.rangeStart = nil
         tools.rangeEnd = nil

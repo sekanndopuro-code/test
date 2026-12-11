@@ -979,10 +979,10 @@ final class Milestone4Tests: XCTestCase {
         let dragStart = CGPoint(x: g.px(100), y: g.py(2))
         let dragEnd = CGPoint(x: g.px(150), y: g.py(2))
         state.laneTouch(start: dragStart, current: dragStart, size: size, phase: .began)
-        XCTAssertEqual(state.modifySegIndex, 0)
+        XCTAssertEqual(state.modifyPoint, .seg(0))
         state.laneTouch(start: dragStart, current: dragEnd, size: size, phase: .changed)
         state.laneTouch(start: dragStart, current: dragEnd, size: size, phase: .ended)
-        XCTAssertNil(state.modifySegIndex)
+        XCTAssertNil(state.modifyPoint)
         XCTAssertEqual(state.chart.notes[0].segs[0].x, 70)
 
         // 3) Undo で移動→追加の順に戻る
@@ -1127,5 +1127,89 @@ final class NegativeBeatEditingTests: XCTestCase {
         let ranges = LaneRenderer.fxRanges(g, fx, minSec: -10.0, totalSec: 60.0)
         XCTAssertFalse(ranges.isEmpty)
         XCTAssertTrue(ranges.contains { $0.lo <= -20.0 && $0.hi >= -20.0 })
+    }
+
+    func testSlideModifyAndAddSegmentHeadDragRecalculatesSegs() {
+        let slide = Note(
+            beat: Beat(2, 0, 1),
+            x: 80,
+            w: 40,
+            segs: [
+                Seg(beat: Beat(2, 0, 1), x: 40, extra: ["tag": .string("keep")]), // 絶対拍 4, 絶対 x 120
+                Seg(beat: Beat(4, 0, 1), x: 80)                                   // 絶対拍 6, 絶対 x 160
+            ]
+        )
+        let state = makeEditorState(notes: [slide])
+        state.editing = true
+        state.gridAlign = false
+        state.snapDen = 4
+        state.allowSegVerticalMove = false
+        state.allowUnorderedSeg = false
+        state.tool = .slideModify
+
+        let size = CGSize(width: 400, height: 800)
+        let g = state.geo(size)
+
+        // 1) allowSegVerticalMove = false: 始点ドラッグは横だけ動き、seg 群の絶対座標と extra が保たれる
+        let headStart = CGPoint(x: g.px(80), y: g.py(2))
+        let headHorizTarget = CGPoint(x: g.px(110), y: g.py(3)) // 縦にもずらすが縦移動オフなので拍は維持
+        state.laneTouch(start: headStart, current: headStart, size: size, phase: .began)
+        XCTAssertEqual(state.modifySlideID, slide.id)
+        XCTAssertEqual(state.modifyPoint, .head)
+        state.laneTouch(start: headStart, current: headHorizTarget, size: size, phase: .changed)
+        state.laneTouch(start: headStart, current: headHorizTarget, size: size, phase: .ended)
+        XCTAssertNil(state.modifyPoint)
+        XCTAssertEqual(state.chart.notes[0].beat, Beat(2, 0, 1))
+        XCTAssertEqual(state.chart.notes[0].x, 110)
+        XCTAssertEqual(state.chart.notes[0].segs[0].beat, Beat(2, 0, 1))
+        XCTAssertEqual(state.chart.notes[0].segs[0].x, 10)  // 110 + 10 == 120
+        XCTAssertEqual(state.chart.notes[0].segs[0].extra["tag"], .string("keep"))
+        XCTAssertEqual(state.chart.notes[0].segs[1].beat, Beat(4, 0, 1))
+        XCTAssertEqual(state.chart.notes[0].segs[1].x, 50)  // 110 + 50 == 160
+
+        // Undo で始点と seg 列が元に戻る
+        state.undo()
+        XCTAssertEqual(state.chart.notes[0].x, 80)
+        XCTAssertEqual(state.chart.notes[0].segs[0].x, 40)
+        XCTAssertEqual(state.chart.notes[0].segs[1].x, 80)
+
+        // 2) allowSegVerticalMove = true, allowUnorderedSeg = false: 縦移動可・segs[0] の拍 (4) で止まる
+        state.allowSegVerticalMove = true
+        let headVertOver = CGPoint(x: g.px(100), y: g.py(5)) // segs[0] の拍 4 を越えてドラッグ
+        state.laneTouch(start: headStart, current: headStart, size: size, phase: .began)
+        state.laneTouch(start: headStart, current: headVertOver, size: size, phase: .changed)
+        state.laneTouch(start: headStart, current: headVertOver, size: size, phase: .ended)
+        XCTAssertEqual(state.chart.notes[0].beat, Beat(4, 0, 1))
+        XCTAssertEqual(state.chart.notes[0].x, 100)
+        XCTAssertEqual(state.chart.notes[0].segs[0].beat, Beat(0, 0, 1)) // 絶対拍 4 を維持
+        XCTAssertEqual(state.chart.notes[0].segs[0].x, 20)               // 絶対 x 120 を維持
+        XCTAssertEqual(state.chart.notes[0].segs[1].beat, Beat(2, 0, 1)) // 絶対拍 6 を維持
+        XCTAssertEqual(state.chart.notes[0].segs[1].x, 60)               // 絶対 x 160 を維持
+
+        // 3) allowUnorderedSeg = true: segs[0] の拍を越えて動かせる (segs[0].beat がマイナスになる)
+        state.allowUnorderedSeg = true
+        let headFrom4 = CGPoint(x: g.px(100), y: g.py(4))
+        let headTo5 = CGPoint(x: g.px(100), y: g.py(5))
+        state.laneTouch(start: headFrom4, current: headFrom4, size: size, phase: .began)
+        state.laneTouch(start: headFrom4, current: headTo5, size: size, phase: .changed)
+        state.laneTouch(start: headFrom4, current: headTo5, size: size, phase: .ended)
+        XCTAssertEqual(state.chart.notes[0].beat, Beat(5, 0, 1))
+        XCTAssertEqual(state.chart.notes[0].segs[0].beat, Beat(-1, 0, 1)) // 絶対拍 4 を維持
+        XCTAssertEqual(state.chart.notes[0].segs[1].beat, Beat(1, 0, 1))  // 絶対拍 6 を維持
+
+        // 4) Add segment ツールでも始点単体ドラッグが動作する
+        state.tool = .addSegment
+        let headAt5 = CGPoint(x: g.px(100), y: g.py(5))
+        let headBackTo3 = CGPoint(x: g.px(90), y: g.py(3))
+        state.laneTouch(start: headAt5, current: headAt5, size: size, phase: .began)
+        XCTAssertEqual(state.modifyPoint, .head)
+        state.laneTouch(start: headAt5, current: headBackTo3, size: size, phase: .changed)
+        state.laneTouch(start: headAt5, current: headBackTo3, size: size, phase: .ended)
+        XCTAssertEqual(state.chart.notes[0].beat, Beat(3, 0, 1))
+        XCTAssertEqual(state.chart.notes[0].x, 90)
+        XCTAssertEqual(state.chart.notes[0].segs[0].beat, Beat(1, 0, 1))  // 絶対拍 4 を維持
+        XCTAssertEqual(state.chart.notes[0].segs[0].x, 30)                // 絶対 x 120 を維持
+        XCTAssertEqual(state.chart.notes[0].segs[1].beat, Beat(3, 0, 1))  // 絶対拍 6 を維持
+        XCTAssertEqual(state.chart.notes[0].segs[1].x, 70)                // 絶対 x 160 を維持
     }
 }

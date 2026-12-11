@@ -2,6 +2,19 @@ import Foundation
 import CoreGraphics
 import Observation
 
+/// Slide modify / Add segment で掴んでいる点 (始点または seg インデックス)
+enum SlideModifyPoint: Equatable, Sendable {
+    case head
+    case seg(Int)
+}
+
+/// Slide modify / Add segment のドラッグ開始時スナップショット
+struct SegDragSnapshot: Sendable {
+    let headBeat: Beat
+    let headX: Int
+    let segs: [Seg]
+}
+
 /// 編集ツール・選択・投げ縄・時間範囲・クリップボード・ドラッグ一時状態を管理するストア。
 @Observable
 final class ToolState {
@@ -24,7 +37,7 @@ final class ToolState {
     var selectedIDs: Set<NoteID> = []
     var orderIDs: [NoteID] = []
     var modifySlideID: NoteID? = nil
-    var modifySegIndex: Int? = nil
+    var modifyPoint: SlideModifyPoint? = nil
     var gridLines: Int = 32
     var gridAlign: Bool = true
     var widthUnits: Int = 64
@@ -53,8 +66,8 @@ final class ToolState {
     @ObservationIgnored var moveLastDX: Int = 0
 
     @ObservationIgnored var segDragNoteID: NoteID? = nil
-    @ObservationIgnored var segDragIndex: Int = 0
-    @ObservationIgnored var segDragOrig: Seg? = nil
+    @ObservationIgnored var segDragPoint: SlideModifyPoint = .head
+    @ObservationIgnored var segDragOrig: SegDragSnapshot? = nil
     @ObservationIgnored var segDragGrab: CGSize = .zero
     @ObservationIgnored var segDragUndoPushed: Bool = false
 
@@ -80,7 +93,7 @@ final class ToolState {
         let isSlideEdit = newValue.isSlideEditTool
         if wasSlideEdit && !isSlideEdit { modifySlideID = nil }
         if oldValue == .plugin && newValue != .plugin { onLeaveInteractivePlugin?() }
-        if wasSlideEdit || isSlideEdit { modifySegIndex = nil }
+        if wasSlideEdit || isSlideEdit { modifyPoint = nil }
         if isSlideEdit, modifySlideID == nil, selectedIDs.count == 1, let id = selectedIDs.first,
            isSlideNote?(id) == true {
             modifySlideID = id
@@ -102,7 +115,7 @@ final class ToolState {
         modifySlideBeforeLaneTouch = nil
         orderIDs = []
         modifySlideID = nil
-        modifySegIndex = nil
+        modifyPoint = nil
         slideDraft = nil
         rangeStart = nil
         rangeEnd = nil

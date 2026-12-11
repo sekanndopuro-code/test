@@ -911,7 +911,7 @@ enum SettingItemID: String, CaseIterable, Identifiable {
         case .allowUnorderedSeg:
             return "オフのとき (初期値): 直前に置いた seg (終点) より前の時間には、seg を置けません。Slide ツールでは、そこをタップすると「完」と同じく配置を終えます。Slide modify では、そこをタップすると選択が外れます。seg を縦にドラッグしても、前後の seg の時間を越えません。オンにすると、時間を行ったり来たりする seg や、始点より前 (beat がマイナス) の seg も置けます。"
         case .allowSegVerticalMove:
-            return "オフのとき (初期値): Slide modify / Add segment で seg を動かしても、横 (x) にだけ動きます。時間 (拍) は変わりません。オンにすると、縦にも動かせます (1/n 拍に吸着)。"
+            return "オフのとき (初期値): Slide modify / Add segment で始点や seg を動かしても、横 (x) にだけ動きます。時間 (拍) は変わりません。オンにすると、縦にも動かせます (1/n 拍に吸着)。"
         case .addSegPromoteHead:
             return "オフのとき (初期値): Add segment で始点より前の空きスペースをタップすると選択を外します (別スライドならそちらを選択)。オンにすると、始点より前の空きスペースをタップした位置を新しい始点に繰り上げ、元の始点と既存 seg の相対位置を自動でずらします。"
         case .gridCenterAlign:
