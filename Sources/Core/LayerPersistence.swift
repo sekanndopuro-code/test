@@ -17,12 +17,12 @@ struct LayerNoteSignature: Codable, Hashable, Sendable {
     var segs: [SegSig]
 
     init(note: Note) {
-        self.beat = [note.beat.bar, note.beat.num, note.beat.den]
+        self.beat = [note.beat.m, note.beat.n, note.beat.d]
         self.x = note.x
         self.w = note.w
         self.type = (note.type == 0) ? nil : note.type
         self.segs = note.segs.map { s in
-            SegSig(beat: [s.beat.bar, s.beat.num, s.beat.den], x: s.x)
+            SegSig(beat: [s.beat.m, s.beat.n, s.beat.d], x: s.x)
         }
     }
 }
