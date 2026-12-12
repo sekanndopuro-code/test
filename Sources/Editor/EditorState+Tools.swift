@@ -289,7 +289,19 @@ extension EditorState {
             }
         case .segDrag:
             if dragMoved { dragSeg(current: current, g: g) }
-            if phase == .ended { finishSegDrag() }
+            if phase == .ended {
+                let wasSameSlideTap = !dragMoved
+                    && segDragNoteID != nil
+                    && segDragNoteID == tools.modifySlideBeforeLaneTouch
+                finishSegDrag()
+                if wasSameSlideTap {
+                    switch tool {
+                    case .slideModify: slideModifyTap(at: current, g: g)
+                    case .addSegment:  addSegmentTap(at: current, g: g)
+                    default: break
+                    }
+                }
+            }
         case .lasso:
             lassoTouch(current: current, g: g, ended: phase == .ended)
         case .plugin:
@@ -1376,10 +1388,15 @@ extension EditorState {
             return
         }
         let seg = Seg(beat: b - base.beat, x: x - base.x)
-        pushUndo()
         if let i = slideDraftIndex() {
+            guard !isNoteLocked(chart.notes[i].id) else {
+                slideDraft = nil
+                return
+            }
+            pushUndo()
             chart.notes[i].segs.append(seg)
         } else {
+            pushUndo()
             var n = Note(beat: base.beat, x: base.x, w: base.w, type: nil, segs: [seg], layer: currentPlacementLayer)
             n.id = d.noteID
             chart.notes.append(n)
@@ -1413,7 +1430,7 @@ extension EditorState {
 
     /// 編集中のスライドの、譜面上のインデックス (無ければ nil)
     var modifySlideIndex: Int? {
-        guard let id = modifySlideID else { return nil }
+        guard let id = modifySlideID, !isNoteLocked(id) else { return nil }
         return indexOfNote(id: id)
     }
 
@@ -1683,15 +1700,18 @@ extension EditorState {
     /// 縦 (時間) は、SETTING の allowSegVerticalMove がオンのときだけ動かす。オフのときは掴んだ時の拍のまま、横だけ動く
     private func dragSeg(current: CGPoint, g: LaneGeo) {
         guard let id = segDragNoteID,
+              !isNoteLocked(id),
               let i = indexOfNote(id: id),
               let snap = segDragOrig else {
-            dragMode = .ignore                          // 対象が入れ替わっていたら (別の指で Undo された等) 中止する
+            finishSegDrag()                             // 対象が入れ替わった・ロックされたら安全に確定して中止する
+            dragMode = .ignore
             return
         }
         let n = chart.notes[i]
         switch segDragPoint {
         case .head:
             guard n.segs.count == snap.segs.count else {
+                finishSegDrag()
                 dragMode = .ignore
                 return
             }
@@ -1725,6 +1745,7 @@ extension EditorState {
 
         case .seg(let segIdx):
             guard segIdx < n.segs.count, segIdx < snap.segs.count else {
+                finishSegDrag()
                 dragMode = .ignore
                 return
             }

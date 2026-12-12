@@ -1212,4 +1212,96 @@ final class NegativeBeatEditingTests: XCTestCase {
         XCTAssertEqual(state.chart.notes[0].segs[1].beat, Beat(3, 0, 1))  // 絶対拍 6 を維持
         XCTAssertEqual(state.chart.notes[0].segs[1].x, 70)                // 絶対 x 160 を維持
     }
+
+    func testSlideHeadDragUndoDuringDragDoesNotCorruptHistory() {
+        let slide = Note(
+            beat: Beat(2, 0, 1),
+            x: 80,
+            w: 40,
+            segs: [Seg(beat: Beat(2, 0, 1), x: 40)]
+        )
+        let state = makeEditorState(notes: [slide])
+        state.editing = true
+        state.gridAlign = false
+        state.snapDen = 4
+        state.allowSegVerticalMove = false
+        state.tool = .slideModify
+
+        // 先に 1 手分の正常な Undo 履歴を積む
+        state.addNote(Note(beat: Beat(6, 0, 1), x: 180, w: 40))
+        XCTAssertEqual(state.undoCount, 1)
+
+        let size = CGSize(width: 400, height: 800)
+        let g = state.geo(size)
+        let headStart = CGPoint(x: g.px(80), y: g.py(2))
+        let headMoved = CGPoint(x: g.px(120), y: g.py(2))
+        let headFurther = CGPoint(x: g.px(150), y: g.py(2))
+
+        // 始点ドラッグ中に指を離さず undo() を実行する
+        state.laneTouch(start: headStart, current: headStart, size: size, phase: .began)
+        state.laneTouch(start: headStart, current: headMoved, size: size, phase: .changed)
+        XCTAssertEqual(state.chart.notes[0].x, 120)
+        XCTAssertEqual(state.undoCount, 2)
+
+        state.undo()
+        XCTAssertEqual(state.chart.notes[0].x, 80, "ドラッグ中の undo で始点が元位置へ戻ること")
+        XCTAssertEqual(state.undoCount, 1, "直前の正常な Undo 履歴が維持されること")
+        XCTAssertNil(state.modifyPoint)
+
+        // そのまま指を動かして離しても、Undo 無しの上書きや dropLastUndo による履歴破壊が起きないこと
+        state.laneTouch(start: headStart, current: headFurther, size: size, phase: .changed)
+        state.laneTouch(start: headStart, current: headFurther, size: size, phase: .ended)
+        XCTAssertEqual(state.chart.notes[0].x, 80, "undo 後の残留タッチで始点が上書きされないこと")
+        XCTAssertEqual(state.undoCount, 1, "指を離したときに正常な Undo 履歴が誤削除されないこと")
+    }
+
+    func testAddSegmentTapNearHeadPromotesHeadAndShortSlideDeselects() {
+        // 1) Add segment: 始点直前 (reach 以内) の単タップで addSegPromoteHead が発火すること
+        let slide = Note(
+            beat: Beat(2, 0, 1),
+            x: 100,
+            w: 40,
+            segs: [Seg(beat: Beat(2, 0, 1), x: 20)]
+        )
+        let state = makeEditorState(notes: [slide])
+        state.editing = true
+        state.gridAlign = false
+        state.snapDen = 16
+        state.addSegPromoteHead = true
+        state.tool = .addSegment
+        state.selectModifySlide(slide.id)
+
+        let size = CGSize(width: 400, height: 800)
+        let g = state.geo(size)
+        // 拍 1 + 15/16 (始点 2.0 の 1/16 拍手前) が reach (26pt) 以内にあることを確認して単タップ
+        let headPt = CGPoint(x: g.px(100), y: g.py(2.0))
+        let nearBeforeHead = CGPoint(x: g.px(100), y: g.py(1.9375))
+        let dist = hypot(nearBeforeHead.x - headPt.x, nearBeforeHead.y - headPt.y)
+        XCTAssertLessThan(dist, 26.0, "テスト前提: タップ位置が始点の hitSegAny 半径内であること")
+
+        state.laneTouch(start: nearBeforeHead, current: nearBeforeHead, size: size, phase: .began)
+        state.laneTouch(start: nearBeforeHead, current: nearBeforeHead, size: size, phase: .ended)
+        XCTAssertEqual(state.chart.notes[0].beat, Beat(1, 15, 16), "始点近傍の単タップで始点繰り上げが発火すること")
+        XCTAssertEqual(state.chart.notes[0].segs.count, 2)
+
+        // 2) Slide modify: 短いスライドの始点/リボン上を単タップしたときに選択解除できること
+        let shortSlide = Note(
+            beat: Beat(2, 0, 1),
+            x: 100,
+            w: 40,
+            segs: [Seg(beat: Beat(0, 1, 16), x: 0)]
+        )
+        let st2 = makeEditorState(notes: [shortSlide])
+        st2.editing = true
+        st2.gridAlign = false
+        st2.allowUnorderedSeg = true
+        st2.tool = .slideModify
+        st2.selectModifySlide(shortSlide.id)
+
+        let g2 = st2.geo(size)
+        let shortHeadPt = CGPoint(x: g2.px(100), y: g2.py(2.0))
+        st2.laneTouch(start: shortHeadPt, current: shortHeadPt, size: size, phase: .began)
+        st2.laneTouch(start: shortHeadPt, current: shortHeadPt, size: size, phase: .ended)
+        XCTAssertNil(st2.modifySlideID, "選択中の短いスライドを単タップしたときに選択解除できること")
+    }
 }

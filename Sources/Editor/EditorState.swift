@@ -1005,6 +1005,7 @@ final class EditorState {
             return
         }
         guard !pluginRunning else { return }
+        flushActiveDragAndWidth()
         if slideDraft != nil && slideDraftIndex() == nil {
             slideDraft = nil
             return
@@ -1013,7 +1014,7 @@ final class EditorState {
         isApplyingUndoRedo = true
         defer { isApplyingUndoRedo = false }
         _ = document.undo()
-        if slideDraft != nil && slideDraftIndex() == nil {
+        if let d = slideDraft, slideDraftIndex() == nil || isNoteLocked(d.noteID) {
             slideDraft = nil
         }
     }
@@ -1028,10 +1029,14 @@ final class EditorState {
             return
         }
         guard !pluginRunning else { return }
+        flushActiveDragAndWidth()
         tools.modifyPoint = nil
         isApplyingUndoRedo = true
         defer { isApplyingUndoRedo = false }
         _ = document.redo()
+        if let d = slideDraft, slideDraftIndex() == nil || isNoteLocked(d.noteID) {
+            slideDraft = nil
+        }
     }
 
     func chartChanged() {
@@ -1044,7 +1049,14 @@ final class EditorState {
         snapshotOrderIDs: [NoteID] = [],
         beforeNoteIDs: Set<NoteID> = []
     ) {
-        if let id = tools.modifySlideID, indexOfNote(id: id) == nil { tools.modifySlideID = nil }
+        let locked = effectiveLockedNoteIDs
+        if let id = tools.modifySlideID, indexOfNote(id: id) == nil || locked.contains(id) {
+            tools.modifySlideID = nil
+            tools.modifyPoint = nil
+        }
+        if let d = tools.slideDraft, locked.contains(d.noteID) {
+            tools.slideDraft = nil
+        }
         if let pt = tools.modifyPoint {
             switch pt {
             case .head:
@@ -1060,7 +1072,6 @@ final class EditorState {
             existingCache = e
             return e
         }
-        let locked = effectiveLockedNoteIDs
         if preserveInStash && !tools.stashedSelectedIDs.isEmpty {
             let restored = tools.stashedSelectedIDs.intersection(existingIDs()).subtracting(locked)
             if !restored.isEmpty {

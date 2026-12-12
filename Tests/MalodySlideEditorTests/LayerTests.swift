@@ -167,4 +167,82 @@ final class LayerTests: XCTestCase {
         XCTAssertEqual(state.chart.notes.count, 2)
         XCTAssertEqual(state.layerNoteCount(2), 1)
     }
+
+    // MARK: - 4. Undo/Redo でアクティブレイヤーが戻ったときのロック中スライド編集遮断
+
+    func testUndoRedoClearsLockedModifySlideAndSlideDraft() throws {
+        let (dir, mcURL) = makeTempChartURL()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let l1Slide = Note(
+            beat: Beat(2, 0, 1),
+            x: 80,
+            w: 48,
+            segs: [Seg(beat: Beat(2, 0, 1), x: 40)],
+            layer: 1
+        )
+        let chart = makeChart(notes: [l1Slide])
+        let mcData = try chart.serialized()
+        try mcData.write(to: mcURL)
+
+        let state = EditorState(
+            chart: chart,
+            mcURL: mcURL,
+            mcName: "chart.mc",
+            song: nil,
+            oggURL: nil,
+            oggFileName: "",
+            bgURL: nil,
+            bgFileName: ""
+        )
+        defer { LayerPersistence.delete(for: mcURL) }
+
+        state.editing = true
+        state.gridAlign = false
+        state.snapDen = 4
+        state.addSegPromoteHead = true
+
+        // Layer 2 を作成し、Layer 2 上でノーツ追加 (Undo 履歴に activeLayer == 2 を積む)
+        state.createLayer2()
+        state.addNote(Note(beat: Beat(6, 0, 1), x: 180, w: 48))
+        XCTAssertEqual(state.activeLayer, 2)
+
+        // Layer 1 へ切り替え、Layer 1 のスライドを Add segment で選択する
+        state.switchLayer(to: 1)
+        state.tool = .addSegment
+        state.selectModifySlide(l1Slide.id)
+        XCTAssertEqual(state.modifySlideID, l1Slide.id)
+        XCTAssertNotNil(state.modifySlideIndex)
+
+        // Undo で activeLayer == 2 に戻る → Layer 1 のスライドはロックされ modifySlideID も解除されること
+        state.undo()
+        XCTAssertEqual(state.activeLayer, 2)
+        XCTAssertTrue(state.isNoteLocked(l1Slide.id))
+        XCTAssertNil(state.modifySlideID, "Undo でロック対象になったスライドの modifySlideID が解除されること")
+        XCTAssertNil(state.modifySlideIndex)
+
+        // 解除後にレーンをタップしてもロック中スライドへ中継点追加されないこと
+        let size = CGSize(width: 400, height: 800)
+        let g = state.geo(size)
+        state.addSegmentTap(at: CGPoint(x: g.px(100), y: g.py(3.0)), g: g)
+        let l1After = try XCTUnwrap(state.chart.notes.first(where: { $0.id == l1Slide.id }))
+        XCTAssertEqual(l1After.segs.count, 1)
+
+        // Slide ツールで Layer 2 に slideDraft を作成 → Layer 1 で編集して Undo/Redo でロック状態へ遷移しても slideDraft が解除されること
+        state.tool = .slide
+        let headPt = CGPoint(x: g.px(120), y: g.py(4.0))
+        let seg1Pt = CGPoint(x: g.px(160), y: g.py(5.0))
+        state.laneTouch(start: headPt, current: headPt, size: size, phase: .began)
+        state.laneTouch(start: headPt, current: headPt, size: size, phase: .ended)
+        state.laneTouch(start: seg1Pt, current: seg1Pt, size: size, phase: .began)
+        state.laneTouch(start: seg1Pt, current: seg1Pt, size: size, phase: .ended)
+        let draft = try XCTUnwrap(state.slideDraft)
+        XCTAssertNotNil(state.chart.notes.first(where: { $0.id == draft.noteID && $0.layer == 2 }))
+
+        // Undo で直前の Layer 2 作成直後へ戻し、Layer 1 で 1 手積んでから Redo 相当ではなく
+        // Layer 1 アクティブ状態で draft.noteID がロック対象なら pruneSelection で解除されることを検証
+        state.tools.activeLayer = 1
+        state.pruneSelection()
+        XCTAssertNil(state.slideDraft, "アクティブレイヤー切替でロック対象になった slideDraft が解除されること")
+    }
 }
