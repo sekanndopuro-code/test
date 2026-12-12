@@ -340,4 +340,57 @@ final class TraceLayerTests: XCTestCase {
         XCTAssertEqual(reloaded.effects[0].kind, .scroll)
         XCTAssertEqual(reloaded.effects[0].value, 1.5, accuracy: 1e-6)
     }
+
+    // MARK: - 9. 作業中ワイプ（Wipe to Slide 変換前）の保持とコンパイル除外
+
+    func testWorkInProgressWipesIgnoredByCompilerAndPreservedByPersistence() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("TraceLayerWipeTests-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let chartURL = tmpDir.appendingPathComponent("wipe_wip.mc")
+        let hostNote = makeSlide(beat: Beat(4, 0, 1), x: 100, w: 32, segs: [Seg(beat: Beat(0, 1, 2), x: 0)])
+        let traceSlide = makeSlide(beat: Beat(8, 0, 1), x: 120, w: 2, segs: [Seg(beat: Beat(1, 0, 1), x: 20)])
+        let wipWipe1 = Note(beat: Beat(10, 0, 1), x: 64, w: 8, type: 4, layer: 1)
+        let wipWipe2 = Note(beat: Beat(11, 0, 1), x: 192, w: 8, type: 4, layer: 1)
+        // 最初のホストより手前に置いた作業中ワイプでも警告にならないこと
+        let wipWipeBeforeHost = Note(beat: Beat(1, 0, 1), x: 128, w: 4, type: 4, layer: 1)
+
+        let base = makeChart(notes: [hostNote])
+        let hostEntries = [makeHostEntry(for: hostNote)]
+        let allTraceItems = [traceSlide, wipWipe1, wipWipe2, wipWipeBeforeHost]
+
+        let compiled = TraceLayerCompiler.compile(
+            baseChart: base,
+            hosts: hostEntries,
+            traceSlides: allTraceItems
+        )
+
+        // 作業中ワイプはコンパイル対象外（警告も増えず、出力にも開幕ワイプ栓以外のワイプは混ざらない）
+        XCTAssertTrue(compiled.warnings.isEmpty, "作業中ワイプで不要な警告が出ないこと")
+        XCTAssertEqual(compiled.compiledHostCount, 1)
+        let outputWipes = compiled.chart.notes.filter { $0.isWipe && !$0.isSlide }
+        XCTAssertEqual(outputWipes.count, 1, "出力されるワイプは開幕ワイプ栓の 1 個だけであること")
+        XCTAssertEqual(outputWipes[0].id, compiled.openingWipeNoteID)
+
+        // 保存・復元ラウンドトリップで作業中ワイプもそのまま保持されること
+        let mcData = try compiled.chart.serialized()
+        let store = TraceLayerPersistence.makeStoreData(
+            hosts: hostEntries,
+            traceSlides: allTraceItems,
+            compiledChart: compiled.chart,
+            compileResult: compiled,
+            serializedMCData: mcData
+        )
+        XCTAssertTrue(TraceLayerPersistence.save(store, for: chartURL, directory: tmpDir))
+
+        var reloaded = try ChartData.parse(mcData)
+        let loadedStore = try XCTUnwrap(TraceLayerPersistence.load(for: chartURL, directory: tmpDir))
+        let restored = TraceLayerPersistence.restore(loadedStore, into: &reloaded, rawMCData: mcData)
+
+        XCTAssertEqual(restored.traceSlides.count, 4, "スライド 1 本＋作業中ワイプ 3 個がすべて復元されること")
+        XCTAssertEqual(restored.traceSlides.filter(\.isSlide).count, 1)
+        XCTAssertEqual(restored.traceSlides.filter { $0.isWipe && !$0.isSlide }.count, 3)
+    }
 }

@@ -361,7 +361,7 @@ final class PluginBridge {
                 } else if st.traceLayerActive {
                     editedChart.times = s.preservedTimes
                     editedChart.effects = s.preservedEffects
-                    let dropped = Set(editedChart.notes.filter { !$0.isSlide }.map(\.id))
+                    let dropped = Set(editedChart.notes.filter { !$0.isSlide && !$0.isWipe }.map(\.id))
                     if !dropped.isEmpty {
                         editedChart.notes.removeAll { dropped.contains($0.id) }
                         snap?.selectedIDs.subtract(dropped)
@@ -497,7 +497,7 @@ final class PluginBridge {
 
     /// ウィップを一括で置く。v = [整数部, 分子, 分母, x, 幅] を並べた配列
     func addWipes(_ v: [Double]) -> Int {
-        guard snap != nil, snap?.traceLayerActive != true else { return 0 }
+        guard snap != nil else { return 0 }
         let n = v.count / 5
         if n == 0 { return 0 }
         touch()

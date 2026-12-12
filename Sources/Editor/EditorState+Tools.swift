@@ -163,7 +163,7 @@ extension EditorState {
             if ended && !moved { orderTap(at: current, g: g) }     // 「順番に選択」: タップしたスライドに番号を付ける
 
         case .note, .wipe:
-            if traceLayerActive { return }
+            if traceLayerActive && tool == .note { return }
             // 指を置いている間は何も描かない。指を離した時に初めてノーツが置かれる
             // tapDragThreshold 以上スワイプした場合は誤タップとみなし配置をキャンセルする
             if ended && !moved {
@@ -793,8 +793,8 @@ extension EditorState {
     }
 
     func toggleTool(_ t: EditTool) {
-        if traceLayerActive && (t == .note || t == .wipe) {
-            showToast("Trace タブではスライド系ツールのみ使用できます")
+        if traceLayerActive && t == .note {
+            showToast("Trace タブでは通常タップは配置できません（Slide / Wipe を使用してください）")
             return
         }
         tool = (tool == t) ? .unselected : t
@@ -1256,13 +1256,13 @@ extension EditorState {
         if traceWipeMode {
             source = clip.filter { $0.isWipe && !$0.isSlide }
         } else if traceLayerActive {
-            source = clip.filter { $0.isSlide }
+            source = clip.filter { $0.isSlide || $0.isWipe }
         } else {
             source = clip
         }
         if source.isEmpty {
             showToast(traceLayerActive
-                      ? "Trace タブではスライド以外のノーツを貼り付けできません"
+                      ? "Trace タブでは通常タップを貼り付けできません（Slide / Wipe のみ可）"
                       : "トレースモード中はワイプ以外のノーツを貼り付けできません")
             return
         }
@@ -1288,7 +1288,7 @@ extension EditorState {
         if traceWipeMode && source.count < clip.count {
             showToast("ワイプ \(source.count) 個のみ貼り付けました")
         } else if traceLayerActive && source.count < clip.count {
-            showToast("スライド \(source.count) 本のみ貼り付けました")
+            showToast("スライド・ワイプ \(source.count) 個のみ貼り付けました")
         } else {
             showToast("\(source.count) 個を貼り付けました")
         }
@@ -1360,10 +1360,6 @@ extension EditorState {
             showToast("トレースモード中は使用できません")
             return
         }
-        if traceLayerActive {
-            showToast("Trace タブでは使用できません")
-            return
-        }
         if isPlaying { pause() }
         let r = selectedIndices()
         if r.isEmpty {
@@ -1400,10 +1396,6 @@ extension EditorState {
     func wipeToSlide() {
         if traceWipeMode {
             showToast("トレースモード中は使用できません")
-            return
-        }
-        if traceLayerActive {
-            showToast("Trace タブでは使用できません")
             return
         }
         if isPlaying { pause() }

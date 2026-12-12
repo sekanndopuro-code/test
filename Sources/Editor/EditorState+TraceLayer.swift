@@ -54,7 +54,7 @@ extension EditorState {
             }
             return count
         }
-        return tools.traceSlides.count
+        return tools.traceSlides.filter(\.isSlide).count
     }
 
     /// 始点拍昇順に並べたホスト一覧（レーン上の Host #1, #2... 表示用）
@@ -189,8 +189,8 @@ extension EditorState {
         }
 
         tools.traceLayerActive = true
-        // Tap / Wipe ツールが選択されていたら Slide ツールへ切り替える
-        if tools.tool == .note || tools.tool == .wipe {
+        // 通常タップが選択されていたら Slide ツールへ切り替える（Wipe はそのまま使える）
+        if tools.tool == .note {
             tools.tool = .slide
         }
         markKeySoundsDirty()
@@ -218,14 +218,14 @@ extension EditorState {
         let hadEdits = document.undoCount > 0
         let entrySnap = tools.traceTabEntrySnapshot
 
-        // 盤面から編集済みトレーススライド（スライドのみ）を回収し、通常ノーツだけに戻す
+        // 盤面から編集済みトレース（スライド＋作業中のワイプ）を回収し、通常ノーツだけに戻す
         var normalNotes: [Note] = []
         var editedTraces: [Note] = []
         normalNotes.reserveCapacity(normalIDs.count)
         for n in document.chart.notes {
             if normalIDs.contains(n.id) {
                 normalNotes.append(n)
-            } else if n.isSlide {
+            } else if n.isSlide || n.isWipe {
                 var t = n
                 t.layer = 1
                 editedTraces.append(t)
@@ -282,7 +282,7 @@ extension EditorState {
             for n in document.chart.notes {
                 if normalIDs.contains(n.id) {
                     normalNotes.append(n)
-                } else if n.isSlide {
+                } else if n.isSlide || n.isWipe {
                     liveTraces.append(n)
                 }
             }

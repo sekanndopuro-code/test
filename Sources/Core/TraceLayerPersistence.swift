@@ -104,7 +104,7 @@ enum TraceLayerPersistence {
         return TraceLayerStoreData(
             version: 1,
             hosts: hosts,
-            traceSlides: traceSlides.filter(\.isSlide).map { TraceSavedNote(note: $0) },
+            traceSlides: traceSlides.filter { $0.isSlide || $0.isWipe }.map { TraceSavedNote(note: $0) },
             compiled: meta
         )
     }
