@@ -453,7 +453,7 @@ final class TraceLayerTests: XCTestCase {
 
     // MARK: - 11. 開幕ワイプ栓が Trace Wipe モードに誤認識されないこと（サイドカー無し時）
 
-    func testTraceWipeConverterIgnoresTraceSlideLayerOpeningWipePlug() {
+    func testTraceWipeConverterIgnoresTraceSlideLayerOpeningWipePlug() throws {
         let host = makeSlide(beat: Beat(4, 0, 1), x: 64, w: 32, segs: [Seg(beat: Beat(0, 1, 2), x: 0)])
         let trace = makeSlide(beat: Beat(8, 0, 1), x: 120, w: 2, segs: [Seg(beat: Beat(2, 0, 1), x: 20)])
         let compiled = TraceLayerCompiler.compile(
@@ -464,10 +464,15 @@ final class TraceLayerTests: XCTestCase {
 
         // サイドカー無しのコンパイル済み譜面を Trace Wipe で開いても、開幕ワイプ栓が吸い込まれないこと
         let extracted = TraceWipeConverter.extractForEditing(from: compiled.chart)
-        XCTAssertTrue(extracted.editableTraceIDs.isEmpty, "開幕ワイプ栓がトレースワイプとして誤抽出されないこと")
+        XCTAssertEqual(extracted.restoredCount, 0, "開幕ワイプ栓がトレースワイプとして誤抽出されないこと")
+        let plugID = try XCTUnwrap(compiled.openingWipeNoteID)
         XCTAssertTrue(
-            extracted.chart.notes.contains { $0.id == compiled.openingWipeNoteID },
-            "開幕ワイプ栓がそのままロック保護されて残ること"
+            extracted.editingChart.notes.contains { $0.id == plugID },
+            "開幕ワイプ栓がそのまま盤面に残ること"
+        )
+        XCTAssertTrue(
+            extracted.lockedNoteIDs.contains(plugID),
+            "開幕ワイプ栓がロック保護されること"
         )
     }
 
