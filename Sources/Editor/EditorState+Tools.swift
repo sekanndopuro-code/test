@@ -163,6 +163,7 @@ extension EditorState {
             if ended && !moved { orderTap(at: current, g: g) }     // 「順番に選択」: タップしたスライドに番号を付ける
 
         case .note, .wipe:
+            if traceLayerActive { return }
             // 指を置いている間は何も描かない。指を離した時に初めてノーツが置かれる
             // tapDragThreshold 以上スワイプした場合は誤タップとみなし配置をキャンセルする
             if ended && !moved {
@@ -456,13 +457,28 @@ extension EditorState {
         }
     }
 
+    /// 通常タブで編集・削除・変形から保護されるノーツか（ロック中、または未解除のトレースホスト）
+    func isNoteEditProtected(_ id: NoteID) -> Bool {
+        isNoteLocked(id) || (!tools.traceLayerActive && isTraceHost(id))
+    }
+
     /// 10pt 以上動かした時点で、移動を開始する (Undo は1回の移動につき1回分)
     private func beginMove() {
         var targets: [(index: Int, orig: Note)] = []
-        for i in chart.notes.indices where !isNoteLocked(chart.notes[i].id) && selectedIDs.contains(chart.notes[i].id) {
+        var skippedHost = false
+        for i in chart.notes.indices where selectedIDs.contains(chart.notes[i].id) {
+            let id = chart.notes[i].id
+            if isNoteLocked(id) { continue }
+            if isNoteEditProtected(id) {
+                skippedHost = true
+                continue
+            }
             targets.append((index: i, orig: chart.notes[i]))
         }
         guard let first = targets.first else {
+            if skippedHost {
+                showToast("ホスト登録中のスライドは移動できません（解除: More → Unset Trace Host）")
+            }
             dragMode = .ignore
             return
         }
@@ -685,8 +701,18 @@ extension EditorState {
             showToast("再生中は選択中のノーツの幅を変えられません。停止してから操作してください")
             return
         }
-        for i in chart.notes.indices where !isNoteLocked(chart.notes[i].id) && selectedIDs.contains(chart.notes[i].id) {
+        var skippedHost = false
+        for i in chart.notes.indices where selectedIDs.contains(chart.notes[i].id) {
+            let id = chart.notes[i].id
+            if isNoteLocked(id) { continue }
+            if isNoteEditProtected(id) {
+                skippedHost = true
+                continue
+            }
             widthTargets.append((index: i, orig: chart.notes[i]))
+        }
+        if widthTargets.isEmpty && skippedHost {
+            showToast("ホスト登録中のスライドは幅を変更できません（解除: More → Unset Trace Host）")
         }
     }
 
@@ -767,6 +793,10 @@ extension EditorState {
     }
 
     func toggleTool(_ t: EditTool) {
+        if traceLayerActive && (t == .note || t == .wipe) {
+            showToast("Trace タブではスライド系ツールのみ使用できます")
+            return
+        }
         tool = (tool == t) ? .unselected : t
     }
 
@@ -791,9 +821,14 @@ extension EditorState {
             showToast("再生中は編集できません。停止してから操作してください")
             return false
         }
-        let ids = selectedIDs.filter { !isNoteLocked($0) }
+        let hadProtectedHost = selectedIDs.contains { !isNoteLocked($0) && isNoteEditProtected($0) }
+        let ids = selectedIDs.filter { !isNoteEditProtected($0) }
         let before = chart.notes.count
         if !chart.notes.contains(where: { ids.contains($0.id) }) {
+            if hadProtectedHost {
+                showToast("ホスト登録中のスライドは削除できません（解除: More → Unset Trace Host）")
+                return false
+            }
             selectedIDs = []
             return true
         }
@@ -1217,9 +1252,18 @@ extension EditorState {
             showToast("コピーされたノーツがありません")
             return
         }
-        let source: [Note] = traceWipeMode ? clip.filter { $0.isWipe && !$0.isSlide } : clip
+        let source: [Note]
+        if traceWipeMode {
+            source = clip.filter { $0.isWipe && !$0.isSlide }
+        } else if traceLayerActive {
+            source = clip.filter { $0.isSlide }
+        } else {
+            source = clip
+        }
         if source.isEmpty {
-            showToast("トレースモード中はワイプ以外のノーツを貼り付けできません")
+            showToast(traceLayerActive
+                      ? "Trace タブではスライド以外のノーツを貼り付けできません"
+                      : "トレースモード中はワイプ以外のノーツを貼り付けできません")
             return
         }
         let base = snapBeat(currentBeat())
@@ -1243,6 +1287,8 @@ extension EditorState {
         chartChanged()
         if traceWipeMode && source.count < clip.count {
             showToast("ワイプ \(source.count) 個のみ貼り付けました")
+        } else if traceLayerActive && source.count < clip.count {
+            showToast("スライド \(source.count) 本のみ貼り付けました")
         } else {
             showToast("\(source.count) 個を貼り付けました")
         }
@@ -1275,9 +1321,14 @@ extension EditorState {
     /// 「線の鏡像」へ飛んで、鏡像から 1 ずれていた (グリッド線が 127.5 のような半端な位置にあるため)
     func flipHorizontal() {
         if isPlaying { pause() }
-        let targets = selectedIndices()
+        let rawTargets = selectedIndices()
+        let targets = rawTargets.filter { !isNoteEditProtected(chart.notes[$0].id) }
         if targets.isEmpty {
-            showToast("ノーツが選択されていません。反転するノーツを選択してください")
+            if !rawTargets.isEmpty {
+                showToast("ホスト登録中のスライドは反転できません（解除: More → Unset Trace Host）")
+            } else {
+                showToast("ノーツが選択されていません。反転するノーツを選択してください")
+            }
             return
         }
         var onGrid = gridAlign && gridLines >= 1
@@ -1309,15 +1360,24 @@ extension EditorState {
             showToast("トレースモード中は使用できません")
             return
         }
+        if traceLayerActive {
+            showToast("Trace タブでは使用できません")
+            return
+        }
         if isPlaying { pause() }
         let r = selectedIndices()
         if r.isEmpty {
             showToast("先にノーツを選択してください (Time range で範囲選択もできます)")
             return
         }
-        let slides = r.filter { chart.notes[$0].isSlide }
+        let allSlides = r.filter { chart.notes[$0].isSlide }
+        let slides = allSlides.filter { !isNoteEditProtected(chart.notes[$0].id) }
         if slides.isEmpty {
-            showToast("選択中のノーツにスライドがありません")
+            if !allSlides.isEmpty {
+                showToast("ホスト登録中のスライドは変換できません（解除: More → Unset Trace Host）")
+            } else {
+                showToast("選択中のノーツにスライドがありません")
+            }
             return
         }
         pushUndo()
@@ -1340,6 +1400,10 @@ extension EditorState {
     func wipeToSlide() {
         if traceWipeMode {
             showToast("トレースモード中は使用できません")
+            return
+        }
+        if traceLayerActive {
+            showToast("Trace タブでは使用できません")
             return
         }
         if isPlaying { pause() }
@@ -1406,7 +1470,7 @@ extension EditorState {
         }
         let seg = Seg(beat: b - base.beat, x: x - base.x)
         if let i = slideDraftIndex() {
-            guard !isNoteLocked(chart.notes[i].id) else {
+            guard !isNoteEditProtected(chart.notes[i].id) else {
                 slideDraft = nil
                 return
             }
@@ -1447,7 +1511,7 @@ extension EditorState {
 
     /// 編集中のスライドの、譜面上のインデックス (無ければ nil)
     var modifySlideIndex: Int? {
-        guard let id = modifySlideID, !isNoteLocked(id) else { return nil }
+        guard let id = modifySlideID, !isNoteEditProtected(id) else { return nil }
         return indexOfNote(id: id)
     }
 
@@ -1487,6 +1551,10 @@ extension EditorState {
             let n = allNotes[i]
             if isNoteLocked(n.id) { continue }
             if n.isSlide && n.id != modifySlideID && noteHit(n, at: p, g: g, monotone: isNoteSegMonotone(at: i)) {
+                if isNoteEditProtected(n.id) {
+                    showToast("ホスト登録中のスライドは編集できません（解除: More → Unset Trace Host）")
+                    return
+                }
                 selectModifySlide(n.id)
                 return
             }
@@ -1540,7 +1608,7 @@ extension EditorState {
         }
         for i in candIndices.reversed() {
             let n = allNotes[i]
-            if isNoteLocked(n.id) { continue }
+            if isNoteEditProtected(n.id) { continue }
             if n.isSlide && n.id != excludeID && noteHit(n, at: p, g: g, monotone: isNoteSegMonotone(at: i)) {
                 return n.id
             }
@@ -1664,7 +1732,7 @@ extension EditorState {
         }
         for i in candIndices.reversed() {
             let n = allNotes[i]
-            if isNoteLocked(n.id) || !n.isSlide { continue }
+            if isNoteEditProtected(n.id) || !n.isSlide { continue }
             let sb = n.beat.value
             let bonus: CGFloat = (n.id == modifySlideID) ? 3 : 0
 
@@ -1717,7 +1785,7 @@ extension EditorState {
     /// 縦 (時間) は、SETTING の allowSegVerticalMove がオンのときだけ動かす。オフのときは掴んだ時の拍のまま、横だけ動く
     private func dragSeg(current: CGPoint, g: LaneGeo) {
         guard let id = segDragNoteID,
-              !isNoteLocked(id),
+              !isNoteEditProtected(id),
               let i = indexOfNote(id: id),
               let snap = segDragOrig else {
             finishSegDrag()                             // 対象が入れ替わった・ロックされたら安全に確定して中止する
@@ -1841,6 +1909,10 @@ extension EditorState {
     func removeTapped(note i: Int, at p: CGPoint, g: LaneGeo) {
         guard i < chart.notes.count else { return }
         let n = chart.notes[i]
+        if isNoteEditProtected(n.id) {
+            showToast("ホスト登録中のスライドは削除できません（解除: More → Unset Trace Host）")
+            return
+        }
         if !n.isSlide {
             pushUndo()
             chart.notes.remove(at: i)
@@ -1884,6 +1956,10 @@ extension EditorState {
     // MARK: - BPM
 
     func addOrReplaceBPM(beat: Beat, bpm: Double) {
+        if traceLayerActive {
+            showToast("Trace タブでは BPM を編集できません")
+            return
+        }
         if beat.value < 0 || !bpm.isFinite { return }
         if isPlaying { pause() }
         let v = max(10, min(3000, bpm))
@@ -1898,6 +1974,10 @@ extension EditorState {
     }
 
     func removeBPM(at idx: Int) {
+        if traceLayerActive {
+            showToast("Trace タブでは BPM を編集できません")
+            return
+        }
         guard idx > 0, idx < chart.times.count else {
             showToast("先頭のBPMは削除できません")
             return
@@ -1912,6 +1992,10 @@ extension EditorState {
 
     /// 同じ拍・同じ種類の effect があれば値を置き換え、無ければ追加する (scroll と jump は同じ拍に並べてよい)
     func addOrReplaceEffect(beat: Beat, kind: EffectPoint.Kind, value: Double) {
+        if traceLayerActive {
+            showToast("Trace タブでは Effect を編集できません")
+            return
+        }
         if !value.isFinite { return }        // 拍はマイナスも可 (曲の頭より前の effect)
         if isPlaying { pause() }
         pushUndo()
@@ -1925,6 +2009,10 @@ extension EditorState {
     }
 
     func removeEffect(at idx: Int) {
+        if traceLayerActive {
+            showToast("Trace タブでは Effect を編集できません")
+            return
+        }
         guard idx >= 0, idx < chart.effects.count else { return }
         if isPlaying { pause() }
         pushUndo()

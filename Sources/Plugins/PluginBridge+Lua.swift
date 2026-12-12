@@ -438,7 +438,7 @@ extension PluginBridge {
             mlua_setfield_raw(L, tb, e.kind.rawValue)
             return 1
         case .addTime:
-            if snap?.traceWipeMode == true { return 0 }
+            if snap?.traceWipeMode == true || snap?.traceLayerActive == true { return 0 }
             let b = try a.beat(2)
             let bpm = try a.num(3)
             if b.value < 0 { return 0 }
@@ -453,7 +453,7 @@ extension PluginBridge {
             snap?.timeMapDirty = true
             return 0
         case .deleteTime:
-            if snap?.traceWipeMode == true { return 0 }
+            if snap?.traceWipeMode == true || snap?.traceLayerActive == true { return 0 }
             let idx = try a.int(2)
             let count = snap?.chart.times.count ?? 0
             if idx <= 0 || idx >= count { return 0 }   // 先頭の BPM は消せない
@@ -462,7 +462,7 @@ extension PluginBridge {
             snap?.timeMapDirty = true
             return 0
         case .addEffect:
-            if snap?.traceWipeMode == true { return 0 }
+            if snap?.traceWipeMode == true || snap?.traceLayerActive == true { return 0 }
             // AddEffect(beat, 種類, 値) と AddEffect(beat, 値, 種類) のどちらも受け付ける
             var kind = "scroll"
             var value = 1.0
@@ -489,7 +489,7 @@ extension PluginBridge {
             snap?.chart.effects.sort { $0.beat < $1.beat }
             return 0
         case .deleteEffect:
-            if snap?.traceWipeMode == true { return 0 }
+            if snap?.traceWipeMode == true || snap?.traceLayerActive == true { return 0 }
             let idx = try a.int(2)
             let count = snap?.chart.effects.count ?? 0
             if idx < 0 || idx >= count { return 0 }

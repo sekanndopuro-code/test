@@ -12,6 +12,7 @@ import SwiftUI
 enum MoreMenuIconKind {
     case copy, paste, timeRange, lasso, flip, grid, slideModify, addSegment, slideToWipe, wipeToSlide, clearAll
     case layerAdd, layerMerge, layerDelete
+    case traceHostSet, traceHostUnset
 }
 
 struct MoreMenuIcon: View {
@@ -36,9 +37,11 @@ struct MoreMenuIcon: View {
             case .slideToWipe: VectorIconPath.draw(MoreMenuIconData.slideToWipePath, in: ctx, at: center, color: color)
             case .wipeToSlide: VectorIconPath.draw(MoreMenuIconData.wipeToSlidePath, in: ctx, at: center, color: color)
             case .clearAll:    Self.drawClearAll(ctx, center: center, color: color)
-            case .layerAdd:    Self.drawLayerAdd(ctx, center: center, color: color)
-            case .layerMerge:  Self.drawLayerMerge(ctx, center: center, color: color)
-            case .layerDelete: Self.drawLayerDelete(ctx, center: center, color: color)
+            case .layerAdd:       Self.drawLayerAdd(ctx, center: center, color: color)
+            case .layerMerge:     Self.drawLayerMerge(ctx, center: center, color: color)
+            case .layerDelete:    Self.drawLayerDelete(ctx, center: center, color: color)
+            case .traceHostSet:   Self.drawTraceHostSet(ctx, center: center, color: color)
+            case .traceHostUnset: Self.drawTraceHostUnset(ctx, center: center, color: color)
             }
         }
     }
@@ -81,6 +84,44 @@ struct MoreMenuIcon: View {
         var c = ctx
         c.translateBy(x: center.x, y: center.y)
         c.stroke(clearAllPath, with: .color(color), style: timeRangeStyle)
+    }
+
+    private static let traceHostSetPath: Path = {
+        var p = Path()
+        // 左側: ホストスライドを表す縦の折れ線＋始点丸
+        p.move(to: CGPoint(x: -10, y: 11))
+        p.addLine(to: CGPoint(x: -10, y: 0))
+        p.addLine(to: CGPoint(x: -3, y: -10))
+        p.addEllipse(in: CGRect(x: -13.5, y: 7.5, width: 7, height: 7))
+        // 右側: 登録マーク (+)
+        p.move(to: CGPoint(x: 2, y: 1))
+        p.addLine(to: CGPoint(x: 12, y: 1))
+        p.move(to: CGPoint(x: 7, y: -4))
+        p.addLine(to: CGPoint(x: 7, y: 6))
+        return p
+    }()
+
+    private static let traceHostUnsetPath: Path = {
+        var p = Path()
+        // 左側: ホストスライドを表す縦の折れ線＋始点丸
+        p.move(to: CGPoint(x: -10, y: 11))
+        p.addLine(to: CGPoint(x: -10, y: 0))
+        p.addLine(to: CGPoint(x: -3, y: -10))
+        p.addEllipse(in: CGRect(x: -13.5, y: 7.5, width: 7, height: 7))
+        // 右側: 解除マーク (x)
+        p.move(to: CGPoint(x: 3, y: -3))
+        p.addLine(to: CGPoint(x: 11, y: 5))
+        p.move(to: CGPoint(x: 11, y: -3))
+        p.addLine(to: CGPoint(x: 3, y: 5))
+        return p
+    }()
+
+    private static func drawTraceHostSet(_ ctx: GraphicsContext, center: CGPoint, color: Color) {
+        VectorIconPath.stroke(Self.traceHostSetPath, in: ctx, at: center, color: color, style: Self.addSegmentStyle)
+    }
+
+    private static func drawTraceHostUnset(_ ctx: GraphicsContext, center: CGPoint, color: Color) {
+        VectorIconPath.stroke(Self.traceHostUnsetPath, in: ctx, at: center, color: color, style: Self.addSegmentStyle)
     }
 
     private static let timeRangePath: Path = {

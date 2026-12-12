@@ -9,6 +9,8 @@ struct ChartSnapshot {
     var orderIDs: [NoteID] = []
     var hasLayer2: Bool = false
     var activeLayer: Int = 1
+    var traceHosts: [TraceHostEntry] = []
+    var traceSlides: [Note] = []
 
     /// このスナップショットが専有しうるメモリ量の上限推定 (バイト)。
     /// Swift の Copy-on-Write により未変更の `segs` 配列は共有されるため実使用量はこれより小さいが、

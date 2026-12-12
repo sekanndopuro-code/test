@@ -22,6 +22,7 @@ extension EditorState {
         overlay.popup = .none
         overlay.metaOpen = false
         overlay.closeSidePanel()
+        if tools.traceLayerActive { leaveTraceLayerTab() }
         if tools.editing { leaveEdit() }
         if bpmDetect.active { leaveBPMDetectMode() }
         setFX(false)

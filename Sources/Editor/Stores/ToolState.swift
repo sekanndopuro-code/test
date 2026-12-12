@@ -30,6 +30,16 @@ final class ToolState {
     var hasLayer2: Bool = false
     /// 現在編集中のアクティブレイヤー (1 or 2)
     var activeLayer: Int = 1
+    /// トレースレイヤー（Trace タブ）編集中かどうか
+    var traceLayerActive: Bool = false
+    /// 登録済みトレースホスト一覧（元ホストの保持＋NoteID の紐づけ）
+    var traceHosts: [TraceHostEntry] = []
+    /// 編集用トレーススライド群（Normal タブ中はここに保持し、Trace タブ中は盤面で直接編集する）
+    var traceSlides: [Note] = []
+    /// Trace タブ突入前のスナップショット（復帰時に 1 回分の Undo として積む）
+    @ObservationIgnored var traceTabEntrySnapshot: ChartSnapshot? = nil
+    /// Trace タブ編集中にロックする通常ノーツ（元ホスト含む）の NoteID 集合
+    @ObservationIgnored var traceTabNormalNoteIDs: Set<NoteID> = []
     var tool: EditTool = .unselected {
         didSet { handleToolTransition(from: oldValue, to: tool) }
     }
@@ -107,6 +117,11 @@ final class ToolState {
         traceWipeEntrySnapshot = nil
         hasLayer2 = false
         activeLayer = 1
+        traceLayerActive = false
+        traceHosts = []
+        traceSlides = []
+        traceTabEntrySnapshot = nil
+        traceTabNormalNoteIDs = []
         selectedIDs = []
         stashedSelectedIDs = []
         multiFingerTouchActive = false

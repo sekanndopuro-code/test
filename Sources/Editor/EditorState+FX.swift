@@ -11,14 +11,28 @@ import SwiftUI
 // 保存はしない (開くたびに OFF)。
 
 extension EditorState {
+    /// FX 表示で使う譜面データ（トレースホストがある場合は本家互換コンパイル済み譜面をキャッシュ）
+    var fxDisplayChart: ChartData {
+        guard hasTraceHosts else { return chart }
+        let key = document.revision
+        if viewport.fxChartKey == key, let cached = viewport.fxChartCache {
+            return cached
+        }
+        let compiled = compiledChartForPlayback(notifyWarnings: false)
+        viewport.fxChartCache = compiled
+        viewport.fxChartKey = key
+        return compiled
+    }
+
     /// FX 表示で使う EffectMap。譜面リビジョンが変わったときだけ作り直し、それ以外は O(1) で使い回す
     var fxEffectMap: EffectMap {
         let key = document.revision
         if fxKey == key { return fxCache }
 
+        let targetChart = fxDisplayChart
         var events: [EffectMap.Event] = []
-        events.reserveCapacity(chart.effects.count)
-        for e in chart.effects.sorted(by: { $0.beat < $1.beat }) {
+        events.reserveCapacity(targetChart.effects.count)
+        for e in targetChart.effects.sorted(by: { $0.beat < $1.beat }) {
             // テストプレイ (MalodyChartBuilder) と同じ作り方。jump は ms の単位で、scroll との掛け算は EffectMap 側でする
             events.append(EffectMap.Event(t: timeMap.sec(atBeat: e.beat.value),
                                           scroll: e.kind == .scroll ? e.value : nil,
@@ -45,6 +59,7 @@ extension EditorState {
 
     /// 編集モードを抜ける (右ボタン列の Back と同じ後始末)
     func leaveEdit() {
+        if traceLayerActive { leaveTraceLayerTab() }
         flushActiveDragAndWidth()
         advOpen = false
         stopInteractivePlugin()

@@ -90,12 +90,18 @@ final class ChartDocument {
     @ObservationIgnored var orderIDsProvider: () -> [NoteID] = { [] }
     /// スナップショット・保存時のレイヤー状態を問い合わせるクロージャ
     @ObservationIgnored var layerStateProvider: () -> (hasLayer2: Bool, activeLayer: Int) = { (false, 1) }
+    /// スナップショット保存時のトレースレイヤー状態を問い合わせるクロージャ
+    @ObservationIgnored var traceLayerStateProvider: () -> (hosts: [TraceHostEntry], traceSlides: [Note]) = { ([], []) }
+    /// 保存・エクスポート時に本家互換コンパイルを行うためのスナップショットを問い合わせるクロージャ
+    @ObservationIgnored var traceLayerCompileProvider: () -> TraceLayerCompileSnapshot? = { nil }
     /// 直前の undo()/redo() で復元されたスナップショットに記録されていた選択 ID
     @ObservationIgnored private(set) var lastRestoredSelectedIDs: Set<NoteID> = []
     /// 直前の undo()/redo() で復元されたスナップショットに記録されていた Order 選択 ID 列
     @ObservationIgnored private(set) var lastRestoredOrderIDs: [NoteID] = []
     /// 直前の undo()/redo() で復元されたレイヤー状態
     @ObservationIgnored private(set) var lastRestoredLayerState: (hasLayer2: Bool, activeLayer: Int)? = nil
+    /// 直前の undo()/redo() で復元されたトレースレイヤー状態
+    @ObservationIgnored private(set) var lastRestoredTraceLayerState: (hosts: [TraceHostEntry], traceSlides: [Note])? = nil
     /// 直前の undo()/redo() 適用直前に盤面へ存在していたノーツ ID 集合
     @ObservationIgnored private(set) var lastBeforeUndoRedoNoteIDs: Set<NoteID> = []
     /// 譜面変更確定時に EditorState へ通知 (選択掃除・キー音ダーティ・先読み予約等)
@@ -223,6 +229,7 @@ final class ChartDocument {
 
     private func makeCurrentSnapshot() -> ChartSnapshot {
         let ls = layerStateProvider()
+        let tl = traceLayerStateProvider()
         return ChartSnapshot(
             notes: chart.notes,
             times: chart.times,
@@ -230,7 +237,9 @@ final class ChartDocument {
             selectedIDs: selectedIDsProvider(),
             orderIDs: orderIDsProvider(),
             hasLayer2: ls.hasLayer2,
-            activeLayer: ls.activeLayer
+            activeLayer: ls.activeLayer,
+            traceHosts: tl.hosts,
+            traceSlides: tl.traceSlides
         )
     }
 
@@ -259,12 +268,14 @@ final class ChartDocument {
         lastRestoredSelectedIDs = s.selectedIDs
         lastRestoredOrderIDs = s.orderIDs
         lastRestoredLayerState = (s.hasLayer2, s.activeLayer)
+        lastRestoredTraceLayerState = (s.traceHosts, s.traceSlides)
         undoCount = history.undoCount
         redoCount = history.redoCount
         commitChartChange()
         lastRestoredSelectedIDs = []
         lastRestoredOrderIDs = []
         lastRestoredLayerState = nil
+        lastRestoredTraceLayerState = nil
         lastBeforeUndoRedoNoteIDs = []
         return true
     }
@@ -280,12 +291,14 @@ final class ChartDocument {
         lastRestoredSelectedIDs = s.selectedIDs
         lastRestoredOrderIDs = s.orderIDs
         lastRestoredLayerState = (s.hasLayer2, s.activeLayer)
+        lastRestoredTraceLayerState = (s.traceHosts, s.traceSlides)
         undoCount = history.undoCount
         redoCount = history.redoCount
         commitChartChange()
         lastRestoredSelectedIDs = []
         lastRestoredOrderIDs = []
         lastRestoredLayerState = nil
+        lastRestoredTraceLayerState = nil
         lastBeforeUndoRedoNoteIDs = []
         return true
     }
@@ -459,8 +472,9 @@ final class ChartDocument {
         let url = mcURL
         let base = baseline
         let ls = layerStateProvider()
+        let ts = traceLayerCompileProvider()
         Self.saveQueue.async { [weak self] in
-            let r = Self.writeChart(snapshot, name: name, url: url, baseline: base, layerState: ls)
+            let r = Self.writeChart(snapshot, name: name, url: url, baseline: base, layerState: ls, traceSnapshot: ts)
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 guard self.saveGeneration == gen else { return }
@@ -479,7 +493,8 @@ final class ChartDocument {
         let url = mcURL
         let base = baseline
         let ls = layerStateProvider()
-        let r = Self.saveQueue.sync { Self.writeChart(snapshot, name: name, url: url, baseline: base, layerState: ls) }
+        let ts = traceLayerCompileProvider()
+        let r = Self.saveQueue.sync { Self.writeChart(snapshot, name: name, url: url, baseline: base, layerState: ls, traceSnapshot: ts) }
         saveState = r.state
         if r.conflict { onConflictDetected?() }
     }
@@ -497,6 +512,7 @@ final class ChartDocument {
         let url = mcURL
         let base = baseline
         let ls = layerStateProvider()
+        let ts = traceLayerCompileProvider()
 
         var bgTaskID: UIBackgroundTaskIdentifier = .invalid
         let finishTask = {
@@ -511,7 +527,7 @@ final class ChartDocument {
         }
 
         Self.saveQueue.async { [weak self] in
-            let r = Self.writeChart(snapshot, name: name, url: url, baseline: base, layerState: ls)
+            let r = Self.writeChart(snapshot, name: name, url: url, baseline: base, layerState: ls, traceSnapshot: ts)
             DispatchQueue.main.async {
                 defer { finishTask() }
                 guard let self = self else { return }
@@ -591,6 +607,7 @@ final class ChartDocument {
         let url = mcURL
         let base = baseline
         let ls = layerStateProvider()
+        let ts = traceLayerCompileProvider()
         let audioURL = oggURL
         let audioName = snapshot.soundFile.isEmpty ? oggFileName : snapshot.soundFile
         let imageURL = bgURL
@@ -600,11 +617,19 @@ final class ChartDocument {
 
         let result = try await Task.detached(priority: .userInitiated) {
             () throws -> (url: URL, state: SaveState, conflict: Bool) in
-            let mcData = try snapshot.serialized()
+            let (outputChart, compileResult) = Self.resolveCompiledChart(baseChart: snapshot, traceSnapshot: ts)
+            let mcData = try outputChart.serialized()
             let saveResult = Self.saveQueue.sync {
                 let r = Self.writeSerializedChart(mcData, name: name, url: url, baseline: base)
                 if r.state == .saved {
-                    Self.persistLayerSidecar(chart: snapshot, serializedMCData: mcData, url: url, layerState: ls)
+                    Self.persistLayerSidecar(chart: outputChart, serializedMCData: mcData, url: url, layerState: ls)
+                    Self.persistTraceLayerSidecar(
+                        compiledChart: outputChart,
+                        compileResult: compileResult,
+                        serializedMCData: mcData,
+                        url: url,
+                        traceSnapshot: ts
+                    )
                 }
                 return r
             }
@@ -634,8 +659,10 @@ final class ChartDocument {
         let snapshot = chart
         let url = mcURL
         let ls = (hasLayer2: hasLayer2, activeLayer: activeLayer)
+        let ts = traceLayerCompileProvider()
         let work = {
-            Self.persistLayerSidecar(chart: snapshot, serializedMCData: nil, url: url, layerState: ls)
+            let (outputChart, _) = Self.resolveCompiledChart(baseChart: snapshot, traceSnapshot: ts)
+            Self.persistLayerSidecar(chart: outputChart, serializedMCData: nil, url: url, layerState: ls)
         }
         if sync {
             Self.saveQueue.sync(execute: work)
@@ -668,18 +695,74 @@ final class ChartDocument {
         }
     }
 
+    private static func resolveCompiledChart(
+        baseChart: ChartData,
+        traceSnapshot: TraceLayerCompileSnapshot?
+    ) -> (ChartData, TraceLayerCompiler.CompileResult?) {
+        guard let ts = traceSnapshot, !ts.hosts.isEmpty else {
+            return (baseChart, nil)
+        }
+        let sourceBase = ts.baseChartOverride ?? baseChart
+        let res = TraceLayerCompiler.compile(
+            baseChart: sourceBase,
+            hosts: ts.hosts,
+            traceSlides: ts.traceSlides
+        )
+        return (res.chart, res)
+    }
+
+    private static func persistTraceLayerSidecar(
+        compiledChart: ChartData,
+        compileResult: TraceLayerCompiler.CompileResult?,
+        serializedMCData: Data?,
+        url: URL,
+        traceSnapshot: TraceLayerCompileSnapshot?
+    ) {
+        guard let ts = traceSnapshot, !ts.isEmpty else {
+            TraceLayerPersistence.delete(for: url)
+            return
+        }
+        let dummyResult = compileResult ?? TraceLayerCompiler.CompileResult(
+            chart: compiledChart,
+            warnings: [],
+            hostOutputNoteIDs: ts.hosts.map(\.noteID),
+            compiledHostCount: 0,
+            openingWipeNoteID: nil,
+            managedEffects: [],
+            totalCompiledSegments: 0,
+            uncompiledTraceCount: 0
+        )
+        let store = TraceLayerPersistence.makeStoreData(
+            hosts: ts.hosts,
+            traceSlides: ts.traceSlides,
+            compiledChart: compiledChart,
+            compileResult: dummyResult,
+            serializedMCData: serializedMCData
+        )
+        TraceLayerPersistence.save(store, for: url)
+    }
+
     private static func writeChart(
         _ chart: ChartData,
         name: String,
         url: URL,
         baseline: DiskBaseline,
-        layerState: (hasLayer2: Bool, activeLayer: Int) = (false, 1)
+        layerState: (hasLayer2: Bool, activeLayer: Int) = (false, 1),
+        traceSnapshot: TraceLayerCompileSnapshot? = nil
     ) -> (state: SaveState, conflict: Bool) {
         do {
-            let data = try chart.serialized()
+            let (outputChart, compileResult) = resolveCompiledChart(baseChart: chart, traceSnapshot: traceSnapshot)
+            let data = try outputChart.serialized()
             let r = writeSerializedChart(data, name: name, url: url, baseline: baseline)
             if r.state == .saved {
-                persistLayerSidecar(chart: chart, serializedMCData: data, url: url, layerState: layerState)
+                persistLayerSidecar(chart: outputChart, serializedMCData: data, url: url, layerState: layerState)
+                persistTraceLayerSidecar(
+                    compiledChart: outputChart,
+                    compileResult: compileResult,
+                    serializedMCData: data,
+                    url: url,
+                    traceSnapshot: traceSnapshot
+                )
             }
             return r
         } catch {

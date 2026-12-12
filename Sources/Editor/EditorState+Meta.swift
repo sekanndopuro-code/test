@@ -108,7 +108,7 @@ extension EditorState {
     ///   ・スライド始点 ([0,0,1]) との重複はみなさず、seg 配列の要素どうしのみ調べる
     ///   ・隣り合っていない重複 ([2,0,1] → [4,0,1] → [2,0,1] など) や 3 点以上の重複もすべて解消する
     ///   ・順序が後の要素を、元の beat より厳密に後ろの最初の空き 1/65536 格子点へずらす
-    static func deduplicateSegBeats(in notes: inout [Note]) -> (slides: Int, segs: Int) {
+    static func deduplicateSegBeats(in notes: inout [Note], skippingIDs: Set<NoteID> = []) -> (slides: Int, segs: Int) {
         var fixedSlides = 0
         var fixedSegs = 0
         var used = Set<Beat>()
@@ -116,6 +116,7 @@ extension EditorState {
         var trail: [SegGridSlot] = []
 
         for i in notes.indices {
+            if skippingIDs.contains(notes[i].id) { continue }
             let count = notes[i].segs.count
             guard count >= 2 else { continue }
             used.removeAll(keepingCapacity: true)
@@ -165,8 +166,9 @@ extension EditorState {
     func reviewFixDuplicateSegBeats() {
         if isPlaying { pause() }
         var result: (slides: Int, segs: Int) = (0, 0)
+        let skipIDs = traceHostNoteIDs
         mutateChart { c in
-            result = Self.deduplicateSegBeats(in: &c.notes)
+            result = Self.deduplicateSegBeats(in: &c.notes, skippingIDs: skipIDs)
             return result.segs > 0
         }
         guard result.segs > 0 else {
@@ -183,7 +185,7 @@ extension EditorState {
         var count = 0
         var first: Beat? = nil
         for n in chart.notes {
-            if isNoteLocked(n.id) { continue }
+            if isNoteLocked(n.id) || isTraceHost(n.id) { continue }
             let half = Double(n.w) / 2
             var bad = Double(n.x) - half < 0 || Double(n.x) + half > 255
             if !bad {
@@ -213,7 +215,7 @@ extension EditorState {
         mutateChart { c in
             for i in c.notes.indices {
                 let n = c.notes[i]
-                if self.isNoteLocked(n.id) { continue }
+                if self.isNoteLocked(n.id) || self.isTraceHost(n.id) { continue }
                 var relMin = 0
                 var relMax = 0
                 for s in n.segs {
@@ -273,6 +275,7 @@ extension EditorState {
         popup = .none
         if isPlaying { pause() }
         if traceWipeMode { leaveTraceWipeMode() }
+        if traceLayerActive { leaveTraceLayerTab() }
         stopPlugin()
         stopInteractivePlugin()
         settings.flushPendingSaves()

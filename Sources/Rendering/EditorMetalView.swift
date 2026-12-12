@@ -407,6 +407,9 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
                 _ = doc.chart.notesRevision
                 _ = t.editing
                 _ = t.traceWipeMode
+                _ = t.traceLayerActive
+                _ = t.traceHosts.count
+                _ = t.traceSlides.count
                 _ = t.lockedNoteIDs
                 _ = t.hasLayer2
                 _ = t.activeLayer
@@ -731,6 +734,7 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
             if g.bpmDetectMode {
                 appendLasso(into: &fgSolidVerts, ox: ox, state: st)
             } else if g.fx == nil {
+                appendTraceHostMarkers(into: &fgSolidVerts, labels: &labels, g: g, ox: ox, state: st)
                 appendOrder(into: &fgSolidVerts, labels: &labels, g: g, ox: ox, state: st)
                 drawPluginSprites(enc: enc, ctx: ctx, g: g, ox: ox, state: st, ortho: &ortho)
                 appendSlideModify(into: &fgSolidVerts, g: g, ox: ox, state: st)
@@ -1047,10 +1051,31 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
             let pps = g.fxPxPerSec(fx)
             let now = fx.nowSec
             let keep = LaneRenderer.fxKeepBeats > 0 ? fx.time.sec(atBeat: fx.time.beat(atSec: now) - LaneRenderer.fxKeepBeats) : now
-            let notes = state.chart.notes
+            let useCompiledTrace = state.hasTraceHosts
+            let notes = useCompiledTrace ? state.fxDisplayChart.notes : state.chart.notes
 
             var cand: [Int] = []
-            if ranges.count == 1 {
+            if useCompiledTrace {
+                cand.reserveCapacity(notes.count)
+                for i in notes.indices {
+                    let n = notes[i]
+                    var loB = n.beat.value
+                    var hiB = loB
+                    if !n.segs.isEmpty {
+                        for s in n.segs {
+                            let sb = loB + s.beat.value
+                            if sb < loB { loB = sb }
+                            if sb > hiB { hiB = sb }
+                        }
+                    }
+                    for r in ranges {
+                        if hiB >= r.lo && loB <= r.hi {
+                            cand.append(i)
+                            break
+                        }
+                    }
+                }
+            } else if ranges.count == 1 {
                 cand = state.notesOverlapping(lo: ranges[0].lo, hi: ranges[0].hi)
             } else {
                 var seen = Set<Int>()
@@ -1552,7 +1577,62 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
         }
 
 
-        // MARK: - Order / プラグインスプライト / SlideModify / SlideDraft / Lasso / FX HUD
+        // MARK: - Trace ホスト目印 / Order / プラグインスプライト / SlideModify / SlideDraft / Lasso / FX HUD
+
+        private func appendTraceHostMarkers(into verts: inout [SolidVertex], labels: inout [LabelSpec], g: LaneGeo, ox: Float, state: EditorState) {
+            guard state.hasTraceHosts, !state.traceWipeMode else { return }
+            let hosts = state.sortedTraceHostsForDisplay
+            if hosts.isEmpty { return }
+            let teal = RGBA8(r: 64, g: 224, b: 208, a: 225)
+            let pillBg = RGBA8(r: 8, g: 24, b: 26, a: 215)
+            let fontSize: CGFloat = state.compactLayout ? 15 : 11
+            if state.traceLayerActive {
+                let leftX = ox + Float(g.trackL)
+                let trackW = Float(g.trackW)
+                for h in hosts {
+                    let y = g.py(h.beat)
+                    guard y > -28 && y < g.H + 28 else { continue }
+                    let fy = Float(y)
+                    Self.appendRect(&verts, x: leftX, y: fy - 1.0, w: trackW, h: 2.0, color: teal)
+                    let text = "Host #\(h.hostNumber)"
+                    let pillW = Float(CGFloat(text.count) * fontSize * 0.65 + 12)
+                    let pillH = Float(fontSize + 6)
+                    Self.appendRect(&verts, x: leftX + 4, y: fy - pillH - 3, w: pillW, h: pillH, color: pillBg)
+                    labels.append(LabelSpec(
+                        text: text,
+                        x: CGFloat(leftX + 10),
+                        y: CGFloat(fy - pillH / 2 - 3),
+                        align: .leading,
+                        fontSize: fontSize,
+                        monospaced: true,
+                        bold: true,
+                        colorRGBA: 0x40E0D0FF
+                    ))
+                }
+            } else {
+                for h in hosts {
+                    let y = g.py(h.beat)
+                    guard y > -28 && y < g.H + 28 else { continue }
+                    let cx = ox + Float(g.px(Double(h.x)))
+                    let fy = Float(y)
+                    let text = "H#\(h.hostNumber)"
+                    let pillW = Float(CGFloat(text.count) * fontSize * 0.68 + 10)
+                    let pillH = Float(fontSize + 5)
+                    Self.appendRect(&verts, x: cx - pillW / 2, y: fy - pillH - 6, w: pillW, h: pillH, color: pillBg)
+                    Self.appendRect(&verts, x: cx - pillW / 2, y: fy - 7, w: pillW, h: 1.5, color: teal)
+                    labels.append(LabelSpec(
+                        text: text,
+                        x: CGFloat(cx),
+                        y: CGFloat(fy - pillH / 2 - 6),
+                        align: .center,
+                        fontSize: fontSize,
+                        monospaced: true,
+                        bold: true,
+                        colorRGBA: 0x40E0D0FF
+                    ))
+                }
+            }
+        }
 
         private func appendOrder(into verts: inout [SolidVertex], labels: inout [LabelSpec], g: LaneGeo, ox: Float, state: EditorState) {
             guard state.editing || state.traceWipeMode, !state.orderIDs.isEmpty else { return }

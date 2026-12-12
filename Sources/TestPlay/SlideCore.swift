@@ -655,7 +655,14 @@ final class SlideEngine {
                 if n.isSlide {
                     if n.endMs <= s {
                         n.state = 0x9
-                        n.skipped = true
+                        // 飾り区間 (トレーススライド等) が現在位置より奥に残っている場合は描画だけ維持する
+                        let maxP = n.segP.max() ?? n.pEnd
+                        if n.hasDecor && maxP >= chart.pNow(Double(s)) - 1000.0 {
+                            n.skipped = false
+                            n.cutP = chart.pNow(Double(s))
+                        } else {
+                            n.skipped = true
+                        }
                     } else if n.startMs < s {
                         // 開始位置にスライドの中間地点が重なっている場合:
                         // 頭のみ処理済み (0x1) とし、完了ビット (0x8) は立てず、開始位置までの帯を消費済みにする

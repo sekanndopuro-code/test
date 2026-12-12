@@ -21,7 +21,7 @@ extension EditorState {
     /// 現在レイヤーによるロック＆半透明表示が有効か
     /// (Edit モード外・トレースモード中・レイヤー2未作成時は false で全ノーツ通常表示)
     var isLayerLockActive: Bool {
-        tools.editing && !tools.traceWipeMode && tools.hasLayer2
+        tools.editing && !tools.traceWipeMode && !tools.traceLayerActive && tools.hasLayer2
     }
 
     /// 新規ノーツ配置・ペースト・スライド作成時に付与するレイヤー番号
@@ -33,6 +33,9 @@ extension EditorState {
     var effectiveLockedNoteIDs: Set<NoteID> {
         if tools.traceWipeMode {
             return tools.lockedNoteIDs
+        }
+        if tools.traceLayerActive {
+            return tools.traceTabNormalNoteIDs
         }
         guard isLayerLockActive else { return [] }
         let target = tools.activeLayer
@@ -48,6 +51,9 @@ extension EditorState {
         if tools.traceWipeMode {
             return tools.lockedNoteIDs.contains(id)
         }
+        if tools.traceLayerActive {
+            return tools.traceTabNormalNoteIDs.contains(id)
+        }
         guard isLayerLockActive else { return false }
         guard let idx = indexOfNote(id: id) else { return false }
         return document.chart.notes[idx].layer != tools.activeLayer
@@ -57,6 +63,9 @@ extension EditorState {
     func isNoteLocked(_ note: Note) -> Bool {
         if tools.traceWipeMode {
             return tools.lockedNoteIDs.contains(note.id)
+        }
+        if tools.traceLayerActive {
+            return tools.traceTabNormalNoteIDs.contains(note.id)
         }
         guard isLayerLockActive else { return false }
         return note.layer != tools.activeLayer
@@ -88,7 +97,7 @@ extension EditorState {
 
     /// レイヤー2を作成して Layer 2 へ切り替える (Edit モードの More メニューから呼ぶ)
     func createLayer2() {
-        guard !tools.traceWipeMode, !tools.hasLayer2 else { return }
+        guard !tools.traceWipeMode, !tools.traceLayerActive, !tools.hasLayer2 else { return }
         if viewport.isPlaying { pause() }
         clearActiveLayerInteraction()
         tools.hasLayer2 = true
@@ -99,6 +108,10 @@ extension EditorState {
 
     /// Layer 1 / Layer 2 を切り替える
     func switchLayer(to target: Int) {
+        if tools.traceLayerActive {
+            leaveTraceLayerTab(switchToLayer: tools.hasLayer2 ? target : nil)
+            return
+        }
         guard tools.hasLayer2, (target == 1 || target == 2), tools.activeLayer != target else { return }
         clearActiveLayerInteraction()
         tools.activeLayer = target
@@ -148,6 +161,7 @@ extension EditorState {
         document.mutateNotesInPlace { notes in
             notes.removeAll { $0.layer == 2 }
         }
+        pruneMissingTraceHosts()
         tools.hasLayer2 = false
         tools.activeLayer = 1
         chartChanged()
@@ -178,7 +192,7 @@ extension EditorState {
 
     /// 現在のレイヤー分けをバックグラウンドでアプリ内補助領域へ保存する
     func persistLayers(sync: Bool = false) {
-        if tools.traceWipeMode { return }
+        if tools.traceWipeMode || tools.traceLayerActive { return }
         // .mc が未保存・競合・保存失敗状態のときはディスク上の .mc と食い違うサイドカーを先行上書きしない
         guard document.saveState == .saved, !document.diskConflict else { return }
         document.saveLayers(hasLayer2: tools.hasLayer2, activeLayer: tools.activeLayer, sync: sync)

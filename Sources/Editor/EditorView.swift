@@ -129,7 +129,7 @@ struct LaneView: View {
                 .overlay(alignment: .top) {
                     if state.bpmDetectMode {
                         BPMDetectOverlay(state: state)
-                    } else if state.editing && !state.traceWipeMode && state.hasLayer2 {
+                    } else if state.editing && !state.traceWipeMode && (state.hasLayer2 || state.hasTraceHosts) {
                         LayerSwitchOverlay(state: state)
                     }
                 }
@@ -1188,11 +1188,11 @@ struct RightPanel: View {
                 state.leaveEdit()
             }
             .frame(height: pitch)
-            PanelButton(glyph: "▬", active: state.tool == .note, icon: { PanelIconView(kind: .note, color: $0) }) {
+            PanelButton(glyph: "▬", active: state.tool == .note, dimmed: state.traceLayerActive, icon: { PanelIconView(kind: .note, color: $0) }) {
                 state.toggleTool(.note)
             }
             .frame(height: pitch)
-            PanelButton(glyph: "◆", active: state.tool == .wipe, icon: { PanelIconView(kind: .wipe, color: $0) }) {
+            PanelButton(glyph: "◆", active: state.tool == .wipe, dimmed: state.traceLayerActive, icon: { PanelIconView(kind: .wipe, color: $0) }) {
                 state.toggleTool(.wipe)
             }
             .frame(height: pitch)
@@ -1683,7 +1683,8 @@ private struct PopupOverlay: View {
     private var currentMoreRowCount: Int {
         if state.bpmDetectMode { return 4 }
         if state.traceWipeMode { return 6 }
-        return Self.moreRowCount + (state.hasLayer2 ? 2 : 1)
+        if state.traceLayerActive { return 8 }
+        return Self.moreRowCount + (state.hasLayer2 ? 2 : 1) + 1
     }
 
     private func moreMenuTop(height: CGFloat, scale: CGFloat = 1) -> CGFloat {
@@ -1784,7 +1785,7 @@ private struct PopupOverlay: View {
                 }
             } else {
             moreItem("Copy", icon: .copy, dim: state.selectedIDs.isEmpty) { state.popup = .none; state.copySelection() }
-            moreItem("Paste", icon: .paste, dim: state.traceWipeMode ? !state.clip.contains(where: { $0.isWipe && !$0.isSlide }) : state.clip.isEmpty) { state.popup = .none; state.paste() }
+            moreItem("Paste", icon: .paste, dim: state.traceWipeMode ? !state.clip.contains(where: { $0.isWipe && !$0.isSlide }) : (state.traceLayerActive ? !state.clip.contains(where: \.isSlide) : state.clip.isEmpty)) { state.popup = .none; state.paste() }
             moreItem("Time range", icon: .timeRange, active: state.tool == .selectRange) {
                 state.popup = .none
                 state.beginSelectRange()
@@ -1810,21 +1811,34 @@ private struct PopupOverlay: View {
                         state.showToast("中継点を追加するスライドをタップして選択してください")
                     }
                 }
-                moreItem("Slide to Wipe", icon: .slideToWipe) { state.popup = .none; state.slideToWipe() }
-                moreItem("Wipe to Slide", icon: .wipeToSlide) { state.popup = .none; state.wipeToSlide() }
-                if !state.hasLayer2 {
-                    moreItem("Add Layer", icon: .layerAdd) {
-                        state.popup = .none
-                        state.createLayer2()
+                if !state.traceLayerActive {
+                    moreItem("Slide to Wipe", icon: .slideToWipe) { state.popup = .none; state.slideToWipe() }
+                    moreItem("Wipe to Slide", icon: .wipeToSlide) { state.popup = .none; state.wipeToSlide() }
+                    if state.canUnsetTraceHost {
+                        moreItem("Unset Trace Host", icon: .traceHostUnset, active: true) {
+                            state.popup = .none
+                            state.unsetSelectedTraceHost()
+                        }
+                    } else {
+                        moreItem("Set Trace Host", icon: .traceHostSet, dim: !state.canSetTraceHost) {
+                            state.popup = .none
+                            state.setSelectedAsTraceHost()
+                        }
                     }
-                } else {
-                    moreItem("Merge Layer 2", icon: .layerMerge) {
-                        state.popup = .none
-                        state.mergeLayer2IntoLayer1()
-                    }
-                    moreItem("Delete Layer 2", icon: .layerDelete) {
-                        state.popup = .none
-                        state.requestDeleteLayer2()
+                    if !state.hasLayer2 {
+                        moreItem("Add Layer", icon: .layerAdd) {
+                            state.popup = .none
+                            state.createLayer2()
+                        }
+                    } else {
+                        moreItem("Merge Layer 2", icon: .layerMerge) {
+                            state.popup = .none
+                            state.mergeLayer2IntoLayer1()
+                        }
+                        moreItem("Delete Layer 2", icon: .layerDelete) {
+                            state.popup = .none
+                            state.requestDeleteLayer2()
+                        }
                     }
                 }
             }

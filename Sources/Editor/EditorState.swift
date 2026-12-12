@@ -399,6 +399,7 @@ final class EditorState {
         wireStores()
         let initialDigestHex = baselineDigest.map { LayerPersistence.digestHex(of: $0) }
         self.restorePersistedLayers(rawMCDigestHex: initialDigestHex)
+        self.restorePersistedTraceLayer(rawMCDigestHex: initialDigestHex)
         self.document.recomputeTotal()
 
         audioVisuals.onReady = { [weak self] in self?.viewport.audioVisualRevision += 1 }
@@ -426,9 +427,12 @@ final class EditorState {
                 if self.isPlaying { self.pause() }
                 self.settings.flushPendingSaves()
                 if !self.tools.traceWipeMode {
+                    if self.tools.traceLayerActive && self.document.undoCount > 0 {
+                        self.leaveTraceLayerTab()
+                    }
                     if self.document.saveState == .pending {
                         self.document.flushForBackground()
-                    } else if self.document.saveState == .saved && !self.document.diskConflict {
+                    } else if self.document.saveState == .saved && !self.document.diskConflict && !self.tools.traceLayerActive {
                         self.persistLayers(sync: true)
                     }
                 }
@@ -457,11 +461,24 @@ final class EditorState {
             guard let self = self else { return (false, 1) }
             return (self.tools.hasLayer2, self.tools.activeLayer)
         }
+        document.traceLayerStateProvider = { [weak self] in
+            guard let self = self else { return ([], []) }
+            return (self.tools.traceHosts, self.tools.traceSlides)
+        }
+        document.traceLayerCompileProvider = { [weak self] in
+            self?.makeTraceCompileSnapshot()
+        }
         document.onChartDidChange = { [weak self] in
             guard let self = self else { return }
-            if self.isApplyingUndoRedo, !self.tools.traceWipeMode, let ls = self.document.lastRestoredLayerState {
-                self.tools.hasLayer2 = ls.hasLayer2
-                self.tools.activeLayer = ls.hasLayer2 ? ls.activeLayer : 1
+            if self.isApplyingUndoRedo, !self.tools.traceWipeMode, !self.tools.traceLayerActive {
+                if let ls = self.document.lastRestoredLayerState {
+                    self.tools.hasLayer2 = ls.hasLayer2
+                    self.tools.activeLayer = ls.hasLayer2 ? ls.activeLayer : 1
+                }
+                if let tl = self.document.lastRestoredTraceLayerState {
+                    self.tools.traceHosts = tl.hosts
+                    self.tools.traceSlides = tl.traceSlides
+                }
             }
             let snapSel = self.isApplyingUndoRedo ? self.document.lastRestoredSelectedIDs : []
             let snapOrder = self.isApplyingUndoRedo ? self.document.lastRestoredOrderIDs : []
@@ -896,7 +913,8 @@ final class EditorState {
         engineAudio?.halt()
         overlay.popup = .none
         do {
-            let played = try MalodyChart.make(from: document.chart)
+            let compiled = compiledChartForPlayback(notifyWarnings: true)
+            let played = try MalodyChart.make(from: compiled)
             if played.isEmpty {
                 showToast("ノーツがないのでテストできません")
                 return
@@ -1184,7 +1202,7 @@ final class EditorState {
     }
 
     func handleExternalChange(diskData: Data) {
-        let hasTraceEdits = tools.traceWipeMode && document.undoCount > 0
+        let hasTraceEdits = (tools.traceWipeMode || tools.traceLayerActive) && document.undoCount > 0
         if document.hasUnsavedChanges || hasTraceEdits {
             noteDiskConflict()
         } else if reloadFromDisk(data: diskData) {
@@ -1199,7 +1217,7 @@ final class EditorState {
             return false
         }
         if viewport.isPlaying { pause() }
-        if tools.traceWipeMode {
+        if tools.traceWipeMode || tools.traceLayerActive {
             document.endScopedHistory(entrySnapshot: nil, changed: false)
             document.suppressAutoSave = false
         }
@@ -1209,15 +1227,21 @@ final class EditorState {
         }
         tools.resetForReload()
         restorePersistedLayers(rawMCData: data)
+        restorePersistedTraceLayer(rawMCData: data)
         keyDirty = true
         scheduleWarm()
         return true
     }
 
     func resolveConflictLoadDisk() {
-        let backupChart: ChartData? = tools.traceWipeMode
-            ? TraceWipeConverter.commit(editingChart: document.chart, lockedNoteIDs: tools.lockedNoteIDs)
-            : nil
+        let backupChart: ChartData?
+        if tools.traceWipeMode {
+            backupChart = TraceWipeConverter.commit(editingChart: document.chart, lockedNoteIDs: tools.lockedNoteIDs)
+        } else if tools.traceLayerActive || hasTraceHosts {
+            backupChart = compiledChartForPlayback(notifyWarnings: false)
+        } else {
+            backupChart = nil
+        }
         document.backupEditorCopy(backupChart)
         document.readExternalChartDataAsync { [weak self] data in
             guard let self = self else { return }
@@ -1234,6 +1258,9 @@ final class EditorState {
     func resolveConflictOverwrite() {
         if tools.traceWipeMode {
             leaveTraceWipeMode()
+        }
+        if tools.traceLayerActive {
+            leaveTraceLayerTab()
         }
         document.diskConflict = false
         document.backupMalodyCopyAndAcceptCurrentDisk()
@@ -1393,8 +1420,8 @@ final class EditorState {
             out = []
             out.reserveCapacity(document.chart.notes.count)
             for n in document.chart.notes {
-                if tools.traceWipeMode {
-                    // トレースモード中は本体ノーツ（ロック済み）の音だけを鳴らし、編集中のトレースwipe等は鳴らさない
+                if tools.traceWipeMode || tools.traceLayerActive {
+                    // トレース編集中は本体ノーツ（ロック済み）の音だけを鳴らし、編集中の飾りノーツは鳴らさない
                     guard isNoteLocked(n.id) else { continue }
                     out.append(timeMap.sec(atBeat: n.beat.value))
                     continue

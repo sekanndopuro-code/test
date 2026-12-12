@@ -31,6 +31,8 @@ final class ViewportState {
     // MARK: 変更通知不要のキャッシュ・再生クロック内部状態
     @ObservationIgnored var fxCache = EffectMap.none
     @ObservationIgnored var fxKey: Int? = nil
+    @ObservationIgnored var fxChartCache: ChartData? = nil
+    @ObservationIgnored var fxChartKey: Int? = nil
     @ObservationIgnored var startWall: Double = 0
     @ObservationIgnored var startSec: Double = 0
     @ObservationIgnored var rateNow: Double = 1

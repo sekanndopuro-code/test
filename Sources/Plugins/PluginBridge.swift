@@ -102,7 +102,9 @@ struct WorkingSnapshot {
     var preservedLockedNotes: [Note] = []
     /// トレースモード中か（times/effects 不変・非ワイプ生成抑止）
     var traceWipeMode: Bool = false
-    /// トレースモード中に保護する元の times / effects
+    /// トレースレイヤー（Trace タブ）中か（times/effects 不変・非スライド生成抑止）
+    var traceLayerActive: Bool = false
+    /// トレースモード／トレースレイヤー中に保護する元の times / effects
     var preservedTimes: [TimePoint] = []
     var preservedEffects: [EffectPoint] = []
 }
@@ -297,7 +299,10 @@ final class PluginBridge {
         var preservedLocked: [Note] = []
         var selIDs = st.selectedIDs
         var ordIDs = st.orderIDs
-        let locked = st.effectiveLockedNoteIDs
+        var locked = st.effectiveLockedNoteIDs
+        if !st.traceLayerActive && st.hasTraceHosts {
+            locked.formUnion(st.traceHostNoteIDs)
+        }
         if !locked.isEmpty {
             var editable: [Note] = []
             editable.reserveCapacity(workingChart.notes.count)
@@ -324,8 +329,9 @@ final class PluginBridge {
                                timeMap: st.timeMap,
                                preservedLockedNotes: preservedLocked,
                                traceWipeMode: st.traceWipeMode,
-                               preservedTimes: st.traceWipeMode ? workingChart.times : [],
-                               preservedEffects: st.traceWipeMode ? workingChart.effects : [])
+                               traceLayerActive: st.traceLayerActive,
+                               preservedTimes: (st.traceWipeMode || st.traceLayerActive) ? workingChart.times : [],
+                               preservedEffects: (st.traceWipeMode || st.traceLayerActive) ? workingChart.effects : [])
         indexMap.removeAll(keepingCapacity: true)
         sortedCache = nil
         dirty = false
@@ -352,8 +358,20 @@ final class PluginBridge {
                         snap?.selectedIDs.subtract(dropped)
                         snap?.orderIDs.removeAll { dropped.contains($0) }
                     }
+                } else if st.traceLayerActive {
+                    editedChart.times = s.preservedTimes
+                    editedChart.effects = s.preservedEffects
+                    let dropped = Set(editedChart.notes.filter { !$0.isSlide }.map(\.id))
+                    if !dropped.isEmpty {
+                        editedChart.notes.removeAll { dropped.contains($0.id) }
+                        snap?.selectedIDs.subtract(dropped)
+                        snap?.orderIDs.removeAll { dropped.contains($0) }
+                    }
+                    for i in editedChart.notes.indices {
+                        editedChart.notes[i].layer = 1
+                    }
                 }
-                if st.isLayerLockActive {
+                if st.isLayerLockActive && !st.traceLayerActive {
                     let targetLayer = st.activeLayer
                     for i in editedChart.notes.indices {
                         editedChart.notes[i].layer = targetLayer
@@ -369,7 +387,10 @@ final class PluginBridge {
             dirty = false
             chartChanged = true
         }
-        let lockedNow = st.effectiveLockedNoteIDs
+        var lockedNow = st.effectiveLockedNoteIDs
+        if !st.traceLayerActive && st.hasTraceHosts {
+            lockedNow.formUnion(st.traceHostNoteIDs)
+        }
         if snap?.selectionDirty == true {
             if let s = snap {
                 st.selectedIDs = lockedNow.isEmpty ? s.selectedIDs : s.selectedIDs.subtracting(lockedNow)
@@ -476,7 +497,7 @@ final class PluginBridge {
 
     /// ウィップを一括で置く。v = [整数部, 分子, 分母, x, 幅] を並べた配列
     func addWipes(_ v: [Double]) -> Int {
-        guard snap != nil else { return 0 }
+        guard snap != nil, snap?.traceLayerActive != true else { return 0 }
         let n = v.count / 5
         if n == 0 { return 0 }
         touch()
