@@ -479,7 +479,7 @@ extension PluginBridge {
                 return 0
             }
             let b = try a.beat(2)
-            guard b.value >= 0, value.isFinite, let k = EffectPoint.Kind(rawValue: kind) else { return 0 }
+            guard b.value.isFinite, value.isFinite, let k = EffectPoint.Kind(rawValue: kind) else { return 0 }
             touch()
             if let idx = snap?.chart.effects.firstIndex(where: { $0.beat == b && $0.kind == k }) {
                 snap?.chart.effects[idx].value = value
@@ -866,6 +866,90 @@ extension PluginBridge {
                 } else {
                     mlua_pushlstring(L, "", 0)
                 }
+            }
+            return 1
+        case .readVideoSelect:
+            // ReadVideoSelect(題, コールバック, 取り込み元): 「ファイル」アプリ (既定) か「写真」アプリ ('photo') で動画を 1 本選ばせる。
+            // 戻り値とコールバック引数: { id, duration, width, height, fps } (キャンセル・失敗時は nil)
+            var fnIdx: Int32 = 0
+            if mlua_isfunction(L, 2) {
+                fnIdx = 2
+            } else if mlua_isfunction(L, 3) {
+                fnIdx = 3
+            }
+            let source = mlua_isstring(L, 4) ? a.str(4) : ""
+            let fromPhotos = (source == "photo" || source == "photos")
+            var picked: (id: UInt64, info: PluginVideoInfo)? = nil
+            if state != nil && !Thread.isMainThread {
+                picked = pickVideo(fromPhotos: fromPhotos)
+                if cancel.isCancelled { return -2 }
+            }
+            if let p = picked {
+                mlua_createtable(L, 0, 5)
+                let tb = mlua_gettop(L)
+                mlua_pushinteger(L, Int64(p.id))
+                mlua_setfield_raw(L, tb, "id")
+                mlua_pushnumber(L, p.info.duration)
+                mlua_setfield_raw(L, tb, "duration")
+                mlua_pushinteger(L, Int64(p.info.width))
+                mlua_setfield_raw(L, tb, "width")
+                mlua_pushinteger(L, Int64(p.info.height))
+                mlua_setfield_raw(L, tb, "height")
+                mlua_pushnumber(L, p.info.fps)
+                mlua_setfield_raw(L, tb, "fps")
+            } else {
+                mlua_pushnil(L)
+            }
+            if fnIdx > 0 {
+                mlua_pushvalue(L, -1)
+                if try invokeCallback(L, fnIdx: fnIdx, nargs: 1) { return -2 }
+            }
+            return 1
+        case .decodeVideoFrames:
+            // DecodeVideoFrames(videoOrId, 幅, 高さ, fps [, startSec [, durationSec]])
+            // 戻り値: 1 始まりのフレーム配列 { grayBytes1, grayBytes2, ... } (各要素は 幅*高さ バイトの文字列)
+            var vidInt: Int = 0
+            if mlua_istable(L, 2) {
+                _ = mlua_getfield_raw(L, 2, "id")
+                var v: Int64 = 0
+                let ok = mlua_toint_trunc(L, -1, &v)
+                mlua_pop(L, 1)
+                if !ok || v <= 0 { throw a.fail(2, "video info table") }
+                vidInt = Int(v)
+            } else {
+                vidInt = try a.int(2)
+                if vidInt <= 0 { throw a.fail(2, "video id") }
+            }
+            let vid = UInt64(vidInt)
+            let w = try a.int(3)
+            let h = try a.int(4)
+            let fps = try a.optNum(5, 10.0)
+            let startSec = try a.optNum(6, 0.0)
+            let defaultDur: Double = {
+                if let info = videoInfo(for: vid) {
+                    return min(30.0, max(0.05, info.duration - max(0.0, startSec)))
+                }
+                return 10.0
+            }()
+            let durationSec = try a.optNum(7, defaultDur)
+            guard let frames = decodeVideoFrames(id: vid, w: w, h: h, fps: fps, startSec: startSec, durationSec: durationSec) else {
+                if cancel.isCancelled { return -2 }
+                mlua_pushnil(L)
+                return 1
+            }
+            mlua_createtable(L, Int32(frames.count), 0)
+            let arrIdx = mlua_gettop(L)
+            for (idx, buf) in frames.enumerated() {
+                buf.withUnsafeBufferPointer { p in
+                    if let base = p.baseAddress {
+                        base.withMemoryRebound(to: CChar.self, capacity: p.count) { cp in
+                            mlua_pushlstring(L, cp, p.count)
+                        }
+                    } else {
+                        mlua_pushlstring(L, "", 0)
+                    }
+                }
+                mlua_rawseti(L, arrIdx, Int64(idx + 1))
             }
             return 1
 

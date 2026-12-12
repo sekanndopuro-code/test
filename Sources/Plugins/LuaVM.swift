@@ -66,6 +66,8 @@ enum LuaMethod: Int32 {
     case readBytesSelect
     case showImagePreview
     case decodeImage
+    case readVideoSelect
+    case decodeVideoFrames
     case addSprite
     case findModule
     case removeModule
@@ -130,6 +132,8 @@ enum LuaMethod: Int32 {
         ("ReadBytesSelect", .readBytesSelect),
         ("ShowImagePreview", .showImagePreview),
         ("DecodeImage", .decodeImage),
+        ("ReadVideoSelect", .readVideoSelect),
+        ("DecodeVideoFrames", .decodeVideoFrames),
         ("AddSprite", .addSprite),
         ("FindModule", .findModule),
         ("RemoveModule", .removeModule)
@@ -149,7 +153,7 @@ enum LuaMethod: Int32 {
     var isStateless: Bool {
         switch self {
         case .getSystemTime, .getClickX, .getClickBeat, .getClickBeatFree,
-             .showMessage, .showTip, .getUserInput, .getUserOption, .readBytesSelect, .showImagePreview, .decodeImage,
+             .showMessage, .showTip, .getUserInput, .getUserOption, .readBytesSelect, .showImagePreview, .decodeImage, .readVideoSelect, .decodeVideoFrames,
              .addSprite, .findModule, .removeModule, .startBatch, .finishBatch, .getNoteFlag, .getNoteGroup:
             return true
         default:

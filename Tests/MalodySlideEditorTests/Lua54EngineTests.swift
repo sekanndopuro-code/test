@@ -1,4 +1,6 @@
 import XCTest
+import AVFoundation
+import CoreVideo
 @testable import MalodySlideEditor
 
 /// 公式 Lua 5.4 への換装 (C 層・LuaVM・PluginBridge のスナップショット実行) の検証
@@ -568,5 +570,128 @@ final class Lua54EngineTests: XCTestCase {
         XCTAssertEqual(state.chart.effects.count, 5)
 
         session.stop()
+    }
+
+    func testNegativeBeatAddWipesBulkAndAddEffect() {
+        let state = EditorState()
+        let src = """
+        function Run()
+            Editor:AddEffect({ beat = -10, numor = 0, denom = 1 }, 'jump', 5000)
+            Editor:AddEffect({ beat = -6, numor = 0, denom = 1 }, 'jump', -5000)
+            local placed = Editor:AddWipesBulk({ -8, 1, 2, 128, 16 })
+            print('placed=' .. tostring(placed))
+        end
+        """
+        let bridge = PluginBridge(state: state, pluginName: "NegTraceTest")
+        bridge.beginSnapshot()
+        let vm = LuaVM(bridge: bridge)
+        XCTAssertNil(vm.load(source: src, chunkName: "neg_trace.lua"))
+        XCTAssertNil(vm.callGlobal("Run"))
+        bridge.commitSnapshot()
+
+        XCTAssertEqual(state.chart.effects.count, 2)
+        XCTAssertEqual(state.chart.effects[0].beat, Beat(-10, 0, 1))
+        XCTAssertEqual(state.chart.effects[0].kind, .jump)
+        XCTAssertEqual(state.chart.effects[0].value, 5000.0, accuracy: 1e-9)
+        XCTAssertEqual(state.chart.effects[1].beat, Beat(-6, 0, 1))
+        XCTAssertEqual(state.chart.effects[1].value, -5000.0, accuracy: 1e-9)
+
+        XCTAssertEqual(state.chart.notes.count, 1)
+        XCTAssertEqual(state.chart.notes[0].beat, Beat(-8, 1, 2))
+        XCTAssertEqual(state.chart.notes[0].x, 128)
+        XCTAssertEqual(state.chart.notes[0].w, 16)
+        XCTAssertEqual(state.chart.notes[0].type, 4)
+    }
+
+    func testDecodeVideoFramesFromLua() throws {
+        // 32x32 の合成動画 (0.0s: 黒, 0.5s: 白, 1.0s 長) を生成して DecodeVideoFrames を検証
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mse_test_video_\(UUID().uuidString).mov")
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
+        let settings: [String: Any] = [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: 32,
+            AVVideoHeightKey: 32,
+        ]
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
+        let attrs: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: 32,
+            kCVPixelBufferHeightKey as String: 32,
+        ]
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: input, sourcePixelBufferAttributes: attrs)
+        writer.add(input)
+        XCTAssertTrue(writer.startWriting())
+        writer.startSession(atSourceTime: .zero)
+
+        func makeBuffer(gray: UInt8) -> CVPixelBuffer {
+            var pb: CVPixelBuffer?
+            CVPixelBufferCreate(kCFAllocatorDefault, 32, 32, kCVPixelFormatType_32BGRA, nil, &pb)
+            let buf = pb!
+            CVPixelBufferLockBaseAddress(buf, [])
+            if let base = CVPixelBufferGetBaseAddress(buf) {
+                let bpr = CVPixelBufferGetBytesPerRow(buf)
+                let ptr = base.assumingMemoryBound(to: UInt8.self)
+                for y in 0..<32 {
+                    for x in 0..<32 {
+                        let o = y * bpr + x * 4
+                        ptr[o] = gray
+                        ptr[o + 1] = gray
+                        ptr[o + 2] = gray
+                        ptr[o + 3] = 255
+                    }
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(buf, [])
+            return buf
+        }
+
+        while !input.isReadyForMoreMediaData { Thread.sleep(forTimeInterval: 0.005) }
+        XCTAssertTrue(adaptor.append(makeBuffer(gray: 10), withPresentationTime: CMTime(seconds: 0.0, preferredTimescale: 600)))
+        while !input.isReadyForMoreMediaData { Thread.sleep(forTimeInterval: 0.005) }
+        XCTAssertTrue(adaptor.append(makeBuffer(gray: 245), withPresentationTime: CMTime(seconds: 0.5, preferredTimescale: 600)))
+        while !input.isReadyForMoreMediaData { Thread.sleep(forTimeInterval: 0.005) }
+        XCTAssertTrue(adaptor.append(makeBuffer(gray: 245), withPresentationTime: CMTime(seconds: 1.0, preferredTimescale: 600)))
+        input.markAsFinished()
+
+        let fin = expectation(description: "AVAssetWriter finishWriting")
+        writer.finishWriting { fin.fulfill() }
+        wait(for: [fin], timeout: 10)
+        XCTAssertEqual(writer.status, .completed)
+
+        let bridge = PluginBridge(state: nil, pluginName: "VideoDecodeTest")
+        guard let reg = bridge.registerVideoURL(url, ownsFile: false) else {
+            XCTFail("registerVideoURL returned nil")
+            return
+        }
+        XCTAssertGreaterThan(reg.info.duration, 0.5)
+        XCTAssertEqual(reg.info.width, 32)
+        XCTAssertEqual(reg.info.height, 32)
+
+        let src = """
+        function Run()
+            local frames = Editor:DecodeVideoFrames(\(reg.id), 8, 4, 2, 0, 1.0)
+            if not frames then print('nil') return end
+            local f1 = frames[1]
+            local f2 = frames[2]
+            print(string.format('n=%d len1=%d p1=%d p2=%d', #frames, #f1, string.byte(f1, 1), string.byte(f2, 1)))
+        end
+        """
+        let vm = LuaVM(bridge: bridge)
+        XCTAssertNil(vm.load(source: src, chunkName: "video_decode.lua"))
+        XCTAssertNil(vm.callGlobal("Run"))
+        let log = bridge.takeLog().trimmingCharacters(in: .whitespacesAndNewlines)
+        XCTAssertTrue(log.contains("n=2 len1=32"), "Unexpected log: \(log)")
+        // 1フレーム目は暗く、2フレーム目は明るいこと
+        if let r1 = log.range(of: "p1="), let r2 = log.range(of: " p2=") {
+            let p1 = Int(log[r1.upperBound..<r2.lowerBound]) ?? 999
+            let p2 = Int(log[r2.upperBound...]) ?? 0
+            XCTAssertLessThan(p1, 60, "Frame 1 should be dark, got \(p1)")
+            XCTAssertGreaterThan(p2, 190, "Frame 2 should be bright, got \(p2)")
+        } else {
+            XCTFail("Could not parse p1/p2 from log: \(log)")
+        }
     }
 }

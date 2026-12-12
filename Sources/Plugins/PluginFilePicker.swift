@@ -24,6 +24,12 @@ final class PluginFilePicker: NSObject, UIDocumentPickerDelegate, UIAdaptivePres
         presentPicker(types: [UTType.item], asCopy: true, multiple: multiple, cancelled: cancelled, completion: completion)
     }
 
+    /// ファイルアプリから動画を 1 つ選ばせる (ReadVideoSelect 用)。asCopy: true で一時コピーの URL を返す。
+    static func presentVideo(cancelled: (() -> Void)? = nil, completion: @escaping ([URL]) -> Void) {
+        presentPicker(types: [UTType.movie, UTType.video, UTType.mpeg4Movie, UTType.quickTimeMovie],
+                      asCopy: true, multiple: false, cancelled: cancelled, completion: completion)
+    }
+
     /// ファイルアプリを「フォルダを選ぶ」状態で開く (複数のフォルダも選べる)。
     static func presentFolder(cancelled: (() -> Void)? = nil, completion: @escaping ([URL]) -> Void) {
         presentPicker(types: [UTType.folder], asCopy: false, multiple: true, cancelled: cancelled, completion: completion)
@@ -173,6 +179,89 @@ final class PluginPhotoPicker: NSObject, PHPickerViewControllerDelegate, UIAdapt
             ?? UTType.image.identifier
         provider.loadDataRepresentation(forTypeIdentifier: typeID) { data, _ in
             c?(data)
+        }
+    }
+
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+        finish(nil, dismissController: false)
+    }
+}
+
+// 「写真」アプリ (フォトライブラリ) を開いて、動画を1本選ばせる (ReadVideoSelect の 'photo')。
+// 動画はメモリに丸ごと載せず、一時ファイルへコピーして URL を返す。
+final class PluginVideoPhotoPicker: NSObject, PHPickerViewControllerDelegate, UIAdaptivePresentationControllerDelegate {
+    private static var current: PluginVideoPhotoPicker?
+    private weak var activeController: UIViewController?
+    private var completion: ((URL?) -> Void)?
+
+    static func present(completion: @escaping (URL?) -> Void) {
+        if let prev = current {
+            prev.finish(nil, dismissController: true)
+        }
+        guard let top = PluginFilePicker.topViewController(), !top.isBeingDismissed, !top.isBeingPresented else {
+            completion(nil)
+            return
+        }
+        var config = PHPickerConfiguration()
+        config.filter = .videos
+        config.selectionLimit = 1
+        let me = PluginVideoPhotoPicker()
+        me.completion = completion
+        let picker = PHPickerViewController(configuration: config)
+        picker.delegate = me
+        picker.presentationController?.delegate = me
+        me.activeController = picker
+        current = me
+        top.present(picker, animated: true)
+    }
+
+    static func cancelActive() {
+        guard let prev = current else { return }
+        prev.finish(nil, dismissController: true)
+    }
+
+    private func finish(_ url: URL?, dismissController: Bool) {
+        let vc = activeController
+        activeController = nil
+        let c = completion
+        completion = nil
+        if PluginVideoPhotoPicker.current === self {
+            PluginVideoPhotoPicker.current = nil
+        }
+        if dismissController, let vc = vc, vc.presentingViewController != nil {
+            vc.dismiss(animated: true)
+        }
+        c?(url)
+    }
+
+    func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
+        picker.dismiss(animated: true)
+        activeController = nil
+        let c = completion
+        completion = nil
+        if PluginVideoPhotoPicker.current === self {
+            PluginVideoPhotoPicker.current = nil
+        }
+        guard let provider = results.first?.itemProvider else {
+            c?(nil)
+            return
+        }
+        let typeID = provider.registeredTypeIdentifiers.first(where: { UTType($0)?.conforms(to: .movie) ?? false })
+            ?? UTType.movie.identifier
+        provider.loadFileRepresentation(forTypeIdentifier: typeID) { tempURL, _ in
+            guard let src = tempURL else {
+                c?(nil)
+                return
+            }
+            let ext = src.pathExtension.isEmpty ? "mov" : src.pathExtension
+            let dst = FileManager.default.temporaryDirectory
+                .appendingPathComponent("mse_plugin_video_\(UUID().uuidString).\(ext)")
+            do {
+                try FileManager.default.copyItem(at: src, to: dst)
+                c?(dst)
+            } catch {
+                c?(nil)
+            }
         }
     }
 

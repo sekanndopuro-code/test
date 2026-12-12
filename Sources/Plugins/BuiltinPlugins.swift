@@ -29,6 +29,7 @@ enum BuiltinPlugins {
         "branch_join.lua": meta("枝分かれ敷", mode: 7, require: "6.4.2"),
         "bm_ease.lua": meta("BM Ease effects", mode: nil, require: "5.0.1"),
         "bm_img2hold.lua": meta("BM Image to holds (img2hold)", mode: nil, require: "5.0.1"),
+        "video2trace.lua": meta("Video to Trace Wipes (video2trace)", mode: 7, require: "5.0.1"),
         "bm_select.lua": meta("BM Select by filter", mode: nil, require: "5.0.1"),
     ]
 
@@ -42,6 +43,7 @@ enum BuiltinPlugins {
         "branch_join.lua",
         "bm_ease.lua",
         "bm_img2hold.lua",
+        "video2trace.lua",
         "bm_select.lua",
     ]
 

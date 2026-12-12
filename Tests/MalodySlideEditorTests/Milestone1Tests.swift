@@ -50,7 +50,7 @@ final class Milestone1BundleAndAssetTests: XCTestCase {
     func testBuiltinPluginsBundleLoadsAll9AndPassesLuaInspect() {
         let entries = BuiltinPlugins.loadAll()
         XCTAssertEqual(entries.map(\.fileName), BuiltinPlugins.orderedFileNames)
-        XCTAssertEqual(entries.count, 9)
+        XCTAssertEqual(entries.count, 10)
 
         for entry in entries {
             XCTAssertFalse(entry.source.isEmpty, "\(entry.fileName) のソースが空でないこと")
@@ -68,7 +68,7 @@ final class Milestone1BundleAndAssetTests: XCTestCase {
         }
         wait(for: [exp], timeout: 15)
 
-        XCTAssertEqual(inspected.count, 9)
+        XCTAssertEqual(inspected.count, 10)
         for entry in entries {
             let key = "builtin/" + entry.fileName
             guard let info = inspected[key] else {

@@ -165,6 +165,16 @@ final class PluginBridge {
     private var blobs: [UInt64: BlobBuffer] = [:]
     private var nextBlobID: UInt64 = 1
 
+    // 動画ファイルのハンドル (メモリに丸ごと載せず一時 URL を管理し、終了時に削除する)
+    private struct VideoEntry {
+        let url: URL
+        let info: PluginVideoInfo
+        let ownsFile: Bool
+    }
+    private let videoLock = NSLock()
+    private var videos: [UInt64: VideoEntry] = [:]
+    private var nextVideoID: UInt64 = 1
+
     /// img2hold 用の合図 (このエディタ独自)。GetUserInput の見出しがこれで始まるときは、ダイアログを出さずに、ホールドを一括で置く。
     /// (新しい AddHoldsBulk があればそちらが速い。この合図は、これまでのプラグインとの互換のために残してある)
     static let bulkHoldsTag = "@@BM_ADD_HOLDS@@"
@@ -184,6 +194,7 @@ final class PluginBridge {
 
     deinit {
         releaseAllBlobs()
+        releaseAllVideos()
     }
 
     /// 触れている位置を、プラグインに渡す値として覚える (GetClickX / GetClickBeat / GetClickBeatFree)
@@ -534,8 +545,7 @@ final class PluginBridge {
         var made: [Note] = []
         made.reserveCapacity(n)
         for k in 0..<n {
-            var b = PluginBridge.makeBeat(v[k * 5], v[k * 5 + 1], v[k * 5 + 2])
-            if b.value < 0 { b = Beat.zero }
+            let b = PluginBridge.makeBeat(v[k * 5], v[k * 5 + 1], v[k * 5 + 2])
             made.append(Note(beat: b, x: clampInt(v[k * 5 + 3], 0, 255), w: clampInt(v[k * 5 + 4], 1, 255), type: 4))
         }
         appendNotes(made)
@@ -748,6 +758,102 @@ final class PluginBridge {
         // 読み込みと白黒化は、プレビュー画面 (PluginImagePreview.swift) と同じ関数。プレビューと結果がずれないようにしてある
         guard let img = PluginImageTools.load(data) else { return nil }
         return PluginImageTools.gray(img, w: w, h: h)
+    }
+
+    // MARK: - 動画の選択・デコード (ReadVideoSelect / DecodeVideoFrames)
+
+    /// 動画 URL を登録してハンドルとメタ情報を返す (テストからも直接呼べる)。動画として読めなければ nil
+    func registerVideoURL(_ url: URL, ownsFile: Bool) -> (id: UInt64, info: PluginVideoInfo)? {
+        guard let info = PluginVideoTools.inspect(url: url) else {
+            if ownsFile { try? FileManager.default.removeItem(at: url) }
+            return nil
+        }
+        videoLock.lock()
+        let id = nextVideoID
+        nextVideoID &+= 1
+        videos[id] = VideoEntry(url: url, info: info, ownsFile: ownsFile)
+        videoLock.unlock()
+        return (id, info)
+    }
+
+    func videoInfo(for id: UInt64) -> PluginVideoInfo? {
+        videoLock.lock()
+        defer { videoLock.unlock() }
+        return videos[id]?.info
+    }
+
+    func releaseAllVideos() {
+        videoLock.lock()
+        let entries = Array(videos.values)
+        videos.removeAll()
+        videoLock.unlock()
+        for e in entries where e.ownsFile {
+            try? FileManager.default.removeItem(at: e.url)
+        }
+    }
+
+    /// ReadVideoSelect: 「ファイル」アプリ (fromPhotos = false) か「写真」アプリ (true) から動画を 1 本選ぶ。
+    func pickVideo(fromPhotos: Bool) -> (id: UInt64, info: PluginVideoInfo)? {
+        let sem = DispatchSemaphore(value: 0)
+        var pickedURL: URL? = nil
+        var ownsPicked = false
+        DispatchQueue.main.async {
+            if fromPhotos {
+                PluginVideoPhotoPicker.present { url in
+                    pickedURL = url
+                    ownsPicked = (url != nil)
+                    sem.signal()
+                }
+            } else {
+                PluginFilePicker.presentVideo(cancelled: {
+                    sem.signal()
+                }, completion: { urls in
+                    if let src = urls.first {
+                        let scoped = src.startAccessingSecurityScopedResource()
+                        let ext = src.pathExtension.isEmpty ? "mov" : src.pathExtension
+                        let dst = FileManager.default.temporaryDirectory
+                            .appendingPathComponent("mse_plugin_video_\(UUID().uuidString).\(ext)")
+                        if (try? FileManager.default.copyItem(at: src, to: dst)) != nil {
+                            pickedURL = dst
+                            ownsPicked = true
+                        }
+                        if scoped { src.stopAccessingSecurityScopedResource() }
+                    }
+                    sem.signal()
+                })
+            }
+        }
+        while sem.wait(timeout: .now() + 0.1) == .timedOut {
+            if cancel.isCancelled || state == nil {
+                DispatchQueue.main.async {
+                    if fromPhotos {
+                        PluginVideoPhotoPicker.cancelActive()
+                    } else {
+                        PluginFilePicker.cancelActive()
+                    }
+                }
+                return nil
+            }
+        }
+        guard let url = pickedURL else { return nil }
+        return registerVideoURL(url, ownsFile: ownsPicked)
+    }
+
+    /// DecodeVideoFrames: 登録済み動画ハンドルからグレースケールフレーム列を切り出す
+    func decodeVideoFrames(id: UInt64, w: Int, h: Int, fps: Double, startSec: Double, durationSec: Double) -> [[UInt8]]? {
+        videoLock.lock()
+        let entry = videos[id]
+        videoLock.unlock()
+        guard let e = entry else { return nil }
+        return PluginVideoTools.decodeFrames(
+            url: e.url,
+            width: w,
+            height: h,
+            fps: fps,
+            startSec: startSec,
+            durationSec: durationSec,
+            isCancelled: { [cancel] in cancel.isCancelled }
+        )
     }
 
     // MARK: - 数値の変換
