@@ -341,7 +341,7 @@ final class Lua54EngineTests: XCTestCase {
 
     func testBuiltinStaticInfoCoversAllNineAndIsInstantlyRunnable() {
         let entries = BuiltinPlugins.loadAll()
-        XCTAssertEqual(entries.count, 9)
+        XCTAssertEqual(entries.count, 10)
         for e in entries {
             XCTAssertTrue(e.info.hasRun || e.info.hasTool, e.fileName)
             XCTAssertEqual(e.info.error, "", e.fileName)
