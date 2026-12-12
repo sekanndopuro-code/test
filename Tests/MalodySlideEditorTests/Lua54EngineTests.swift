@@ -117,7 +117,7 @@ final class Lua54EngineTests: XCTestCase {
         let checks = names.map { "if Editor." + $0 + " == nil then print('missing " + $0 + "') end" }.joined(separator: "\n")
         let r = runLua(checks + "\nprint('done')")
         XCTAssertEqual(r.log.trimmingCharacters(in: .whitespacesAndNewlines), "done")
-        XCTAssertEqual(LuaMethod.all.count, 61)
+        XCTAssertEqual(LuaMethod.all.count, 63)
         XCTAssertEqual(LuaMethod.unsupportedNames.count, 13)
     }
 
@@ -573,7 +573,7 @@ final class Lua54EngineTests: XCTestCase {
     }
 
     func testNegativeBeatAddWipesBulkAndAddEffect() {
-        let state = EditorState()
+        let state = makeEditorState(notes: [])
         let src = """
         function Run()
             Editor:AddEffect({ beat = -10, numor = 0, denom = 1 }, 'jump', 5000)
@@ -583,11 +583,11 @@ final class Lua54EngineTests: XCTestCase {
         end
         """
         let bridge = PluginBridge(state: state, pluginName: "NegTraceTest")
-        bridge.beginSnapshot()
+        bridge.captureSnapshot()
         let vm = LuaVM(bridge: bridge)
-        XCTAssertNil(vm.load(source: src, chunkName: "neg_trace.lua"))
-        XCTAssertNil(vm.callGlobal("Run"))
-        bridge.commitSnapshot()
+        let res = vm.run(source: src, chunkName: "neg_trace.lua")
+        if case .ok = res {} else { XCTFail("Expected .ok, got \(res)") }
+        bridge.flushMain()
 
         XCTAssertEqual(state.chart.effects.count, 2)
         XCTAssertEqual(state.chart.effects[0].beat, Beat(-10, 0, 1))
@@ -680,8 +680,8 @@ final class Lua54EngineTests: XCTestCase {
         end
         """
         let vm = LuaVM(bridge: bridge)
-        XCTAssertNil(vm.load(source: src, chunkName: "video_decode.lua"))
-        XCTAssertNil(vm.callGlobal("Run"))
+        let res = vm.run(source: src, chunkName: "video_decode.lua")
+        if case .ok = res {} else { XCTFail("Expected .ok, got \(res)") }
         let log = bridge.takeLog().trimmingCharacters(in: .whitespacesAndNewlines)
         XCTAssertTrue(log.contains("n=2 len1=32"), "Unexpected log: \(log)")
         // 1フレーム目は暗く、2フレーム目は明るいこと
