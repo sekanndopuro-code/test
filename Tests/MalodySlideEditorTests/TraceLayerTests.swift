@@ -307,8 +307,9 @@ final class TraceLayerTests: XCTestCase {
         let store = TraceLayerPersistence.makeStoreData(
             hosts: hostEntries,
             traceSlides: [traceSlide],
+            compiledChart: compiled.chart,
             compileResult: compiled,
-            mcData: mcData
+            serializedMCData: mcData
         )
         XCTAssertTrue(TraceLayerPersistence.save(store, for: chartURL, directory: tmpDir))
 
@@ -320,9 +321,9 @@ final class TraceLayerTests: XCTestCase {
 
         let loadedStore = try XCTUnwrap(TraceLayerPersistence.load(for: chartURL, directory: tmpDir))
         let restored = TraceLayerPersistence.restore(
-            store: loadedStore,
+            loadedStore,
             into: &reloaded,
-            mcData: mcData
+            rawMCData: mcData
         )
 
         XCTAssertEqual(restored.hosts.count, 1)
