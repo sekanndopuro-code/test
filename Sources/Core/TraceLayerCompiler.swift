@@ -31,6 +31,7 @@ enum TraceLayerCompiler {
         case nonPositiveScrollNearHost(hostIndex: Int, scroll: Double)
         case bpmOrEffectInsideHost(hostIndex: Int)
         case hostEndBeatOutOfRange(hostIndex: Int)
+        case hostEndCollidesWithNote(hostIndex: Int)
         case segmentLimitExceeded(total: Int, limit: Int)
 
         var message: String {
@@ -38,13 +39,15 @@ enum TraceLayerCompiler {
             case .traceBeforeFirstHost(let count):
                 return "最初のホストより前にあるトレース \(count) 本は未コンパイルです"
             case .traceOverlapsHost(let count):
-                return "ホスト区間と始点が重なるトレース \(count) 本は未コンパイルです"
+                return "ホスト区間と重なるトレース \(count) 本は未コンパイルです"
             case .nonPositiveScrollNearHost(let hostIndex, let scroll):
                 return "Host #\(hostIndex + 1) 終点付近のスクロール速度が \(scroll) 以下のため正常に動作しない可能性があります"
             case .bpmOrEffectInsideHost(let hostIndex):
                 return "Host #\(hostIndex + 1) の始点〜終点のあいだに BPM 変化または effect があります"
             case .hostEndBeatOutOfRange(let hostIndex):
                 return "Host #\(hostIndex + 1) の終点を +55〜95ms に収められなかったためスキップしました"
+            case .hostEndCollidesWithNote(let hostIndex):
+                return "Host #\(hostIndex + 1) の終点付近に別ノーツが重なっており、表示がズレる可能性があります"
             case .segmentLimitExceeded(let total, let limit):
                 return "展開後の中継点数が上限 (\(limit)) を超えたため (\(total) 点)、一部ホストをスキップしました"
             }
@@ -159,6 +162,19 @@ enum TraceLayerCompiler {
         let bpmMsList: [Double] = baseChart.times.map { beatToMs($0.beat) }
         let fxMsList: [Double] = baseChart.effects.map { beatToMs($0.beat) }
 
+        // 他ノーツ（ホスト以外）が占有している整数 ms 集合を収集（E ms 衝突回避用）
+        let hostNoteIndices = Set(resolvedHosts.map(\.noteIndex))
+        var occupiedNoteMs = Set<Int>()
+        for (idx, n) in baseChart.notes.enumerated() where !hostNoteIndices.contains(idx) {
+            occupiedNoteMs.insert(slideTrunc(beatToMs(n.beat)))
+            if n.isSlide {
+                for s in n.segs {
+                    occupiedNoteMs.insert(quantizedSegMs(hostBeat: n.beat, relBeat: s.beat, recs: timingRecs))
+                }
+            }
+        }
+        let bpmAndFxMsList = bpmMsList + fxMsList
+
         // 各ホストの終点拍・終点手前拍・E ms を事前計算
         struct HostTimingPlan {
             let resolved: ResolvedHost
@@ -166,6 +182,7 @@ enum TraceLayerCompiler {
             let endBeat: Beat          // 絶対拍（1/288 格子）
             let preEndBeat: Beat       // 絶対拍（1/288 格子、整数 ms <= E - 1）
             let endMs: Int             // E (整数 ms)
+            let collidesWithNote: Bool
             let isValid: Bool
         }
 
@@ -175,13 +192,20 @@ enum TraceLayerCompiler {
 
         for (hIdx, rh) in resolvedHosts.enumerated() {
             let startMs = slideTrunc(beatToMs(rh.note.beat))
-            if let found = findHostEndAndPreEnd(hostBeat: rh.note.beat, startMs: startMs, recs: timingRecs) {
+            if let found = findHostEndAndPreEnd(
+                hostBeat: rh.note.beat,
+                startMs: startMs,
+                recs: timingRecs,
+                occupiedNoteMs: occupiedNoteMs,
+                bpmAndFxMsList: bpmAndFxMsList
+            ) {
                 plans.append(HostTimingPlan(
                     resolved: rh,
                     startMs: startMs,
                     endBeat: found.endBeat,
                     preEndBeat: found.preEndBeat,
                     endMs: found.endMs,
+                    collidesWithNote: found.collidesWithNote,
                     isValid: true
                 ))
             } else {
@@ -192,41 +216,54 @@ enum TraceLayerCompiler {
                     endBeat: rh.note.beat,
                     preEndBeat: rh.note.beat,
                     endMs: startMs,
+                    collidesWithNote: false,
                     isValid: false
                 ))
             }
         }
 
-        // 1) 各トレーススライドを「自分の始点拍より前にある一番近いホスト」へ自動振り分け
+        // 1) 各トレーススライドを「自分の始点拍より前にある一番近い有効ホスト」へ自動振り分け
         let validTraces = traceSlides.filter { $0.isSlide }
         var assigned: [[Note]] = Array(repeating: [], count: plans.count)
         var beforeFirstCount = 0
         var overlapHostCount = 0
+        var skippedTraceCount = 0
 
         for trace in validTraces {
-            // host.beat < trace.beat となる最後のホストを探す
+            // 順不同 seg を含む場合も考慮し、トレース全体の最小拍も検査する
+            var earliestTraceBeat = trace.beat
+            for s in trace.segs {
+                let absSeg = (trace.beat + s.beat).reduced
+                if absSeg < earliestTraceBeat { earliestTraceBeat = absSeg }
+            }
+
+            // host.beat < trace.beat かつ isValid な最後のホストを探す
             var chosen = -1
             for (hIdx, plan) in plans.enumerated() {
                 if plan.resolved.note.beat < trace.beat {
-                    chosen = hIdx
+                    if plan.isValid {
+                        chosen = hIdx
+                    }
                 } else {
                     break
                 }
             }
             if chosen < 0 {
-                // 最初のホストより手前、または最初のホストと完全同拍
+                // 最初のホストより手前、最初のホストと完全同拍、または手前のホストがすべて無効
                 if trace.beat < plans[0].resolved.note.beat {
                     beforeFirstCount += 1
+                } else if plans.contains(where: { $0.resolved.note.beat < trace.beat }) {
+                    skippedTraceCount += 1
                 } else {
                     overlapHostCount += 1
                 }
                 continue
             }
             let plan = plans[chosen]
-            let traceStartMs = beatToMs(trace.beat)
-            // ホスト始点〜終点 (+80ms) のあいだに始点が被るトレースは未コンパイル扱い
+            let earliestTraceMs = beatToMs(earliestTraceBeat)
+            // ホスト始点〜終点 (+80ms) のあいだに始点または逆行 seg が被るトレースは未コンパイル扱い
             let overlapCutoffMs = max(Double(plan.endMs), Double(plan.startMs) + targetHostDurationMs)
-            if trace.beat <= plan.endBeat || traceStartMs <= overlapCutoffMs + 1e-6 {
+            if earliestTraceBeat <= plan.endBeat || earliestTraceMs <= overlapCutoffMs + 1e-6 {
                 overlapHostCount += 1
                 continue
             }
@@ -261,15 +298,23 @@ enum TraceLayerCompiler {
                 warnings.append(.bpmOrEffectInsideHost(hostIndex: hIdx))
             }
 
+            // 安全ガード: ホスト終点 E ms に他ノーツが衝突しているか
+            if plan.collidesWithNote {
+                warnings.append(.hostEndCollidesWithNote(hostIndex: hIdx))
+            }
+
             // 安全ガード: ホスト終点付近の有効 scroll <= 0
             let sc = baseEffectMap.scroll(at: Double(plan.endMs) / 1000.0)
             if sc <= 0 {
                 warnings.append(.nonPositiveScrollNearHost(hostIndex: hIdx, scroll: sc))
             }
 
-            // 4) 幅 w >= 2 の自動 shred 展開（出力 w = 1 固定、はみ出し中継点は削除）
+            // 4) 幅 w >= 2 の自動 shred 展開（出力 w = 1 固定、枠越え区間は x=0 / x=255 で正確にクリップ分割）
             let branches = shredTraces(tracesForHost)
-            guard !branches.isEmpty else { continue }
+            guard !branches.isEmpty else {
+                skippedTraceCount += tracesForHost.count
+                continue
+            }
 
             // 折り返し地点 maxBeat（全枝の始点・全 seg の中で最大の絶対拍）
             var maxAbsBeat = plan.preEndBeat
@@ -286,6 +331,7 @@ enum TraceLayerCompiler {
             let estimatedSegs = estimateHostSegmentCount(branches: branches)
             if totalSegments + estimatedSegs > maxSegments {
                 warnings.append(.segmentLimitExceeded(total: totalSegments + estimatedSegs, limit: maxSegments))
+                skippedTraceCount += tracesForHost.count
                 continue
             }
 
@@ -300,6 +346,7 @@ enum TraceLayerCompiler {
             )
             if totalSegments + compiledSegs.count > maxSegments {
                 warnings.append(.segmentLimitExceeded(total: totalSegments + compiledSegs.count, limit: maxSegments))
+                skippedTraceCount += tracesForHost.count
                 continue
             }
 
@@ -315,6 +362,8 @@ enum TraceLayerCompiler {
             jumpEndMsSet.insert(plan.endMs)
         }
 
+        let totalUncompiled = beforeFirstCount + overlapHostCount + skippedTraceCount
+
         // コンパイルされたホストが 0 本なら jump ペアも開幕ワイプ栓も生成せず返す
         guard compiledHostCount > 0 else {
             return CompileResult(
@@ -325,7 +374,7 @@ enum TraceLayerCompiler {
                 openingWipeNoteID: nil,
                 managedEffects: [],
                 totalCompiledSegments: 0,
-                uncompiledTraceCount: beforeFirstCount + overlapHostCount
+                uncompiledTraceCount: totalUncompiled
             )
         }
 
@@ -374,7 +423,7 @@ enum TraceLayerCompiler {
             openingWipeNoteID: openingWipe.id,
             managedEffects: managedEffects,
             totalCompiledSegments: totalSegments,
-            uncompiledTraceCount: beforeFirstCount + overlapHostCount
+            uncompiledTraceCount: totalUncompiled
         )
     }
 
@@ -388,8 +437,19 @@ enum TraceLayerCompiler {
     }
 
     /// 幅 `w >= 2` のトレーススライドを `first = x - floor(w / 2)` で幅 1 の枝 `w` 本へ展開する。
-    /// 始点が `0...255` 外の枝はスキップし、各枝で `0...255` からはみ出す中継点は削除する。
+    /// 各枝の折れ線をレーン範囲 `0...255` で正確にクリップし、枠越えの直前・直後に `x = 0` または `x = 255` の
+    /// 境界点を補間追加したうえで、枠外に出た区間を別々の枝へ分割する（枠越え前後の点が直線で繋がるのを防ぐ）。
     private static func shredTraces(_ traces: [Note]) -> [ShredBranch] {
+        @inline(__always)
+        func isInside(_ x: Int) -> Bool { x >= 0 && x <= 255 }
+
+        @inline(__always)
+        func interpolateBeat(_ a: Beat, _ b: Beat, u: Double) -> Beat {
+            if u <= 0 { return a.reduced }
+            if u >= 1 { return b.reduced }
+            return Beat.nearest(a.value + (b.value - a.value) * u, den: 288).reduced
+        }
+
         var out: [ShredBranch] = []
         var order = 0
         for t in traces {
@@ -397,20 +457,93 @@ enum TraceLayerCompiler {
             let w = max(1, t.w)
             let first = t.x - (w / 2)
             for k in 0..<w {
-                let headX = first + k
-                guard headX >= 0 && headX <= 255 else { continue }
-                var validSegs: [(beat: Beat, absX: Int)] = []
-                validSegs.reserveCapacity(t.segs.count)
+                let branchHeadX = first + k
+                var pts: [(beat: Beat, x: Int)] = []
+                pts.reserveCapacity(t.segs.count + 1)
+                pts.append((beat: .zero, x: branchHeadX))
                 for s in t.segs {
-                    let absX = headX + s.x
-                    // はみ出してしまう中継点は削除する
-                    if absX >= 0 && absX <= 255 {
-                        validSegs.append((beat: s.beat, absX: absX))
+                    pts.append((beat: s.beat, x: branchHeadX + s.x))
+                }
+
+                var curHeadBeat: Beat? = nil
+                var curHeadX: Int? = nil
+                var curSegs: [(beat: Beat, absX: Int)] = []
+
+                func flushSubBranch() {
+                    defer {
+                        curHeadBeat = nil
+                        curHeadX = nil
+                        curSegs.removeAll(keepingCapacity: true)
+                    }
+                    guard let hb = curHeadBeat, let hx = curHeadX, !curSegs.isEmpty else { return }
+                    var relSegs: [(beat: Beat, absX: Int)] = []
+                    relSegs.reserveCapacity(curSegs.count)
+                    var prevBeat = Beat.zero
+                    var prevX = hx
+                    for pt in curSegs {
+                        let rb = (pt.beat - hb).reduced
+                        if rb == prevBeat && pt.absX == prevX { continue }
+                        relSegs.append((beat: rb, absX: pt.absX))
+                        prevBeat = rb
+                        prevX = pt.absX
+                    }
+                    guard !relSegs.isEmpty else { return }
+                    let absHeadBeat = (t.beat + hb).reduced
+                    out.append(ShredBranch(headBeat: absHeadBeat, headX: hx, segs: relSegs, order: order))
+                    order += 1
+                }
+
+                for idx in 0..<(pts.count - 1) {
+                    let pA = pts[idx]
+                    let pB = pts[idx + 1]
+                    let aIn = isInside(pA.x)
+                    let bIn = isInside(pB.x)
+
+                    if aIn && bIn {
+                        if curHeadBeat == nil {
+                            curHeadBeat = pA.beat
+                            curHeadX = pA.x
+                        }
+                        curSegs.append((beat: pB.beat, absX: pB.x))
+                    } else if aIn && !bIn {
+                        let edgeX = (pB.x < 0) ? 0 : 255
+                        let u = Double(edgeX - pA.x) / Double(pB.x - pA.x)
+                        let edgeBeat = interpolateBeat(pA.beat, pB.beat, u: u)
+                        if curHeadBeat == nil {
+                            curHeadBeat = pA.beat
+                            curHeadX = pA.x
+                        }
+                        if edgeBeat != pA.beat || edgeX != pA.x {
+                            curSegs.append((beat: edgeBeat, absX: edgeX))
+                        }
+                        flushSubBranch()
+                    } else if !aIn && bIn {
+                        flushSubBranch()
+                        let edgeX = (pA.x < 0) ? 0 : 255
+                        let u = Double(edgeX - pA.x) / Double(pB.x - pA.x)
+                        let edgeBeat = interpolateBeat(pA.beat, pB.beat, u: u)
+                        curHeadBeat = edgeBeat
+                        curHeadX = edgeX
+                        if pB.beat != edgeBeat || pB.x != edgeX {
+                            curSegs.append((beat: pB.beat, absX: pB.x))
+                        }
+                    } else {
+                        flushSubBranch()
+                        if (pA.x < 0 && pB.x > 255) || (pA.x > 255 && pB.x < 0) {
+                            let enterX = (pA.x < 0) ? 0 : 255
+                            let exitX = (pA.x < 0) ? 255 : 0
+                            let uEnter = Double(enterX - pA.x) / Double(pB.x - pA.x)
+                            let uExit = Double(exitX - pA.x) / Double(pB.x - pA.x)
+                            let bEnter = interpolateBeat(pA.beat, pB.beat, u: uEnter)
+                            let bExit = interpolateBeat(pA.beat, pB.beat, u: uExit)
+                            curHeadBeat = bEnter
+                            curHeadX = enterX
+                            curSegs.append((beat: bExit, absX: exitX))
+                            flushSubBranch()
+                        }
                     }
                 }
-                guard !validSegs.isEmpty else { continue }
-                out.append(ShredBranch(headBeat: t.beat, headX: headX, segs: validSegs, order: order))
-                order += 1
+                flushSubBranch()
             }
         }
         out.sort { a, b in
@@ -540,9 +673,16 @@ enum TraceLayerCompiler {
         let wipeMs = min(openingWipeLatestMs, minusJumpMs - 500.0)
         let plusJumpMs = wipeMs - 500.0
 
-        let plusBeat = Beat.nearest(msToPreFirstTimingBeat(plusJumpMs), den: 48).reduced
-        let wipeBeat = Beat.nearest(msToPreFirstTimingBeat(wipeMs), den: 48).reduced
+        let stepBeat = Beat(0, 1, 48)
         let minusBeat = Beat.nearest(msToPreFirstTimingBeat(minusJumpMs), den: 48).reduced
+        var wipeBeat = Beat.nearest(msToPreFirstTimingBeat(wipeMs), den: 48).reduced
+        if wipeBeat >= minusBeat {
+            wipeBeat = (minusBeat - stepBeat).reduced
+        }
+        var plusBeat = Beat.nearest(msToPreFirstTimingBeat(plusJumpMs), den: 48).reduced
+        if plusBeat >= wipeBeat {
+            plusBeat = (wipeBeat - stepBeat).reduced
+        }
 
         // 描画位置を曲末より十分奥へ固定するジャンプ量
         let neededJump = max(minOpeningWipeJumpMs, ceil((maxChartEndMs + 100_000.0) / 1000.0) * 1000.0)
@@ -590,19 +730,30 @@ enum TraceLayerCompiler {
 
     /// ホスト始点から `1/288` 拍刻みで進め、実時間が +55〜95ms（目標 +80ms）になる終点拍と、
     /// 整数 ms が確実に `<= E - 1` になる最大の `1/288` 終点手前拍を逆算する。
+    /// 他ノーツの整数 ms や jump 窓 (E+0.45..E+1.55ms) の BPM/effect と衝突しない候補を優先する。
     private static func findHostEndAndPreEnd(
         hostBeat: Beat,
         startMs: Int,
-        recs: [SlideTimingRec]
-    ) -> (endBeat: Beat, preEndBeat: Beat, endMs: Int)? {
+        recs: [SlideTimingRec],
+        occupiedNoteMs: Set<Int> = [],
+        bpmAndFxMsList: [Double] = []
+    ) -> (endBeat: Beat, preEndBeat: Beat, endMs: Int, collidesWithNote: Bool)? {
         let baseNorm = hostBeat.normalizedBeat
         // 開始点の直近 1/288 格子から探索開始
         let startTickDouble = baseNorm.value * 288.0
         let startTick = Int(floor(startTickDouble))
 
+        func hasEventInJumpWindow(_ endMs: Int) -> Bool {
+            let lo = Double(endMs) + 0.45
+            let hi = Double(endMs) + 1.55
+            return bpmAndFxMsList.contains { $0 >= lo && $0 <= hi }
+        }
+
         var bestTick: Int? = nil
         var bestEndMs = 0
+        var bestTier = Int.max
         var bestDiff = Double.infinity
+        var bestCollides = false
 
         // 十分広い範囲（最大 20 秒ぶん、または最大 12000 ステップ）を 1/288 拍ずつ探索
         for step in 1...12_000 {
@@ -613,11 +764,16 @@ enum TraceLayerCompiler {
             let ms = quantizedSegMs(hostBeat: hostBeat, relBeat: rel, recs: recs)
             let delta = ms - startMs
             if delta >= minHostDurationMs && delta <= maxHostDurationMs {
+                let noteCollision = occupiedNoteMs.contains(ms)
+                let fxCollision = hasEventInJumpWindow(ms)
+                let tier = (noteCollision ? 2 : 0) + (fxCollision ? 1 : 0)
                 let diff = abs(Double(delta) - targetHostDurationMs)
-                if diff < bestDiff {
+                if tier < bestTier || (tier == bestTier && diff < bestDiff) {
+                    bestTier = tier
                     bestDiff = diff
                     bestTick = tick
                     bestEndMs = ms
+                    bestCollides = noteCollision
                 }
             } else if delta > maxHostDurationMs {
                 break
@@ -642,7 +798,7 @@ enum TraceLayerCompiler {
             preTick -= 1
         }
         guard let resolvedPreBeat = preBeat else { return nil }
-        return (endBeat, resolvedPreBeat, bestEndMs)
+        return (endBeat, resolvedPreBeat, bestEndMs, bestCollides)
     }
 
     /// `SlideBeat`（Float32 分数）経由の時刻が確実に `[minMs, maxMs]` に収まる `Beat` を生成する。

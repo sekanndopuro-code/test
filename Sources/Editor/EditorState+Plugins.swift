@@ -91,13 +91,22 @@ extension EditorState {
         } else {
             candIndices = Array(allNotes.indices)
         }
+        var hitProtectedHost = false
         for i in candIndices.reversed() {
             let n = allNotes[i]
             if isNoteLocked(n.id) || !n.isSlide || !noteHit(n, at: p, g: g, monotone: isNoteSegMonotone(at: i)) { continue }
+            if isNoteEditProtected(n.id) {
+                hitProtectedHost = true
+                continue
+            }
             hitAny = true
             if orderIDs.contains(n.id) { continue }
             orderIDs.append(n.id)
             showToast(orderIDs.count == 1 ? "1 番目を選択 (本体)" : "\(orderIDs.count) 番目を追加")
+            return
+        }
+        if !hitAny && hitProtectedHost {
+            showToast("ホスト登録中のスライドは Order 選択できません")
             return
         }
         if hitAny {

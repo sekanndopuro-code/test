@@ -393,4 +393,154 @@ final class TraceLayerTests: XCTestCase {
         XCTAssertEqual(restored.traceSlides.filter(\.isSlide).count, 1)
         XCTAssertEqual(restored.traceSlides.filter { $0.isWipe && !$0.isSlide }.count, 3)
     }
+
+    // MARK: - 10. w=8 ギザギザ枠越えスライドの境界クリップ分割（直線ブリッジが発生しないこと）
+
+    func testWideZigZagOutOfBoundsClipsAtZeroAndSplitsBranchesWithoutStraightBridge() throws {
+        let host = makeSlide(beat: Beat(4, 0, 1), x: 128, w: 32, segs: [Seg(beat: Beat(0, 1, 2), x: 0)])
+        // 中心 x = 64, w = 8 (枝は 60..67)。
+        // beat 8 (x=64) → beat 9 (x=0, relX=-64) → beat 10 (x=48, relX=-16) → beat 11 (x=0, relX=-64) → beat 12 (x=32, relX=-32)
+        // 左半分の枝 (k=0..3, headX=60..63) は beat 9 と beat 11 で x < 0 へはみ出す。
+        // 境界 x=0 で正確にクリップ・分割され、beat 8 → beat 10 を直接結ぶ直線枝が発生しないことを検証する。
+        let zigzag = makeSlide(
+            beat: Beat(8, 0, 1),
+            x: 64,
+            w: 8,
+            segs: [
+                Seg(beat: Beat(1, 0, 1), x: -64),
+                Seg(beat: Beat(2, 0, 1), x: -16),
+                Seg(beat: Beat(3, 0, 1), x: -64),
+                Seg(beat: Beat(4, 0, 1), x: -32)
+            ]
+        )
+
+        let res = TraceLayerCompiler.compile(
+            baseChart: makeChart(notes: [host]),
+            hosts: [makeHostEntry(for: host)],
+            traceSlides: [zigzag]
+        )
+        XCTAssertTrue(res.warnings.isEmpty, "Unexpected warnings: \(res.warnings)")
+        let compiled = try XCTUnwrap(res.chart.notes.first { $0.id == res.hostOutputNoteIDs[0] })
+
+        // 1) すべての seg の絶対 X が 0...255 に収まっていること
+        for s in compiled.segs {
+            let absX = compiled.x + s.x
+            XCTAssertGreaterThanOrEqual(absX, 0)
+            XCTAssertLessThanOrEqual(absX, 255)
+        }
+
+        // 2) beat 8〜9 の間で x=0 に到達した境界クリップ点が存在すること（k=0..3 の 4 枝ぶん）
+        let exitClipSegs = compiled.segs.filter { s in
+            let absB = (compiled.beat + s.beat).value
+            let absX = compiled.x + s.x
+            return absB > 8.0 + 1e-6 && absB < 9.0 - 1e-6 && absX == 0
+        }
+        XCTAssertGreaterThanOrEqual(exitClipSegs.count, 4, "枠越え寸前の x=0 境界点が補間追加されること")
+
+        // 3) beat 8 から beat 10 へ直接飛ぶ（beat 9 付近を経由しない）直線セグメントが存在しないこと
+        for i in 1..<compiled.segs.count {
+            let prev = compiled.segs[i - 1]
+            let cur = compiled.segs[i]
+            let prevB = (compiled.beat + prev.beat).value
+            let curB = (compiled.beat + cur.beat).value
+            let prevX = compiled.x + prev.x
+            let curX = compiled.x + cur.x
+            if abs(prevB - 8.0) < 1e-4 && abs(curB - 10.0) < 1e-4 {
+                XCTFail("枠越え前後を直接結ぶ直線セグメントが生成されている: (\(prevB), \(prevX)) -> (\(curB), \(curX))")
+            }
+        }
+    }
+
+    // MARK: - 11. 開幕ワイプ栓が Trace Wipe モードに誤認識されないこと（サイドカー無し時）
+
+    func testTraceWipeConverterIgnoresTraceSlideLayerOpeningWipePlug() {
+        let host = makeSlide(beat: Beat(4, 0, 1), x: 64, w: 32, segs: [Seg(beat: Beat(0, 1, 2), x: 0)])
+        let trace = makeSlide(beat: Beat(8, 0, 1), x: 120, w: 2, segs: [Seg(beat: Beat(2, 0, 1), x: 20)])
+        let compiled = TraceLayerCompiler.compile(
+            baseChart: makeChart(notes: [host]),
+            hosts: [makeHostEntry(for: host)],
+            traceSlides: [trace]
+        )
+
+        // サイドカー無しのコンパイル済み譜面を Trace Wipe で開いても、開幕ワイプ栓が吸い込まれないこと
+        let extracted = TraceWipeConverter.extractForEditing(from: compiled.chart)
+        XCTAssertTrue(extracted.editableTraceIDs.isEmpty, "開幕ワイプ栓がトレースワイプとして誤抽出されないこと")
+        XCTAssertTrue(
+            extracted.chart.notes.contains { $0.id == compiled.openingWipeNoteID },
+            "開幕ワイプ栓がそのままロック保護されて残ること"
+        )
+    }
+
+    // MARK: - 12. 外部編集でホスト照合が外れたとき、開幕ワイプ栓と jump ペアを無条件削除しないこと
+
+    func testPersistenceRestoreKeepsEffectsWhenHostMissingAfterExternalEdit() throws {
+        let hostNote = makeSlide(beat: Beat(4, 0, 1), x: 80, w: 40, segs: [Seg(beat: Beat(0, 1, 2), x: 0)])
+        let traceSlide = makeSlide(beat: Beat(8, 0, 1), x: 120, w: 2, segs: [Seg(beat: Beat(2, 0, 1), x: 30)])
+        let base = makeChart(notes: [hostNote])
+        let hostEntries = [makeHostEntry(for: hostNote)]
+
+        let compiled = TraceLayerCompiler.compile(
+            baseChart: base,
+            hosts: hostEntries,
+            traceSlides: [traceSlide]
+        )
+        let mcData = try compiled.chart.serialized()
+        let store = TraceLayerPersistence.makeStoreData(
+            hosts: hostEntries,
+            traceSlides: [traceSlide],
+            compiledChart: compiled.chart,
+            compileResult: compiled,
+            serializedMCData: mcData
+        )
+
+        // 外部ツールで合体ホストの座標 x を変更した想定
+        var externallyEdited = try ChartData.parse(mcData)
+        if let idx = externallyEdited.notes.firstIndex(where: { $0.isSlide }) {
+            externallyEdited.notes[idx].x = 99
+        }
+        let effectsBefore = externallyEdited.effects.count
+        let restored = TraceLayerPersistence.restore(store, into: &externallyEdited)
+
+        XCTAssertEqual(restored.missingHostCount, 1)
+        XCTAssertEqual(externallyEdited.effects.count, effectsBefore, "ホスト照合失敗時は jump ペアを無条件削除しないこと")
+    }
+
+    // MARK: - 13. ホスト終点 E ms の他ノーツ衝突回避と極低 BPM 開幕ワイプ栓・SlideChart 単調性
+
+    func testHostEndAvoidsOtherNoteCollisionAndLowBPMOpeningPlugOrder() throws {
+        // BPM 120 (1拍=500ms), host at beat 4 (2000ms), 通常タップをちょうど 2080ms (4 + 4/25 付近) に配置
+        let host = makeSlide(beat: Beat(4, 0, 1), x: 64, w: 32, segs: [Seg(beat: Beat(0, 1, 2), x: 0)])
+        let collidingTap = Note(beat: Beat(4, 46, 288), x: 180, w: 32, type: nil)
+        let trace = makeSlide(beat: Beat(8, 0, 1), x: 100, w: 1, segs: [Seg(beat: Beat(2, 0, 1), x: 20)])
+
+        let res = TraceLayerCompiler.compile(
+            baseChart: makeChart(notes: [host, collidingTap]),
+            hosts: [makeHostEntry(for: host)],
+            traceSlides: [trace]
+        )
+        XCTAssertTrue(res.warnings.isEmpty, "衝突回避により警告なしでコンパイルできること: \(res.warnings)")
+
+        let slideChart = try MalodyChart.make(from: res.chart).slide
+        XCTAssertFalse(slideChart.hasNonMonotonePStart, "開幕ワイプ栓があっても通常譜面の単調性最適化が維持されること")
+        let hostSlide = try XCTUnwrap(slideChart.notes.first { $0.isSlide })
+        let tapNote = try XCTUnwrap(slideChart.notes.first { $0.isNormal })
+        XCTAssertNotEqual(hostSlide.endMs, tapNote.startMs, "他ノーツの整数 ms を避けて終点 E を選ぶこと")
+        XCTAssertTrue(hostSlide.hasDecor)
+        XCTAssertGreaterThan(hostSlide.maxDecorMs, hostSlide.endMs)
+        XCTAssertGreaterThan(hostSlide.maxDecorP, hostSlide.pEnd)
+
+        // 極低 BPM (BPM 1.0) でも開幕ワイプ栓の +jump < wipe < -jump が厳密に別拍で並ぶこと
+        let lowBPMRes = TraceLayerCompiler.compile(
+            baseChart: makeChart(times: [TimePoint(beat: .zero, bpm: 1.0)], notes: [host]),
+            hosts: [makeHostEntry(for: host)],
+            traceSlides: [trace]
+        )
+        if let plugID = lowBPMRes.openingWipeNoteID,
+           let plugNote = lowBPMRes.chart.notes.first(where: { $0.id == plugID }) {
+            let negJumps = lowBPMRes.chart.effects.filter { $0.kind == .jump && $0.beat < .zero }.sorted { $0.beat < $1.beat }
+            XCTAssertEqual(negJumps.count, 2)
+            XCTAssertLessThan(negJumps[0].beat, plugNote.beat)
+            XCTAssertLessThan(plugNote.beat, negJumps[1].beat)
+        }
+    }
 }

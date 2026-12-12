@@ -106,7 +106,8 @@ extension EditorState {
         tools.traceHosts.append(entry)
         tools.selectedIDs = []
         chartChanged()
-        showToast("Host #\(tools.traceHosts.count) として登録しました（上部の Trace タブで飾りスライドを編集できます）", seconds: 3.0)
+        let displayNum = sortedTraceHostsForDisplay.first(where: { $0.noteID == note.id })?.hostNumber ?? tools.traceHosts.count
+        showToast("Host #\(displayNum) として登録しました（上部の Trace タブで飾りスライドを編集できます）", seconds: 3.0)
     }
 
     /// 単一選択中のスライドのトレースホスト登録を解除する (Undo 可能)
@@ -119,10 +120,16 @@ extension EditorState {
         tools.selectedIDs = []
         chartChanged()
         if tools.traceHosts.isEmpty {
-            if tools.traceSlides.isEmpty {
+            let slideCount = tools.traceSlides.filter(\.isSlide).count
+            let wipeCount = tools.traceSlides.count - slideCount
+            if slideCount == 0 && wipeCount == 0 {
                 showToast("ホスト登録を解除しました")
+            } else if slideCount > 0 && wipeCount > 0 {
+                showToast("ホスト登録を解除しました（トレース \(slideCount) 本・作業中ワイプ \(wipeCount) 個は保持されています）", seconds: 3.0)
+            } else if slideCount > 0 {
+                showToast("ホスト登録を解除しました（編集済みのトレース \(slideCount) 本は保持されています）", seconds: 3.0)
             } else {
-                showToast("ホスト登録を解除しました（編集済みのトレース \(tools.traceSlides.count) 本は保持されています）", seconds: 3.0)
+                showToast("ホスト登録を解除しました（作業中ワイプ \(wipeCount) 個は保持されています）", seconds: 3.0)
             }
         } else {
             showToast("ホスト登録を解除しました（残りホスト \(tools.traceHosts.count) 本）")
@@ -317,6 +324,19 @@ extension EditorState {
             notifyTraceCompileWarnings(res.warnings)
         }
         return res.chart
+    }
+
+    /// BPM・Effect 編集後にトレースレイヤーのコンパイル警告が発生していないか確認し、問題があれば通知する。
+    func checkTraceCompileWarnings() {
+        guard hasTraceHosts, !tools.traceLayerActive else { return }
+        let res = TraceLayerCompiler.compile(
+            baseChart: document.chart,
+            hosts: tools.traceHosts,
+            traceSlides: tools.traceSlides
+        )
+        if !res.warnings.isEmpty {
+            notifyTraceCompileWarnings(res.warnings)
+        }
     }
 
     func notifyTraceCompileWarnings(_ warnings: [TraceLayerCompiler.CompileWarning]) {

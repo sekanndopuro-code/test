@@ -18,8 +18,10 @@ struct ChartSnapshot {
     var estimatedBytes: Int {
         var segCount = 0
         for n in notes { segCount += n.segs.count }
-        return notes.count * MemoryLayout<Note>.stride
+        for n in traceSlides { segCount += n.segs.count }
+        return (notes.count + traceSlides.count) * MemoryLayout<Note>.stride
             + segCount * MemoryLayout<Seg>.stride
+            + traceHosts.count * MemoryLayout<TraceHostEntry>.stride
             + times.count * MemoryLayout<TimePoint>.stride
             + effects.count * MemoryLayout<EffectPoint>.stride
     }

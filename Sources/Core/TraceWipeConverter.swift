@@ -351,11 +351,11 @@ enum TraceWipeConverter {
             a.ms != b.ms ? a.ms < b.ms : a.index < b.index
         }
 
-        // 候補トレースワイプの ms 一覧
-        let wipeMsList: [Double] = notes.compactMap { n in
+        // 候補トレースワイプの情報一覧
+        let wipeCandidates: [(ms: Double, x: Int, w: Int)] = notes.compactMap { n in
             guard n.isWipe && !n.isSlide else { return nil }
             let ms = beatToMs(n.beat)
-            return ms < autoJudgeCutoffMs ? ms : nil
+            return ms < autoJudgeCutoffMs ? (ms: ms, x: n.x, w: n.w) : nil
         }
 
         var best: (pair: JumpPair, count: Int)? = nil
@@ -370,10 +370,18 @@ enum TraceWipeConverter {
                 if b.kind == .jump && b.value < 0 {
                     let tol = max(1.0, abs(a.value) * 1e-4)
                     if abs(a.value + b.value) <= tol && b.ms > a.ms {
-                        let enclosed = wipeMsList.reduce(0) { acc, wms in
-                            acc + ((wms >= a.ms - 1e-3 && wms < b.ms - 1e-3) ? 1 : 0)
-                        }
-                        if enclosed > 0 {
+                        let enclosedWipes = wipeCandidates.filter { $0.ms >= a.ms - 1e-3 && $0.ms < b.ms - 1e-3 }
+                        let enclosed = enclosedWipes.count
+                        // Trace Slide Layer の開幕ワイプ栓（x=128, w=64, <= -5000ms, jump >= 999999 で曲末+100s奥へ固定）を誤認識しない
+                        let isOpeningWipePlug = (
+                            enclosed == 1
+                            && a.value >= TraceLayerCompiler.minOpeningWipeJumpMs - 1.0
+                            && enclosedWipes[0].x == 128
+                            && enclosedWipes[0].w == 64
+                            && enclosedWipes[0].ms <= TraceLayerCompiler.openingWipeLatestMs + 1.0
+                            && (enclosedWipes[0].ms + a.value) >= 900_000.0
+                        )
+                        if enclosed > 0 && !isOpeningWipePlug {
                             let candidate = JumpPair(
                                 plusIndex: a.index,
                                 minusIndex: b.index,

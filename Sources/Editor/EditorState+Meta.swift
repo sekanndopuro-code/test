@@ -306,7 +306,24 @@ extension EditorState {
     /// 保存失敗時の退避エクスポート (.mc を一時ファイルへ書き出して共有シートを出す)
     func exportEmergencyMC() {
         do {
-            let data = try chart.serialized()
+            let exportChart: ChartData
+            if tools.traceWipeMode {
+                let committed = TraceWipeConverter.commit(editingChart: document.chart, lockedNoteIDs: tools.lockedNoteIDs)
+                if hasTraceHosts {
+                    exportChart = TraceLayerCompiler.compile(
+                        baseChart: committed,
+                        hosts: tools.traceHosts,
+                        traceSlides: tools.traceSlides
+                    ).chart
+                } else {
+                    exportChart = committed
+                }
+            } else if tools.traceLayerActive || hasTraceHosts {
+                exportChart = compiledChartForPlayback(notifyWarnings: false)
+            } else {
+                exportChart = chart
+            }
+            let data = try exportChart.serialized()
             let base = (mcName as NSString).deletingPathExtension
             let fileName = (base.isEmpty ? "chart" : base) + "_backup.mc"
             let url = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)

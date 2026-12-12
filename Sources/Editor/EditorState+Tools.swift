@@ -1963,6 +1963,7 @@ extension EditorState {
         }
         chart.times.sort { $0.beat < $1.beat }
         chartChanged()
+        checkTraceCompileWarnings()
     }
 
     func removeBPM(at idx: Int) {
@@ -1978,6 +1979,7 @@ extension EditorState {
         pushUndo()
         chart.times.remove(at: idx)
         chartChanged()
+        checkTraceCompileWarnings()
     }
 
     // MARK: - Effect (scroll / jump)
@@ -1998,6 +2000,7 @@ extension EditorState {
         }
         chart.effects.sort { $0.beat < $1.beat }
         chartChanged()
+        checkTraceCompileWarnings()
     }
 
     func removeEffect(at idx: Int) {
@@ -2010,5 +2013,6 @@ extension EditorState {
         pushUndo()
         chart.effects.remove(at: idx)
         chartChanged()
+        checkTraceCompileWarnings()
     }
 }

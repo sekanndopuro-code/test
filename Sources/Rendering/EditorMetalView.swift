@@ -1093,7 +1093,7 @@ final class EditorLaneMetalCoordinator: NSObject, MTKViewDelegate {
             fxTapInsts.removeAll(keepingCapacity: true)
             fxWipeInsts.removeAll(keepingCapacity: true)
 
-            let fxMaxQuads = 8000
+            let fxMaxQuads = 120_000
             let fxMaxBars = 600
             let topDist = Double(g.playY) / pps + 0.05
             let negFrom = fx.map.negFrom

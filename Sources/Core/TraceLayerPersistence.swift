@@ -12,7 +12,18 @@ enum TraceLayerPersistence {
         return base.appendingPathComponent("MalodySlideEditor/TraceLayers", isDirectory: true)
     }
 
-    static func fileURL(for chartURL: URL, directory: URL? = nil) -> URL {
+    /// iOS サンドボックスのコンテナ UUID が変わっても紐付けが切れにくいよう、
+    /// `NSHomeDirectory()` 配下のパスはホーム相対パスへ正規化してキーにする。
+    private static func normalizedStorageKey(for chartURL: URL) -> String {
+        let path = chartURL.standardizedFileURL.path
+        let home = URL(fileURLWithPath: NSHomeDirectory()).standardizedFileURL.path
+        if path.hasPrefix(home + "/") {
+            return "home:" + String(path.dropFirst(home.count + 1))
+        }
+        return path
+    }
+
+    private static func legacyFileURL(for chartURL: URL, directory: URL? = nil) -> URL {
         let dir = directory ?? defaultDirectory()
         let key = chartURL.standardizedFileURL.path
         let digest = SHA256.hash(data: Data(key.utf8))
@@ -20,9 +31,24 @@ enum TraceLayerPersistence {
         return dir.appendingPathComponent("\(hex).json")
     }
 
+    static func fileURL(for chartURL: URL, directory: URL? = nil) -> URL {
+        let dir = directory ?? defaultDirectory()
+        let key = normalizedStorageKey(for: chartURL)
+        let digest = SHA256.hash(data: Data(key.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return dir.appendingPathComponent("\(hex).json")
+    }
+
     static func load(for chartURL: URL, directory: URL? = nil) -> TraceLayerStoreData? {
         let url = fileURL(for: chartURL, directory: directory)
-        guard let data = try? Data(contentsOf: url) else { return nil }
+        if let data = try? Data(contentsOf: url),
+           let decoded = try? JSONDecoder().decode(TraceLayerStoreData.self, from: data) {
+            return decoded
+        }
+        // 旧バージョン（フルパス SHA-256 キー）との後方互換フォールバック
+        let legacyURL = legacyFileURL(for: chartURL, directory: directory)
+        guard legacyURL != url,
+              let data = try? Data(contentsOf: legacyURL) else { return nil }
         return try? JSONDecoder().decode(TraceLayerStoreData.self, from: data)
     }
 
@@ -38,6 +64,10 @@ enum TraceLayerPersistence {
             try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             let data = try JSONEncoder().encode(store)
             try data.write(to: url, options: .atomic)
+            let legacyURL = legacyFileURL(for: chartURL, directory: dir)
+            if legacyURL != url {
+                try? FileManager.default.removeItem(at: legacyURL)
+            }
             return true
         } catch {
             return false
@@ -47,6 +77,10 @@ enum TraceLayerPersistence {
     static func delete(for chartURL: URL, directory: URL? = nil) {
         let url = fileURL(for: chartURL, directory: directory)
         try? FileManager.default.removeItem(at: url)
+        let legacyURL = legacyFileURL(for: chartURL, directory: directory)
+        if legacyURL != url {
+            try? FileManager.default.removeItem(at: legacyURL)
+        }
     }
 
     /// コンパイル済み譜面と元データから永続化ペイロードを組み立てる。
@@ -199,41 +233,45 @@ enum TraceLayerPersistence {
             }
         }
 
-        // 2) 開幕ワイプ栓を盤面から除去する（保存・TestPlay・FX 時に再生成される）
-        var removeNoteIndices = Set<Int>()
-        if let m = meta {
-            if digestMatches, let wSortedIdx = m.openingWipeNoteIndex,
-               wSortedIdx >= 0, wSortedIdx < sortedOrder.count {
-                let arrIdx = sortedOrder[wSortedIdx]
-                if !usedNoteIndices.contains(arrIdx), chart.notes[arrIdx].isWipe && !chart.notes[arrIdx].isSlide {
-                    removeNoteIndices.insert(arrIdx)
-                }
-            } else if let wSig = m.openingWipeSignature {
-                for idx in chart.notes.indices where !usedNoteIndices.contains(idx) {
-                    if LayerNoteSignature(note: chart.notes[idx]) == wSig {
-                        removeNoteIndices.insert(idx)
-                        break
+        // 外部編集で一部でもホスト照合に失敗した場合、盤面上に合体済み巨大ホストが残っている可能性があるため、
+        // 開幕ワイプ栓と自動生成 jump ペアを無条件に消さない（全ホストが正常照合できたときのみ除去する）
+        if missingHostCount == 0 {
+            // 2) 開幕ワイプ栓を盤面から除去する（保存・TestPlay・FX 時に再生成される）
+            var removeNoteIndices = Set<Int>()
+            if let m = meta {
+                if digestMatches, let wSortedIdx = m.openingWipeNoteIndex,
+                   wSortedIdx >= 0, wSortedIdx < sortedOrder.count {
+                    let arrIdx = sortedOrder[wSortedIdx]
+                    if !usedNoteIndices.contains(arrIdx), chart.notes[arrIdx].isWipe && !chart.notes[arrIdx].isSlide {
+                        removeNoteIndices.insert(arrIdx)
+                    }
+                } else if let wSig = m.openingWipeSignature {
+                    for idx in chart.notes.indices where !usedNoteIndices.contains(idx) {
+                        if LayerNoteSignature(note: chart.notes[idx]) == wSig {
+                            removeNoteIndices.insert(idx)
+                            break
+                        }
                     }
                 }
             }
-        }
-        if !removeNoteIndices.isEmpty {
-            chart.notes = chart.notes.enumerated().compactMap { removeNoteIndices.contains($0.offset) ? nil : $0.element }
-        }
-
-        // 3) 自動生成した effect を盤面から除去する（手動 effect は完全に保護）
-        if let m = meta, !m.managedEffects.isEmpty {
-            var remaining = m.managedEffects
-            var keptEffects: [EffectPoint] = []
-            keptEffects.reserveCapacity(chart.effects.count)
-            for fx in chart.effects {
-                if let matchPos = remaining.firstIndex(where: { $0.matches(fx) }) {
-                    remaining.remove(at: matchPos)
-                } else {
-                    keptEffects.append(fx)
-                }
+            if !removeNoteIndices.isEmpty {
+                chart.notes = chart.notes.enumerated().compactMap { removeNoteIndices.contains($0.offset) ? nil : $0.element }
             }
-            chart.effects = keptEffects
+
+            // 3) 自動生成した effect を盤面から除去する（手動 effect は完全に保護）
+            if let m = meta, !m.managedEffects.isEmpty {
+                var remaining = m.managedEffects
+                var keptEffects: [EffectPoint] = []
+                keptEffects.reserveCapacity(chart.effects.count)
+                for fx in chart.effects {
+                    if let matchPos = remaining.firstIndex(where: { $0.matches(fx) }) {
+                        remaining.remove(at: matchPos)
+                    } else {
+                        keptEffects.append(fx)
+                    }
+                }
+                chart.effects = keptEffects
+            }
         }
 
         return RestoreResult(hosts: restoredHosts, traceSlides: savedTraces, missingHostCount: missingHostCount)

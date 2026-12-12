@@ -49,10 +49,26 @@ extension EditorState {
     func setFX(_ on: Bool) {
         if fxMode == on { return }
         if on {
+            if bpmDetect.active { leaveBPMDetectMode() }
             if editing { leaveEdit() }
             if traceWipeMode { leaveTraceWipeMode() }
             popup = .none
-            showToast("FX: scroll / jump を反映して表示します (見るだけ。編集するときは FX を切ってください)")
+            if hasTraceHosts {
+                let res = TraceLayerCompiler.compile(
+                    baseChart: document.chart,
+                    hosts: tools.traceHosts,
+                    traceSlides: tools.traceSlides
+                )
+                viewport.fxChartCache = res.chart
+                viewport.fxChartKey = document.revision
+                if !res.warnings.isEmpty {
+                    notifyTraceCompileWarnings(res.warnings)
+                } else {
+                    showToast("FX: scroll / jump を反映して表示します (見るだけ。編集するときは FX を切ってください)")
+                }
+            } else {
+                showToast("FX: scroll / jump を反映して表示します (見るだけ。編集するときは FX を切ってください)")
+            }
         }
         fxMode = on
     }

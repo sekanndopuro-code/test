@@ -389,6 +389,22 @@ final class ChartDocument {
                 }
             }
         }
+        if let ts = traceLayerCompileProvider(), !ts.traceSlides.isEmpty {
+            for n in ts.traceSlides {
+                let s = n.beat.value
+                if s.isFinite && abs(s) <= limitBeat {
+                    if s < first { first = s }
+                    if s > last { last = s }
+                }
+                for g in n.segs {
+                    let b = s + g.beat.value
+                    if b.isFinite && abs(b) <= limitBeat {
+                        if b < first { first = b }
+                        if b > last { last = b }
+                    }
+                }
+            }
+        }
         for e in chart.effects {
             let b = e.beat.value
             if b.isFinite && abs(b) <= limitBeat && b < first {
@@ -630,6 +646,16 @@ final class ChartDocument {
                         url: url,
                         traceSnapshot: ts
                     )
+                } else if r.state == .localOnly {
+                    let backupURL = Self.backupFolder(for: url, baseDir: Self.appFolder()).appendingPathComponent(name)
+                    Self.persistLayerSidecar(chart: outputChart, serializedMCData: mcData, url: backupURL, layerState: ls)
+                    Self.persistTraceLayerSidecar(
+                        compiledChart: outputChart,
+                        compileResult: compileResult,
+                        serializedMCData: mcData,
+                        url: backupURL,
+                        traceSnapshot: ts
+                    )
                 }
                 return r
             }
@@ -761,6 +787,16 @@ final class ChartDocument {
                     compileResult: compileResult,
                     serializedMCData: data,
                     url: url,
+                    traceSnapshot: traceSnapshot
+                )
+            } else if r.state == .localOnly {
+                let backupURL = backupFolder(for: url, baseDir: appFolder()).appendingPathComponent(name)
+                persistLayerSidecar(chart: outputChart, serializedMCData: data, url: backupURL, layerState: layerState)
+                persistTraceLayerSidecar(
+                    compiledChart: outputChart,
+                    compileResult: compileResult,
+                    serializedMCData: data,
+                    url: backupURL,
                     traceSnapshot: traceSnapshot
                 )
             }

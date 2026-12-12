@@ -644,15 +644,24 @@ final class GameView: UIView, MTKViewDelegate {
             let dist = note.pStart - pNow
             // 生成条件: 時間 (開始 − 170ms) か 位置 (窓の内側)。先頭で満たさなければそこで止まる (本家と同じ)
             if !(Double(note.startMs) <= nowMs + 170 || dist <= spawn) {
-                if !slide.hasNonMonotonePStart { break }
+                if !slide.hasNonMonotonePStart && !(note.isType4 && note.startMs < -2170) { break }
                 i += 1
                 continue
             }
             i += 1
             if note.skipped { if i - 1 == drawHead { drawHead += 1 }; continue }
             // 退場: 終了 (通常ノーツは開始) < 現在 かつ P_end < P_now − 1000
-            let endPassed = note.isSlide ? Double(note.endMs) < nowMs : Double(note.startMs) < nowMs
-            if endPassed && note.pEnd < pNow - 1000 {
+            // 装飾付きスライド (hasDecor) は全 seg の最大時刻・最大 P が通過するまで描画を維持する
+            let endPassed: Bool
+            let cullP: Double
+            if note.isSlide {
+                endPassed = Double(note.hasDecor ? note.maxDecorMs : note.endMs) < nowMs
+                cullP = note.hasDecor ? note.maxDecorP : note.pEnd
+            } else {
+                endPassed = Double(note.startMs) < nowMs
+                cullP = note.pEnd
+            }
+            if endPassed && cullP < pNow - 1000 {
                 if i - 1 == drawHead { drawHead += 1 }
                 continue
             }
@@ -722,7 +731,7 @@ final class GameView: UIView, MTKViewDelegate {
     /// 旧 CAShapeLayer の O(N^2) レイヤー分割が完全に不要になる。
     private func collectSlide(_ note: SlideNote, pNow: Double, scale: Double, toLX: Double,
                               holding: inout Set<ObjectIdentifier>) {
-        if note.completed { return }
+        if note.completed && !note.hasDecor { return }
         if note.state & 4 != 0 && pNow > note.pStart {
             note.cutP = max(note.cutP, min(pNow, note.pEnd))
         }
@@ -778,7 +787,7 @@ final class GameView: UIView, MTKViewDelegate {
             return min(max(v, xClampMin), xClampMax)
         }
 
-        while k < m && emitted < 2400 {
+        while k < m && emitted < 12_000 {
             var a = point(k)
             var b = point(k + 1)
             if note.pMonotone && a.p > pHigh { break }
@@ -788,7 +797,11 @@ final class GameView: UIView, MTKViewDelegate {
             let dl32 = origLenB - origLenA
             let signedDenom = abs(dl32) >= minDenom ? dl32 : (b.p >= a.p ? minDenom : -minDenom)
 
-            if k >= note.judgedSeg.count || note.judgedSeg[k] {
+            if note.completed {
+                // ホスト本体が完了した後の装飾描画では、ホスト先頭区間 (k == 0) のみ省き、
+                // 後ろのトレース枝を cutP で削ったり頭キャップを出したりしない
+                if k == 0 { k += 1; continue }
+            } else if k >= note.judgedSeg.count || note.judgedSeg[k] {
                 if b.p <= note.cutP && note.cutP > -Double.infinity { k += 1; continue }
                 if a.p < note.cutP && b.p > a.p {
                     // 丸められた継ぎ目長差分を分母に読み戻すため、短い seg では横位置が爆発しレーン枠を超える
@@ -840,7 +853,7 @@ final class GameView: UIView, MTKViewDelegate {
 
         // 未保持の頭 (!cut) は倍精度で滑らかに移動させ、保持中のキャップ (cut) は Float32 累積長に沿って震わせる
         let yH = cut ? (Double(cutLen32) - nowLen64) * speedFactor : (note.pStart - pNow) * scale
-        if gotHead && yH >= -80 && yH <= 1080 + 80 {
+        if !note.completed && gotHead && yH >= -80 && yH <= 1080 + 80 {
             Self.append3SliceNote(
                 &headVerts,
                 cx: Float(clampGuardX(headX)),

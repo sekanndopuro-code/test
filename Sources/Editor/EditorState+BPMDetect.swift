@@ -388,6 +388,7 @@ extension EditorState {
             return true
         }
         showToast("\(valid.count) 区間のBPMをBPM listへ反映しました")
+        checkTraceCompileWarnings()
         return valid.count
     }
 

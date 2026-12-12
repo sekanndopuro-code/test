@@ -8,6 +8,8 @@ import Foundation
 enum DemoChart {
     static func writeToTemp() throws -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("Demo.mc")
+        LayerPersistence.delete(for: url)
+        TraceLayerPersistence.delete(for: url)
         try data().write(to: url, options: .atomic)
         return url
     }

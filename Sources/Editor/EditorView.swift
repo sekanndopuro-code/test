@@ -1390,7 +1390,12 @@ struct EditorHostView: View {
             Button("削除", role: .destructive) { state.deleteLayer2Confirmed() }
             Button("キャンセル", role: .cancel) {}
         } message: {
-            Text("レイヤー2にある \(state.layerNoteCount(2)) 個のノーツも一緒に削除されます。（Undo で元に戻せます）")
+            let hostCount = state.layerTraceHostCount(2)
+            if hostCount > 0 {
+                Text("レイヤー2にある \(state.layerNoteCount(2)) 個のノーツ（トレースホスト \(hostCount) 本を含む）も一緒に削除され、該当ホストは解除されます。（Undo で元に戻せます）")
+            } else {
+                Text("レイヤー2にある \(state.layerNoteCount(2)) 個のノーツも一緒に削除されます。（Undo で元に戻せます）")
+            }
         }
         .fullScreenCover(item: $overlay.testLaunch, onDismiss: { state.testPlayDidEnd() }) { launch in
             TestPlayScreen(launch: launch) { state.overlay.testLaunch = nil }

@@ -119,6 +119,8 @@ final class SlideNote {
     var pMonotone = true            // pStart → seg の P が増え続ける (描く範囲を二分探索できる)
     var judgedSeg: [Bool] = []      // seg ごと: 触れる判定が追う経路の区間か (false = 戻る区間・同じ時刻の区間。見た目だけで、保持しても消費されない)
     var hasDecor = false            // 見た目だけの区間が、高さを持って 1 つでもある
+    var maxDecorP = 0.0             // 全 seg を含む最大 P（装飾付きスライドの退場判定・途中再生用）
+    var maxDecorMs = 0              // 全 seg を含む最大時刻 ms（装飾付きスライドの退場判定用）
     var cutP = -Double.infinity     // 保持で消費した帯の P (ここより手前は描かない。一度進んだら戻らない)
 
     // 判定の状態 (§8)
@@ -447,9 +449,15 @@ final class SlideChart {
         var prevPStart = -Double.infinity
         for n in notes {
             n.pStart = pStatic(n.startMs)
-            if n.pStart < prevPStart - 1e-6 { nonMonoPStart = true }
-            prevPStart = n.pStart
+            // 曲開始前の装飾ワイプ（開幕ワイプ栓やトレースワイプ）は通常ノーツの単調性判定から外す
+            let isPreStartDecorWipe = n.isType4 && n.startMs < -2170
+            if !isPreStartDecorWipe {
+                if n.pStart < prevPStart - 1e-6 { nonMonoPStart = true }
+                prevPStart = n.pStart
+            }
             n.pEnd = pStatic(n.endMs)
+            var maxP = max(n.pStart, n.pEnd)
+            var maxMs = max(n.startMs, n.endMs)
             var prev = n.pStart
             var ps: [Double] = []
             var cum32: [Float] = []
@@ -462,8 +470,11 @@ final class SlideChart {
             var decor = false
             judged.reserveCapacity(n.segRel.count)
             for (idx, r) in n.segRel.enumerated() {
-                let p = pStatic(n.startMs + r)
+                let segAbsMs = n.startMs + r
+                let p = pStatic(segAbsMs)
                 ps.append(p)
+                if p > maxP { maxP = p }
+                if segAbsMs > maxMs { maxMs = segAbsMs }
                 let l32 = Float((p - n.pStart) * basePlaneScale)
                 cum32.append(l32)
                 let a32 = abs(l32)
@@ -483,6 +494,8 @@ final class SlideChart {
             n.pMonotone = mono
             n.judgedSeg = judged
             n.hasDecor = decor
+            n.maxDecorP = maxP
+            n.maxDecorMs = maxMs
         }
         hasNonMonotonePStart = nonMonoPStart
     }
@@ -656,10 +669,9 @@ final class SlideEngine {
                     if n.endMs <= s {
                         n.state = 0x9
                         // 飾り区間 (トレーススライド等) が現在位置より奥に残っている場合は描画だけ維持する
-                        let maxP = n.segP.max() ?? n.pEnd
-                        if n.hasDecor && maxP >= chart.pNow(Double(s)) - 1000.0 {
+                        if n.hasDecor && n.maxDecorP >= chart.pNow(Double(s)) - 1000.0 {
                             n.skipped = false
-                            n.cutP = chart.pNow(Double(s))
+                            n.cutP = n.pEnd
                         } else {
                             n.skipped = true
                         }

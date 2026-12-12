@@ -71,10 +71,24 @@ extension EditorState {
         return note.layer != tools.activeLayer
     }
 
-    /// 指定レイヤーに属するノーツ数
+    /// 指定レイヤーに属するノーツ数（Trace タブ表示中は通常ノーツ側のみ集計する）
     func layerNoteCount(_ layer: Int) -> Int {
+        let normalOnly = tools.traceLayerActive
+        let normalIDs = tools.traceTabNormalNoteIDs
         var count = 0
         for n in document.chart.notes where n.layer == layer {
+            if normalOnly && !normalIDs.contains(n.id) { continue }
+            count += 1
+        }
+        return count
+    }
+
+    /// 指定レイヤーに属するトレースホスト本数
+    func layerTraceHostCount(_ layer: Int) -> Int {
+        guard !tools.traceHosts.isEmpty else { return 0 }
+        let hostIDs = traceHostNoteIDs
+        var count = 0
+        for n in document.chart.notes where n.layer == layer && hostIDs.contains(n.id) {
             count += 1
         }
         return count
@@ -120,7 +134,7 @@ extension EditorState {
 
     /// レイヤー2の全ノーツをレイヤー1へ統合し、レイヤー2を閉じる (Undo 可能)
     func mergeLayer2IntoLayer1() {
-        guard tools.hasLayer2 else { return }
+        guard tools.hasLayer2, !tools.traceLayerActive else { return }
         if viewport.isPlaying { pause() }
         clearActiveLayerInteraction()
         let count = layerNoteCount(2)
@@ -153,10 +167,11 @@ extension EditorState {
 
     /// 確認後にレイヤー2のノーツごと削除して閉じる (Undo 可能)
     func deleteLayer2Confirmed() {
-        guard tools.hasLayer2 else { return }
+        guard tools.hasLayer2, !tools.traceLayerActive else { return }
         if viewport.isPlaying { pause() }
         clearActiveLayerInteraction()
         let count = layerNoteCount(2)
+        let hostCount = layerTraceHostCount(2)
         pushUndo()
         document.mutateNotesInPlace { notes in
             notes.removeAll { $0.layer == 2 }
@@ -166,7 +181,9 @@ extension EditorState {
         tools.activeLayer = 1
         chartChanged()
         persistLayers()
-        if count > 0 {
+        if count > 0 && hostCount > 0 {
+            showToast("レイヤー2のノーツ \(count) 個（トレースホスト \(hostCount) 本含む）を削除しました", seconds: 3.2)
+        } else if count > 0 {
             showToast("レイヤー2のノーツ \(count) 個を削除しました")
         } else {
             showToast("レイヤー2を削除しました")

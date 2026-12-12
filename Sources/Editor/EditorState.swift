@@ -503,6 +503,7 @@ final class EditorState {
         }
         tools.isSlideNote = { [weak self] id in
             guard let self = self, let idx = self.indexOfNote(id: id) else { return false }
+            guard !self.isNoteEditProtected(id) else { return false }
             return self.document.chart.notes[idx].isSlide
         }
         settings.onVolumesChanged = { [weak self] in
@@ -1072,7 +1073,7 @@ final class EditorState {
         beforeNoteIDs: Set<NoteID> = []
     ) {
         let locked = effectiveLockedNoteIDs
-        if let id = tools.modifySlideID, indexOfNote(id: id) == nil || locked.contains(id) {
+        if let id = tools.modifySlideID, indexOfNote(id: id) == nil || locked.contains(id) || isNoteEditProtected(id) {
             tools.modifySlideID = nil
             tools.modifyPoint = nil
         }
@@ -1236,7 +1237,16 @@ final class EditorState {
     func resolveConflictLoadDisk() {
         let backupChart: ChartData?
         if tools.traceWipeMode {
-            backupChart = TraceWipeConverter.commit(editingChart: document.chart, lockedNoteIDs: tools.lockedNoteIDs)
+            let committed = TraceWipeConverter.commit(editingChart: document.chart, lockedNoteIDs: tools.lockedNoteIDs)
+            if hasTraceHosts {
+                backupChart = TraceLayerCompiler.compile(
+                    baseChart: committed,
+                    hosts: tools.traceHosts,
+                    traceSlides: tools.traceSlides
+                ).chart
+            } else {
+                backupChart = committed
+            }
         } else if tools.traceLayerActive || hasTraceHosts {
             backupChart = compiledChartForPlayback(notifyWarnings: false)
         } else {

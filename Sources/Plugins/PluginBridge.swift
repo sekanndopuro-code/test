@@ -337,16 +337,39 @@ final class PluginBridge {
         dirty = false
     }
 
+    private static func chartsDiffer(_ a: ChartData, _ b: ChartData) -> Bool {
+        if a.notes.count != b.notes.count || a.times.count != b.times.count || a.effects.count != b.effects.count {
+            return true
+        }
+        for i in a.times.indices {
+            if a.times[i].beat != b.times[i].beat || a.times[i].bpm != b.times[i].bpm { return true }
+        }
+        for i in a.effects.indices {
+            if a.effects[i].beat != b.effects[i].beat
+                || a.effects[i].kind != b.effects[i].kind
+                || a.effects[i].value != b.effects[i].value {
+                return true
+            }
+        }
+        for i in a.notes.indices {
+            let na = a.notes[i], nb = b.notes[i]
+            if na.id != nb.id || na.beat != nb.beat || na.x != nb.x || na.w != nb.w
+                || na.type != nb.type || na.layer != nb.layer || na.segs.count != nb.segs.count {
+                return true
+            }
+            for j in na.segs.indices {
+                if na.segs[j].beat != nb.segs[j].beat || na.segs[j].x != nb.segs[j].x { return true }
+            }
+        }
+        return false
+    }
+
     /// 作業コピーの変更を、画面・保存に反映する。必ずメインスレッドから呼ぶ。
     /// (Run() が .ok で終わったとき / ダイアログを出す直前 / 操作型の 1 イベントが終わったとき)
     func flushMain() {
         guard let st = state, snap != nil else { return }
         var chartChanged = false
         if dirty {
-            if !undoPushed {
-                st.pushUndo()
-                undoPushed = true
-            }
             if let s = snap {
                 var editedChart = s.chart
                 if st.traceWipeMode {
@@ -361,7 +384,9 @@ final class PluginBridge {
                 } else if st.traceLayerActive {
                     editedChart.times = s.preservedTimes
                     editedChart.effects = s.preservedEffects
-                    let dropped = Set(editedChart.notes.filter { !$0.isSlide && !$0.isWipe }.map(\.id))
+                    let dropped = Set(editedChart.notes.filter {
+                        !$0.isSlide && !$0.isWipe && !pendingSlides.contains($0.id)
+                    }.map(\.id))
                     if !dropped.isEmpty {
                         editedChart.notes.removeAll { dropped.contains($0.id) }
                         snap?.selectedIDs.subtract(dropped)
@@ -377,15 +402,20 @@ final class PluginBridge {
                         editedChart.notes[i].layer = targetLayer
                     }
                 }
-                if s.preservedLockedNotes.isEmpty {
-                    st.chart = editedChart
-                } else {
+                if !s.preservedLockedNotes.isEmpty {
                     editedChart.notes = s.preservedLockedNotes + editedChart.notes
+                }
+                let actuallyChanged = Self.chartsDiffer(editedChart, st.chart)
+                if actuallyChanged {
+                    if !undoPushed {
+                        st.pushUndo()
+                        undoPushed = true
+                    }
                     st.chart = editedChart
+                    chartChanged = true
                 }
             }
             dirty = false
-            chartChanged = true
         }
         var lockedNow = st.effectiveLockedNoteIDs
         if !st.traceLayerActive && st.hasTraceHosts {
