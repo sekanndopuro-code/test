@@ -282,6 +282,7 @@ extension EditorState {
             overlay.showQuitSaveFailedAlert = true
             return
         }
+        document.flushLayerSaves()
         isClosed = true
         shutdownAudio()
         onClose?()

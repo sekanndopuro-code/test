@@ -58,9 +58,12 @@ enum LayerPersistence {
         return dir.appendingPathComponent("\(hex).json")
     }
 
+    static func digestHex(of digest: SHA256Digest) -> String {
+        digest.map { String(format: "%02x", $0) }.joined()
+    }
+
     static func digestHex(of data: Data) -> String {
-        let d = SHA256.hash(data: data)
-        return d.map { String(format: "%02x", $0) }.joined()
+        digestHex(of: SHA256.hash(data: data))
     }
 
     static func load(for chartURL: URL, directory: URL? = nil) -> LayerStoreData? {
@@ -122,7 +125,8 @@ enum LayerPersistence {
     static func apply(
         _ store: LayerStoreData,
         to chart: inout ChartData,
-        rawMCData: Data? = nil
+        rawMCData: Data? = nil,
+        rawMCDigestHex: String? = nil
     ) -> (hasLayer2: Bool, activeLayer: Int) {
         for i in chart.notes.indices {
             chart.notes[i].layer = 1
@@ -132,6 +136,7 @@ enum LayerPersistence {
         }
 
         let currentDigest: String? = {
+            if let hex = rawMCDigestHex { return hex }
             if let raw = rawMCData { return digestHex(of: raw) }
             if let ser = try? chart.serialized() { return digestHex(of: ser) }
             return nil
@@ -142,8 +147,10 @@ enum LayerPersistence {
            let cur = currentDigest,
            savedDigest == cur,
            indicesValid {
+            // 未ソート .mc でも書き出し順添字と元配列添字がずれないよう対応表経由で適用する
+            let sortedOrder = chart.sortedNoteIndicesForSerialization
             for idx in store.layer2Indices {
-                chart.notes[idx].layer = 2
+                chart.notes[sortedOrder[idx]].layer = 2
             }
         } else if !store.layer2Signatures.isEmpty {
             var remaining: [LayerNoteSignature: Int] = [:]

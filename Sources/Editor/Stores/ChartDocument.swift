@@ -602,7 +602,9 @@ final class ChartDocument {
             let mcData = try snapshot.serialized()
             let saveResult = Self.saveQueue.sync {
                 let r = Self.writeSerializedChart(mcData, name: name, url: url, baseline: base)
-                Self.persistLayerSidecar(chart: snapshot, serializedMCData: mcData, url: url, layerState: ls)
+                if r.state == .saved {
+                    Self.persistLayerSidecar(chart: snapshot, serializedMCData: mcData, url: url, layerState: ls)
+                }
                 return r
             }
             let mczURL = try Self.buildPackage(
@@ -641,6 +643,11 @@ final class ChartDocument {
         }
     }
 
+    /// キューに積まれている非同期のレイヤーサイドカー保存完了を待つ (エディタ終了時用)
+    func flushLayerSaves() {
+        Self.saveQueue.sync {}
+    }
+
     private static func persistLayerSidecar(
         chart: ChartData,
         serializedMCData: Data?,
@@ -670,7 +677,9 @@ final class ChartDocument {
         do {
             let data = try chart.serialized()
             let r = writeSerializedChart(data, name: name, url: url, baseline: baseline)
-            persistLayerSidecar(chart: chart, serializedMCData: data, url: url, layerState: layerState)
+            if r.state == .saved {
+                persistLayerSidecar(chart: chart, serializedMCData: data, url: url, layerState: layerState)
+            }
             return r
         } catch {
             return (.failed, false)

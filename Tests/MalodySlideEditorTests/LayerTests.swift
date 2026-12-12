@@ -245,4 +245,124 @@ final class LayerTests: XCTestCase {
         state.pruneSelection()
         XCTAssertNil(state.slideDraft, "アクティブレイヤー切替でロック対象になった slideDraft が解除されること")
     }
+
+    // MARK: - 5. 未ソート .mc 読込時の添字マッピング (#7)
+
+    func testPersistenceApplyMapsSortedIndicesToUnsortedChart() throws {
+        // 拍順がバラバラ (8 -> 2 -> 4 -> 4) かつ完全重複ノーツを含む未ソート譜面
+        let nLate = Note(beat: Beat(8, 0, 1), x: 64, w: 48, type: nil, layer: 1)
+        let nEarly = Note(beat: Beat(2, 0, 1), x: 180, w: 48, type: nil, layer: 2)
+        let nMid1 = Note(beat: Beat(4, 0, 1), x: 128, w: 64, type: nil, layer: 1)
+        let nMid2 = Note(beat: Beat(4, 0, 1), x: 128, w: 64, type: nil, layer: 2)
+        let unsorted = makeChart(notes: [nLate, nEarly, nMid1, nMid2])
+
+        let store = LayerPersistence.makeStoreData(
+            from: unsorted,
+            serializedMCData: nil,
+            hasLayer2: true,
+            activeLayer: 2
+        )
+
+        // 再読み込み直後を模擬 (未ソート配列のまま全ノーツ layer == 1、rawMCData == nil)
+        var reloadedUnsorted = unsorted
+        for i in reloadedUnsorted.notes.indices {
+            reloadedUnsorted.notes[i].layer = 1
+        }
+        let applied = LayerPersistence.apply(store, to: &reloadedUnsorted, rawMCData: nil)
+        XCTAssertTrue(applied.hasLayer2)
+        XCTAssertEqual(applied.activeLayer, 2)
+        XCTAssertEqual(reloadedUnsorted.notes[0].layer, 1, "拍 8 のノーツは Layer 1 のまま")
+        XCTAssertEqual(reloadedUnsorted.notes[1].layer, 2, "拍 2 のノーツが正しく Layer 2 に復元されること")
+        XCTAssertEqual(reloadedUnsorted.notes[2].layer, 1, "拍 4 の 1 つ目は Layer 1 のまま")
+        XCTAssertEqual(reloadedUnsorted.notes[3].layer, 2, "拍 4 の 2 つ目が正しく Layer 2 に復元されること")
+    }
+
+    // MARK: - 6. .mc 保存競合時にサイドカーが先行上書きされないこと (#8)
+
+    func testSidecarNotOverwrittenOnMCConflict() throws {
+        let (dir, mcURL) = makeTempChartURL()
+        defer {
+            LayerPersistence.delete(for: mcURL)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let n1 = Note(beat: Beat(2, 0, 1), x: 80, w: 48, type: nil)
+        let origChart = makeChart(notes: [n1])
+        let origData = try origChart.serialized()
+        try origData.write(to: mcURL)
+
+        let state = EditorState(
+            chart: origChart,
+            mcURL: mcURL,
+            mcName: "chart.mc",
+            song: nil,
+            oggURL: nil,
+            oggFileName: "",
+            bgURL: nil,
+            bgFileName: "",
+            baselineDigest: DiskBaseline.hash(origData)
+        )
+        state.editing = true
+        state.createLayer2()
+        state.addNote(Note(beat: Beat(4, 0, 1), x: 160, w: 48, type: nil))
+        state.saveNow(force: true)
+
+        let savedSidecar = try XCTUnwrap(LayerPersistence.load(for: mcURL))
+        XCTAssertTrue(savedSidecar.hasLayer2)
+        XCTAssertEqual(savedSidecar.layer2Indices.count, 1)
+
+        // 外部アプリがディスク上の .mc を書き換えた状態を模擬
+        var externalChart = state.chart
+        externalChart.notes.append(Note(beat: Beat(10, 0, 1), x: 200, w: 48, type: nil))
+        let externalData = try externalChart.serialized()
+        try externalData.write(to: mcURL)
+
+        // エディタ側でレイヤー2統合して保存を試みる -> 競合でブロックされる
+        state.mergeLayer2IntoLayer1()
+        state.saveNow()
+        XCTAssertEqual(state.saveState, .conflict)
+
+        // 競合時にサイドカーが消されたり上書きされたりしていないこと
+        let sidecarAfterConflict = try XCTUnwrap(LayerPersistence.load(for: mcURL))
+        XCTAssertEqual(sidecarAfterConflict, savedSidecar, ".mc の競合時にサイドカーが先行更新されないこと")
+    }
+
+    // MARK: - 7. quitEditor で非同期のレイヤー保存がフラッシュされてから閉じること (#8)
+
+    func testQuitEditorFlushesAsyncLayerSaveBeforeClose() throws {
+        let (dir, mcURL) = makeTempChartURL()
+        defer {
+            LayerPersistence.delete(for: mcURL)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        let origChart = makeChart(notes: [Note(beat: Beat(2, 0, 1), x: 80, w: 48, type: nil)])
+        let origData = try origChart.serialized()
+        try origData.write(to: mcURL)
+
+        let state = EditorState(
+            chart: origChart,
+            mcURL: mcURL,
+            mcName: "chart.mc",
+            song: nil,
+            oggURL: nil,
+            oggFileName: "",
+            bgURL: nil,
+            bgFileName: "",
+            baselineDigest: DiskBaseline.hash(origData)
+        )
+        state.editing = true
+        state.createLayer2()
+        state.switchLayer(to: 1)
+
+        var loadedOnClose: LayerStoreData? = nil
+        state.onClose = {
+            loadedOnClose = LayerPersistence.load(for: mcURL)
+        }
+        state.quitEditor()
+
+        let store = try XCTUnwrap(loadedOnClose, "quitEditor 完了時点でサイドカーが読み込めること")
+        XCTAssertTrue(store.hasLayer2)
+        XCTAssertEqual(store.activeLayer, 1)
+    }
 }

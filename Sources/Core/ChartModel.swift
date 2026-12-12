@@ -332,6 +332,11 @@ struct ChartData: Sendable {
         notes.sorted { $0.beat < $1.beat }
     }
 
+    /// `sortedNotesForSerialization` の各要素が元の `notes` 配列のどの添字に対応するか
+    var sortedNoteIndicesForSerialization: [Int] {
+        notes.indices.sorted { notes[$0].beat < notes[$1].beat }
+    }
+
     func serialized() throws -> Data {
         // 並べ替えたあとの順番。note は拍の順、そのあとに sound の行
         let sortedNotes = sortedNotesForSerialization

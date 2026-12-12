@@ -160,13 +160,18 @@ extension EditorState {
     }
 
     /// アプリ内補助領域から保存済みレイヤー分けを復元する (起動時・ディスク再読込時)
-    func restorePersistedLayers(rawMCData: Data? = nil, directory: URL? = nil) {
+    func restorePersistedLayers(rawMCData: Data? = nil, rawMCDigestHex: String? = nil, directory: URL? = nil) {
         guard let saved = LayerPersistence.load(for: document.mcURL, directory: directory) else {
             tools.hasLayer2 = false
             tools.activeLayer = 1
             return
         }
-        let applied = LayerPersistence.apply(saved, to: &document.chart, rawMCData: rawMCData)
+        let applied = LayerPersistence.apply(
+            saved,
+            to: &document.chart,
+            rawMCData: rawMCData,
+            rawMCDigestHex: rawMCDigestHex
+        )
         tools.hasLayer2 = applied.hasLayer2
         tools.activeLayer = applied.activeLayer
     }
@@ -174,6 +179,8 @@ extension EditorState {
     /// 現在のレイヤー分けをバックグラウンドでアプリ内補助領域へ保存する
     func persistLayers(sync: Bool = false) {
         if tools.traceWipeMode { return }
+        // .mc が未保存・競合・保存失敗状態のときはディスク上の .mc と食い違うサイドカーを先行上書きしない
+        guard document.saveState == .saved, !document.diskConflict else { return }
         document.saveLayers(hasLayer2: tools.hasLayer2, activeLayer: tools.activeLayer, sync: sync)
     }
 }

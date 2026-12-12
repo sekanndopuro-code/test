@@ -397,7 +397,8 @@ final class EditorState {
         }
 
         wireStores()
-        self.restorePersistedLayers()
+        let initialDigestHex = baselineDigest.map { LayerPersistence.digestHex(of: $0) }
+        self.restorePersistedLayers(rawMCDigestHex: initialDigestHex)
         self.document.recomputeTotal()
 
         audioVisuals.onReady = { [weak self] in self?.viewport.audioVisualRevision += 1 }
@@ -425,8 +426,11 @@ final class EditorState {
                 if self.isPlaying { self.pause() }
                 self.settings.flushPendingSaves()
                 if !self.tools.traceWipeMode {
-                    self.document.flushForBackground()
-                    self.persistLayers()
+                    if self.document.saveState == .pending {
+                        self.document.flushForBackground()
+                    } else if self.document.saveState == .saved && !self.document.diskConflict {
+                        self.persistLayers(sync: true)
+                    }
                 }
             },
             NotificationCenter.default.addObserver(
