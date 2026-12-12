@@ -1682,7 +1682,7 @@ private struct PopupOverlay: View {
 
     private var currentMoreRowCount: Int {
         if state.bpmDetectMode { return 4 }
-        if state.traceWipeMode { return Self.moreRowCount }
+        if state.traceWipeMode { return 6 }
         return Self.moreRowCount + (state.hasLayer2 ? 2 : 1)
     }
 
@@ -1784,7 +1784,7 @@ private struct PopupOverlay: View {
                 }
             } else {
             moreItem("Copy", icon: .copy, dim: state.selectedIDs.isEmpty) { state.popup = .none; state.copySelection() }
-            moreItem("Paste", icon: .paste, dim: state.clip.isEmpty) { state.popup = .none; state.paste() }
+            moreItem("Paste", icon: .paste, dim: state.traceWipeMode ? !state.clip.contains(where: { $0.isWipe && !$0.isSlide }) : state.clip.isEmpty) { state.popup = .none; state.paste() }
             moreItem("Time range", icon: .timeRange, active: state.tool == .selectRange) {
                 state.popup = .none
                 state.beginSelectRange()
@@ -1798,20 +1798,20 @@ private struct PopupOverlay: View {
             }
             moreItem("Flip notes horizontal", icon: .flip) { state.popup = .none; state.flipHorizontal() }
             moreItem("Grid settings", icon: .grid) { state.popup = .none; state.showGridDialog = true }
-            moreItem("Slide modify", icon: .slideModify, active: state.tool == .slideModify) {
-                state.popup = .none
-                state.tool = .slideModify
-            }
-            moreItem("Add segment", icon: .addSegment, active: state.tool == .addSegment) {
-                state.popup = .none
-                state.toggleTool(.addSegment)
-                if state.tool == .addSegment && state.modifySlideID == nil {
-                    state.showToast("中継点を追加するスライドをタップして選択してください")
-                }
-            }
-            moreItem("Slide to Wipe", icon: .slideToWipe) { state.popup = .none; state.slideToWipe() }
-            moreItem("Wipe to Slide", icon: .wipeToSlide) { state.popup = .none; state.wipeToSlide() }
             if !state.traceWipeMode {
+                moreItem("Slide modify", icon: .slideModify, active: state.tool == .slideModify) {
+                    state.popup = .none
+                    state.tool = .slideModify
+                }
+                moreItem("Add segment", icon: .addSegment, active: state.tool == .addSegment) {
+                    state.popup = .none
+                    state.toggleTool(.addSegment)
+                    if state.tool == .addSegment && state.modifySlideID == nil {
+                        state.showToast("中継点を追加するスライドをタップして選択してください")
+                    }
+                }
+                moreItem("Slide to Wipe", icon: .slideToWipe) { state.popup = .none; state.slideToWipe() }
+                moreItem("Wipe to Slide", icon: .wipeToSlide) { state.popup = .none; state.wipeToSlide() }
                 if !state.hasLayer2 {
                     moreItem("Add Layer", icon: .layerAdd) {
                         state.popup = .none

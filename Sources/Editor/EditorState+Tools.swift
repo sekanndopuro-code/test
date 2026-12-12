@@ -1217,14 +1217,19 @@ extension EditorState {
             showToast("コピーされたノーツがありません")
             return
         }
+        let source: [Note] = traceWipeMode ? clip.filter { $0.isWipe && !$0.isSlide } : clip
+        if source.isEmpty {
+            showToast("トレースモード中はワイプ以外のノーツを貼り付けできません")
+            return
+        }
         let base = snapBeat(currentBeat())
         pushUndo()
         var pasted = Set<NoteID>()
-        pasted.reserveCapacity(clip.count)
+        pasted.reserveCapacity(source.count)
         var newNotes: [Note] = []
-        newNotes.reserveCapacity(clip.count)
+        newNotes.reserveCapacity(source.count)
         let targetLayer = currentPlacementLayer
-        for n in clip {
+        for n in source {
             var m = n
             m.beat = base + n.beat
             m.id = NoteIDGen.next()          // 元のノーツと同じ id にならないように付け直す
@@ -1236,7 +1241,11 @@ extension EditorState {
         stashedSelectedIDs.removeAll()
         selectedIDs = pasted
         chartChanged()
-        showToast("\(clip.count) 個を貼り付けました")
+        if traceWipeMode && source.count < clip.count {
+            showToast("ワイプ \(source.count) 個のみ貼り付けました")
+        } else {
+            showToast("\(source.count) 個を貼り付けました")
+        }
     }
 
     /// x がグリッド線の上にあるか (gridLineX と同じ丸め方で比べる)
@@ -1296,6 +1305,10 @@ extension EditorState {
 
     /// 選択中のスライドを Wipe に変換する (変換後の Wipe は選択状態)
     func slideToWipe() {
+        if traceWipeMode {
+            showToast("トレースモード中は使用できません")
+            return
+        }
         if isPlaying { pause() }
         let r = selectedIndices()
         if r.isEmpty {
@@ -1325,6 +1338,10 @@ extension EditorState {
 
     /// 選択中の Wipe を、時間順に1本のスライドにつなぐ (変換後のスライドは選択状態)
     func wipeToSlide() {
+        if traceWipeMode {
+            showToast("トレースモード中は使用できません")
+            return
+        }
         if isPlaying { pause() }
         let r = selectedIndices()
         if r.isEmpty {

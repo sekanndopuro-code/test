@@ -14,6 +14,10 @@ extension EditorState {
     /// トレースモードへ入る（META メニューの「Trace Wipe」から起動）。
     func enterTraceWipeMode() {
         guard !tools.traceWipeMode else { return }
+        if document.diskConflict {
+            showToast("Malody側との競合を先に解決してください")
+            return
+        }
         if viewport.isPlaying { pause() }
         overlay.popup = .none
         overlay.metaOpen = false
@@ -36,11 +40,15 @@ extension EditorState {
         // モード中に一時盤面 (editingChart) が .mc へ上書きされる競合を防ぐ
         if document.saveState == .pending {
             document.saveNow()
+            if document.diskConflict {
+                return
+            }
         }
         document.cancelScheduledSave()
 
         let entrySnapshot = document.makeSnapshot()
-        let extracted = TraceWipeConverter.extractForEditing(from: document.chart)
+        let savedHints = TraceWipePersistence.load(for: document.mcURL)?.entries ?? []
+        let extracted = TraceWipeConverter.extractForEditing(from: document.chart, hints: savedHints)
 
         tools.traceWipeEntrySnapshot = entrySnapshot
         tools.lockedNoteIDs = extracted.lockedNoteIDs
@@ -55,7 +63,11 @@ extension EditorState {
         markKeySoundsDirty()
 
         if extracted.restoredCount > 0 {
-            showToast("トレースモード: 既存の飾りワイプ \(extracted.restoredCount) 個を編集位置へ戻しました")
+            if extracted.ambiguousCount > 0 {
+                showToast("トレースモード: 既存の飾りワイプ \(extracted.restoredCount) 個を戻しました（逆走・停止区間などで候補が複数ある \(extracted.ambiguousCount) 個は先頭候補へ配置）", seconds: 4)
+            } else {
+                showToast("トレースモード: 既存の飾りワイプ \(extracted.restoredCount) 個を編集位置へ戻しました")
+            }
         } else {
             showToast("トレースモード: 飾りワイプを置きたい拍に配置してください")
         }
@@ -87,7 +99,9 @@ extension EditorState {
         let entrySnap = tools.traceWipeEntrySnapshot
 
         if hadEdits {
-            document.chart = TraceWipeConverter.commit(editingChart: document.chart, lockedNoteIDs: lockedIDs)
+            let committed = TraceWipeConverter.commitWithHints(editingChart: document.chart, lockedNoteIDs: lockedIDs)
+            document.chart = committed.chart
+            TraceWipePersistence.save(committed.hints, for: document.mcURL)
         } else if let snap = entrySnap {
             document.chart.notes = snap.notes
             document.chart.times = snap.times

@@ -573,8 +573,9 @@ final class ChartDocument {
     }
 
     /// エディタ側の現在内容を控え保存する
-    func backupEditorCopy() {
-        if let mine = try? chart.serialized() {
+    func backupEditorCopy(_ customChart: ChartData? = nil) {
+        let target = customChart ?? chart
+        if let mine = try? target.serialized() {
             try? mine.write(to: Self.appFolder().appendingPathComponent(Self.copyName(mcName, "editor")), options: .atomic)
         }
     }

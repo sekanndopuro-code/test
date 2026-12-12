@@ -438,6 +438,7 @@ extension PluginBridge {
             mlua_setfield_raw(L, tb, e.kind.rawValue)
             return 1
         case .addTime:
+            if snap?.traceWipeMode == true { return 0 }
             let b = try a.beat(2)
             let bpm = try a.num(3)
             if b.value < 0 { return 0 }
@@ -452,6 +453,7 @@ extension PluginBridge {
             snap?.timeMapDirty = true
             return 0
         case .deleteTime:
+            if snap?.traceWipeMode == true { return 0 }
             let idx = try a.int(2)
             let count = snap?.chart.times.count ?? 0
             if idx <= 0 || idx >= count { return 0 }   // 先頭の BPM は消せない
@@ -460,6 +462,7 @@ extension PluginBridge {
             snap?.timeMapDirty = true
             return 0
         case .addEffect:
+            if snap?.traceWipeMode == true { return 0 }
             // AddEffect(beat, 種類, 値) と AddEffect(beat, 値, 種類) のどちらも受け付ける
             var kind = "scroll"
             var value = 1.0
@@ -486,6 +489,7 @@ extension PluginBridge {
             snap?.chart.effects.sort { $0.beat < $1.beat }
             return 0
         case .deleteEffect:
+            if snap?.traceWipeMode == true { return 0 }
             let idx = try a.int(2)
             let count = snap?.chart.effects.count ?? 0
             if idx < 0 || idx >= count { return 0 }
@@ -498,14 +502,15 @@ extension PluginBridge {
             return 0
         case .addNote:
             let t = try a.optInt(2, 1)
+            let isTrace = snap?.traceWipeMode == true
             touch()
             let note = Note(beat: snap?.currentBeatSnapped ?? Beat.zero,
                             x: 127,
                             w: max(1, snap?.widthUnits ?? 1),
-                            type: t == 1024 ? 4 : nil)
+                            type: (isTrace || t == 1024) ? 4 : nil)
             snap?.chart.notes.append(note)
             indexMap[note.id] = (snap?.chart.notes.count ?? 1) - 1
-            if t == 2048 { pendingSlides.insert(note.id) }
+            if !isTrace && t == 2048 { pendingSlides.insert(note.id) }
             mlua_pushinteger(L, noteHandle(for: note.id))
             return 1
         case .deleteNote:
@@ -541,6 +546,10 @@ extension PluginBridge {
             return 0
         case .addNoteSlideBody:
             // 本物の Malody と同じく、beat の順になる位置に挿入する (同じ beat なら、あとから足したほうが後ろ)。入れた位置 (0 始まり) を返す
+            if snap?.traceWipeMode == true {
+                mlua_pushnil(L)
+                return 1
+            }
             let id = try a.note(2, self)
             let b = try a.beat(3)
             guard let i = noteIndex(id: id) else {
@@ -559,6 +568,10 @@ extension PluginBridge {
             return 1
         case .appendNoteSlideBody:
             // このエディタ独自: 並べ替えず、足した順のまま末尾に足す (beat が行ったり来たりする「バグスライド」用)
+            if snap?.traceWipeMode == true {
+                mlua_pushnil(L)
+                return 1
+            }
             let id = try a.note(2, self)
             let b = try a.beat(3)
             guard let i = noteIndex(id: id) else {
@@ -581,6 +594,7 @@ extension PluginBridge {
         case .replaceNoteSlideBody:
             // このエディタ独自: スライドの seg を、[整数部, 分子, 分母, x] を並べた 1 始まりの平らな配列で丸ごと置き換える (並べ替えない)。
             // seg が何万個もあるとき、1個ずつ足すと遅いので、1回で済ませるための入口。beat の丸め方・x の範囲は、AppendNoteSlideBody + SetNoteSlideBodyX と同じ
+            if snap?.traceWipeMode == true { return 0 }
             let id = try a.note(2, self)
             if !mlua_istable(L, 3) { throw a.fail(3, "table") }
             guard let i = noteIndex(id: id) else { return 0 }

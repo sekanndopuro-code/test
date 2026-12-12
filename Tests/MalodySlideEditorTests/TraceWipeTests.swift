@@ -363,4 +363,202 @@ final class TraceWipeTests: XCTestCase {
         XCTAssertEqual(afterLeave.times[1], 4.0, accuracy: 1e-4)
         XCTAssertEqual(afterLeave.counts, [1, 1])
     }
+
+    // MARK: - 10. 負拍ベースノーツ・負拍トレースワイプの境界保護 (#1)
+
+    func testCommitAndExtractRespectNegativeBeatBaseNotesAndNegativeTraceWipe() throws {
+        // BPM 120: 1拍 = 500ms。-6拍 = -3000ms、スライド seg 先端 -8拍 = -4000ms
+        let negTap = Note(beat: Beat(-6, 0, 1), x: 64, w: 48, type: nil)
+        let negSlide = Note(
+            beat: Beat(-2, 0, 1),
+            x: 128,
+            w: 48,
+            type: nil,
+            segs: [Seg(beat: Beat(-6, 0, 1), x: 32)]
+        )
+        let tracePos = Note(beat: Beat(4, 0, 1), x: 80, w: 48, type: 4)
+        let traceNeg = Note(beat: Beat(-5, 0, 1), x: 180, w: 48, type: 4) // -2500ms
+
+        let editing = makeChart(notes: [negTap, negSlide, tracePos, traceNeg])
+        let locked: Set<NoteID> = [negTap.id, negSlide.id]
+
+        let committed = TraceWipeConverter.commit(editingChart: editing, lockedNoteIDs: locked)
+        let tm = TimeMap(committed.times)
+        let jumps = committed.effects.filter { $0.kind == .jump }.sorted { $0.beat < $1.beat }
+        XCTAssertEqual(jumps.count, 2)
+        // -jump は負拍ベースノーツ・seg 最先頭 (-4000ms) より厳密に手前であること
+        XCTAssertLessThan(tm.sec(atBeat: jumps[1].beat.value) * 1000.0, -4000.0)
+
+        let baseOnlySlide = try MalodyChart.make(from: makeChart(notes: [negTap, negSlide])).slide
+        let committedSlide = try MalodyChart.make(from: committed).slide
+
+        let baseNormals = baseOnlySlide.notes.filter { !$0.isType4 }.sorted { $0.startMs < $1.startMs }
+        let committedNormals = committedSlide.notes.filter { !$0.isType4 }.sorted { $0.startMs < $1.startMs }
+        XCTAssertEqual(baseNormals.count, committedNormals.count)
+        for (b, c) in zip(baseNormals, committedNormals) {
+            XCTAssertEqual(b.startMs, c.startMs)
+            XCTAssertEqual(b.pStart, c.pStart, accuracy: 1.0)
+        }
+
+        // ヒント無しでも負拍 (-5拍 = -2500ms) と正拍 (4拍) がどちらも元位置へ復元されること
+        let extracted = TraceWipeConverter.extractForEditing(from: committed)
+        XCTAssertEqual(extracted.restoredCount, 2)
+        let restoredBeats = extracted.editingChart.notes
+            .filter { !extracted.lockedNoteIDs.contains($0.id) }
+            .map { $0.beat.value }
+            .sorted()
+        XCTAssertEqual(restoredBeats.count, 2)
+        XCTAssertEqual(restoredBeats[0], -5.0, accuracy: 1e-4)
+        XCTAssertEqual(restoredBeats[1], 4.0, accuracy: 1e-4)
+    }
+
+    // MARK: - 11. トレースモード中の外部変更検知と競合上書き時のコミット保証 (#2)
+
+    @MainActor
+    func testExternalChangeAndConflictProtectionInTraceWipeMode() throws {
+        let baseTap = Note(beat: Beat(4, 0, 1), x: 128, w: 64, type: nil)
+        let state = makeEditorState(notes: [baseTap])
+
+        // 既に diskConflict がある状態ではトレースモードへ入れないこと
+        state.document.diskConflict = true
+        state.enterTraceWipeMode()
+        XCTAssertFalse(state.traceWipeMode)
+        state.document.diskConflict = false
+
+        // トレースモードへ入ってワイプを追加（suppressAutoSave 中でも未保存編集あり）
+        state.enterTraceWipeMode()
+        XCTAssertTrue(state.traceWipeMode)
+        state.addNote(Note(beat: Beat(8, 0, 1), x: 96, w: 48, type: 4))
+        XCTAssertEqual(state.undoCount, 1)
+
+        // 外部変更が来ても編集内容を吹き飛ばさず diskConflict になること
+        let externalChart = makeChart(notes: [Note(beat: Beat(2, 0, 1), x: 64, w: 48, type: nil)])
+        let externalData = try externalChart.serialized()
+        try externalData.write(to: state.document.mcURL, options: .atomic)
+        state.handleExternalChange(diskData: externalData)
+        XCTAssertTrue(state.document.diskConflict)
+        XCTAssertTrue(state.traceWipeMode)
+        XCTAssertEqual(state.chart.notes.count, 2)
+
+        // 上書き解決すると一時盤面ではなくコミット済み譜面 (+jump/-jump 付き) が書き出されること
+        state.resolveConflictOverwrite()
+        XCTAssertFalse(state.traceWipeMode)
+        XCTAssertFalse(state.document.diskConflict)
+        let written = try Data(contentsOf: state.document.mcURL)
+        let parsed = try ChartData.parse(written)
+        XCTAssertEqual(parsed.effects.filter { $0.kind == .jump }.count, 2)
+        let savedWipe = try XCTUnwrap(parsed.notes.first(where: { $0.isWipe }))
+        let tm = TimeMap(parsed.times)
+        XCTAssertLessThan(tm.sec(atBeat: savedWipe.beat.value) * 1000.0, -3499.0)
+    }
+
+    // MARK: - 12. トレースモード中の非ワイプ Paste / Wipe to Slide / プラグイン隔離 (#3)
+
+    @MainActor
+    func testTraceWipeModeBlocksNonWipePasteWipeToSlideAndPluginMutations() {
+        let baseTap = Note(beat: Beat(2, 0, 1), x: 64, w: 48, type: nil)
+        let baseWipe = Note(beat: Beat(4, 0, 1), x: 128, w: 48, type: 4)
+        let state = makeEditorState(notes: [baseTap, baseWipe])
+
+        // 通常モードで Tap + Wipe をクリップボードへコピー
+        state.selectedIDs = [baseTap.id, baseWipe.id]
+        state.copySelection()
+        XCTAssertEqual(state.clip.count, 2)
+
+        // トレースモードへ入って Paste → ワイプのみ貼り付けられ、タップは混入しない
+        state.enterTraceWipeMode()
+        state.setViewBeat(8.0)
+        state.paste()
+        let unlockedNotes = state.chart.notes.filter { !state.isNoteLocked($0.id) }
+        XCTAssertEqual(unlockedNotes.count, 1)
+        XCTAssertTrue(unlockedNotes[0].isWipe && !unlockedNotes[0].isSlide)
+
+        // もう 1 個ワイプを足して Wipe to Slide を呼んでも拒否される
+        state.addNote(Note(beat: Beat(10, 0, 1), x: 160, w: 48, type: 4))
+        let unlockedIDs = Set(state.chart.notes.filter { !state.isNoteLocked($0.id) }.map(\.id))
+        state.selectedIDs = unlockedIDs
+        state.wipeToSlide()
+        XCTAssertEqual(state.chart.notes.filter { $0.isSlide }.count, 0)
+
+        // PluginBridge 経由で times/effects 変更・非ワイプ追加を試みても保護される
+        let origTimes = state.chart.times
+        let origEffects = state.chart.effects
+        let bridge = PluginBridge(state: state, pluginName: "TraceWipeIsolationTest")
+        bridge.captureSnapshot()
+        bridge.snap?.chart.times.append(TimePoint(beat: Beat(16, 0, 1), bpm: 240))
+        bridge.snap?.chart.effects.append(EffectPoint(beat: Beat(4, 0, 1), kind: .scroll, value: 2.0))
+        bridge.snap?.chart.notes.append(Note(beat: Beat(12, 0, 1), x: 80, w: 48, type: nil))
+        bridge.snap?.chart.notes.append(Note(beat: Beat(14, 0, 1), x: 96, w: 48, type: nil, segs: [Seg(beat: Beat(2, 0, 1), x: 16)]))
+        bridge.snap?.chart.notes.append(Note(beat: Beat(16, 0, 1), x: 200, w: 48, type: 4))
+        bridge.dirty = true
+        bridge.flushMain()
+
+        XCTAssertEqual(state.chart.times.map(\.id), origTimes.map(\.id))
+        XCTAssertEqual(state.chart.effects.map(\.id), origEffects.map(\.id))
+        let unlockedAfterPlugin = state.chart.notes.filter { !state.isNoteLocked($0.id) }
+        XCTAssertTrue(unlockedAfterPlugin.allSatisfy { $0.isWipe && !$0.isSlide })
+        XCTAssertEqual(unlockedAfterPlugin.count, 3)
+    }
+
+    // MARK: - 13. 逆走 (scroll < 0)・停止 (scroll == 0) 区間のヒント復元とフォールバック検知 (#9)
+
+    @MainActor
+    func testNonMonotoneScrollAndStopRegionRoundTripWithHintsAndAmbiguousFallback() throws {
+        // 0..8拍: scroll=1, 8..16拍: scroll=-1 (逆走), 16..20拍: scroll=1, 20..24拍: scroll=0 (停止), 24..: scroll=1
+        let effects = [
+            EffectPoint(beat: Beat(8, 0, 1), kind: .scroll, value: -1.0),
+            EffectPoint(beat: Beat(16, 0, 1), kind: .scroll, value: 1.0),
+            EffectPoint(beat: Beat(20, 0, 1), kind: .scroll, value: 0.0),
+            EffectPoint(beat: Beat(24, 0, 1), kind: .scroll, value: 1.0)
+        ]
+        let normal = Note(beat: Beat(4, 0, 1), x: 128, w: 64, type: nil)
+        let reverseWipe = Note(beat: Beat(12, 0, 1), x: 64, w: 48, type: 4)
+        let stopWipe = Note(beat: Beat(22, 0, 1), x: 192, w: 48, type: 4)
+
+        let editing = makeChart(notes: [normal, reverseWipe, stopWipe], effects: effects)
+        let committed = TraceWipeConverter.commitWithHints(editingChart: editing, lockedNoteIDs: [normal.id])
+        XCTAssertEqual(committed.hints.count, 2)
+
+        // ヒントあり: 逆走区間 (12拍) と停止区間中央 (22拍) がワープせず完全復元される
+        let withHints = TraceWipeConverter.extractForEditing(from: committed.chart, hints: committed.hints)
+        XCTAssertEqual(withHints.restoredCount, 2)
+        XCTAssertEqual(withHints.ambiguousCount, 0)
+        let restoredBeats = withHints.editingChart.notes
+            .filter { !withHints.lockedNoteIDs.contains($0.id) }
+            .map { $0.beat.value }
+            .sorted()
+        XCTAssertEqual(restoredBeats, [12.0, 22.0])
+
+        // ヒントなし: 複数候補・停止区間として ambiguousCount == 2 が報告される
+        let withoutHints = TraceWipeConverter.extractForEditing(from: committed.chart, hints: [])
+        XCTAssertEqual(withoutHints.restoredCount, 2)
+        XCTAssertEqual(withoutHints.ambiguousCount, 2)
+
+        // EditorState の実運用ラウンドトリップでもサイドカー経由で 12拍・22拍が維持される
+        let state = EditorState(
+            chart: makeChart(notes: [normal], effects: effects),
+            mcURL: makeTempMCURL(),
+            mcName: "nonmonotone.mc",
+            song: nil,
+            oggURL: nil,
+            oggFileName: "",
+            bgURL: nil,
+            bgFileName: "",
+            defaults: makeIsolatedDefaults()
+        )
+        addTeardownBlock {
+            TraceWipePersistence.delete(for: state.document.mcURL)
+        }
+        state.enterTraceWipeMode()
+        state.addNote(Note(beat: Beat(12, 0, 1), x: 64, w: 48, type: 4))
+        state.addNote(Note(beat: Beat(22, 0, 1), x: 192, w: 48, type: 4))
+        state.leaveTraceWipeMode()
+
+        state.enterTraceWipeMode()
+        let reopenedBeats = state.chart.notes
+            .filter { !state.isNoteLocked($0.id) }
+            .map { $0.beat.value }
+            .sorted()
+        XCTAssertEqual(reopenedBeats, [12.0, 22.0])
+    }
 }

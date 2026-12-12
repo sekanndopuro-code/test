@@ -100,6 +100,11 @@ struct WorkingSnapshot {
     var seekBeatPending: Double? = nil
     /// トレースモード中に編集ロックされた既存ノーツ（プラグインから不可視・不変に保護する）
     var preservedLockedNotes: [Note] = []
+    /// トレースモード中か（times/effects 不変・非ワイプ生成抑止）
+    var traceWipeMode: Bool = false
+    /// トレースモード中に保護する元の times / effects
+    var preservedTimes: [TimePoint] = []
+    var preservedEffects: [EffectPoint] = []
 }
 
 /// Lua の MLuaBlob (画像データの不透明ハンドル) の実体。C のメモリに 1 回だけコピーして持ち、Lua の GC (__gc) で解放される
@@ -317,7 +322,10 @@ final class PluginBridge {
                                widthUnits: st.widthUnits,
                                visibleBeats: st.visibleBeats,
                                timeMap: st.timeMap,
-                               preservedLockedNotes: preservedLocked)
+                               preservedLockedNotes: preservedLocked,
+                               traceWipeMode: st.traceWipeMode,
+                               preservedTimes: st.traceWipeMode ? workingChart.times : [],
+                               preservedEffects: st.traceWipeMode ? workingChart.effects : [])
         indexMap.removeAll(keepingCapacity: true)
         sortedCache = nil
         dirty = false
@@ -335,6 +343,16 @@ final class PluginBridge {
             }
             if let s = snap {
                 var editedChart = s.chart
+                if st.traceWipeMode {
+                    editedChart.times = s.preservedTimes
+                    editedChart.effects = s.preservedEffects
+                    let dropped = Set(editedChart.notes.filter { !$0.isWipe || $0.isSlide }.map(\.id))
+                    if !dropped.isEmpty {
+                        editedChart.notes.removeAll { dropped.contains($0.id) }
+                        snap?.selectedIDs.subtract(dropped)
+                        snap?.orderIDs.removeAll { dropped.contains($0) }
+                    }
+                }
                 if st.isLayerLockActive {
                     let targetLayer = st.activeLayer
                     for i in editedChart.notes.indices {

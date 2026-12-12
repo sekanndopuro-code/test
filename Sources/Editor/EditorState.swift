@@ -1183,8 +1183,9 @@ final class EditorState {
         }
     }
 
-    private func handleExternalChange(diskData: Data) {
-        if document.hasUnsavedChanges {
+    func handleExternalChange(diskData: Data) {
+        let hasTraceEdits = tools.traceWipeMode && document.undoCount > 0
+        if document.hasUnsavedChanges || hasTraceEdits {
             noteDiskConflict()
         } else if reloadFromDisk(data: diskData) {
             showToast("Malody側の変更を読み込み直しました", seconds: 3)
@@ -1214,7 +1215,10 @@ final class EditorState {
     }
 
     func resolveConflictLoadDisk() {
-        document.backupEditorCopy()
+        let backupChart: ChartData? = tools.traceWipeMode
+            ? TraceWipeConverter.commit(editingChart: document.chart, lockedNoteIDs: tools.lockedNoteIDs)
+            : nil
+        document.backupEditorCopy(backupChart)
         document.readExternalChartDataAsync { [weak self] data in
             guard let self = self else { return }
             guard let d = data else {
@@ -1228,6 +1232,9 @@ final class EditorState {
     }
 
     func resolveConflictOverwrite() {
+        if tools.traceWipeMode {
+            leaveTraceWipeMode()
+        }
         document.diskConflict = false
         document.backupMalodyCopyAndAcceptCurrentDisk()
         saveNow(force: true)
