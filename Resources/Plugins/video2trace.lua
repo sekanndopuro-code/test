@@ -21,6 +21,9 @@ local CELL_W = 4              -- 256 / W
 local FRAME_STEP_U = 3000.0   -- 1コマあたりの P 進行量 (ms 換算、最低ハイスピ 1710 & 退場距離 1000 を十分超過)
 local FRAME_HEIGHT_U = 500.0  -- 画面上の動画 1 コマの縦幅 (ms 換算)
 local DIFF_SKIP_RATIO = 0.015 -- 前コマとの変化率が 1.5% 未満なら間引き
+local CLEAN_MIN_BLOB = 4       -- 整形: これ未満のセル数の塗りの塊 (8 近傍) を消す
+local CLEAN_MAX_HOLE = 4       -- 整形: これ以下のセル数の穴 (4 近傍、枠に接しないもの) を埋める
+local CLEAN_SAME_SHOT = 0.25   -- 整形: 前後コマとの変化率がこれ以下なら同じ場面とみなし、ちらつきを均す
 local DEN = 1920              -- 拍の丸め分母
 
 local function gcd(a, b)
@@ -276,7 +279,94 @@ local function mask_diff_ratio(a, b, total)
 	return diff / total
 end
 
-local function build_video_trace(info, fps, rows, threshold, mode, startSec, durSec)
+-- ---- 整形 (映像の内容によらない後処理) ----
+-- 小さな塗りの塊を消す (8 近傍の連結成分が minSize 未満)。mask を直接書き換える
+local function remove_specks(mask, w, h, minSize)
+	local total = w * h
+	local seen = {}
+	local stack, comp = {}, {}
+	for start = 1, total do
+		if mask[start] == 1 and not seen[start] then
+			local sp, n = 1, 0
+			stack[1] = start
+			seen[start] = true
+			while sp > 0 do
+				local i = stack[sp]
+				sp = sp - 1
+				n = n + 1
+				comp[n] = i
+				local x = (i - 1) % w
+				local y = (i - 1 - x) // w
+				for dy = -1, 1 do
+					local yy = y + dy
+					if yy >= 0 and yy < h then
+						for dx = -1, 1 do
+							local xx = x + dx
+							if xx >= 0 and xx < w then
+								local j = yy * w + xx + 1
+								if mask[j] == 1 and not seen[j] then
+									seen[j] = true
+									sp = sp + 1
+									stack[sp] = j
+								end
+							end
+						end
+					end
+				end
+			end
+			if n < minSize then
+				for k = 1, n do mask[comp[k]] = 0 end
+			end
+		end
+	end
+	return mask
+end
+
+-- 小さな穴を埋める (4 近傍の空き領域で、枠に接さず maxSize 以下)。mask を直接書き換える
+local function fill_holes(mask, w, h, maxSize)
+	local total = w * h
+	local seen = {}
+	local stack, comp = {}, {}
+	for start = 1, total do
+		if mask[start] == 0 and not seen[start] then
+			local sp, n, border = 1, 0, false
+			stack[1] = start
+			seen[start] = true
+			while sp > 0 do
+				local i = stack[sp]
+				sp = sp - 1
+				n = n + 1
+				comp[n] = i
+				local x = (i - 1) % w
+				local y = (i - 1 - x) // w
+				if x == 0 or y == 0 or x == w - 1 or y == h - 1 then border = true end
+				if x > 0 and mask[i - 1] == 0 and not seen[i - 1] then seen[i - 1] = true; sp = sp + 1; stack[sp] = i - 1 end
+				if x < w - 1 and mask[i + 1] == 0 and not seen[i + 1] then seen[i + 1] = true; sp = sp + 1; stack[sp] = i + 1 end
+				if y > 0 and mask[i - w] == 0 and not seen[i - w] then seen[i - w] = true; sp = sp + 1; stack[sp] = i - w end
+				if y < h - 1 and mask[i + w] == 0 and not seen[i + w] then seen[i + w] = true; sp = sp + 1; stack[sp] = i + w end
+			end
+			if not border and n <= maxSize then
+				for k = 1, n do mask[comp[k]] = 1 end
+			end
+		end
+	end
+	return mask
+end
+
+-- ちらつきを均す: 同じ場面 (前後コマとの変化が小さい) で、前後のコマが一致し今のコマだけ違う画素を前後に合わせる
+local function smooth_flicker(prev, cur, nxt, total)
+	if mask_diff_ratio(prev, cur, total) > CLEAN_SAME_SHOT or mask_diff_ratio(nxt, cur, total) > CLEAN_SAME_SHOT then
+		return cur
+	end
+	local out = {}
+	for i = 1, total do
+		local a = prev[i]
+		out[i] = (a == nxt[i]) and a or cur[i]
+	end
+	return out
+end
+
+local function build_video_trace(info, fps, rows, threshold, mode, startSec, durSec, clean)
 	local H = math.max(4, math.min(48, math.floor(rows)))
 	fps = math.max(1.0, math.min(30.0, fps))
 	mode = math.max(0, math.min(3, math.floor(mode)))
@@ -316,8 +406,29 @@ local function build_video_trace(info, fps, rows, threshold, mode, startSec, dur
 	local keyframes = {}
 	local skipped = 0
 
+	-- 整形 0: なし / 1: 点と穴 / 2: 点と穴 + ちらつき。前後コマを使うので 3 コマ分だけ持つ
+	clean = math.max(0, math.min(2, math.floor(clean or 0)))
+	local cache = {}
+	local function base_mask(i)
+		local m = cache[i]
+		if not m then
+			m = frame_to_mask(frames[i], W, H, threshold, mode)
+			if clean >= 1 then
+				m = remove_specks(m, W, H, CLEAN_MIN_BLOB)
+				-- 輪郭モードは線に囲まれた小さな隙間も絵の一部なので埋めない
+				if mode ~= 1 then m = fill_holes(m, W, H, CLEAN_MAX_HOLE) end
+			end
+			cache[i] = m
+			cache[i - 3] = nil
+		end
+		return m
+	end
+
 	for f = 1, #frames do
-		local mask = frame_to_mask(frames[f], W, H, threshold, mode)
+		local mask = base_mask(f)
+		if clean >= 2 and f > 1 and f < #frames then
+			mask = remove_specks(smooth_flicker(base_mask(f - 1), mask, base_mask(f + 1), totalPx), W, H, CLEAN_MIN_BLOB)
+		end
 		if f == 1 or mask_diff_ratio(prevMask, mask, totalPx) >= DIFF_SKIP_RATIO then
 			keyframes[#keyframes + 1] = {
 				frameIndex = f - 1,
@@ -450,9 +561,9 @@ end
 
 local function ask_params(info)
 	local defDur = math.min(info.duration, 8.0)
-	local defStr = string.format('10 20 128 1 0 %.1f', defDur)
+	local defStr = string.format('10 20 128 1 0 %.1f 2', defDur)
 	local prompt = string.format(
-		'動画: %.1f秒 (%dx%d)\nfps 縦段数 しきい値 モード(0:塗/1:輪郭/2:反転/3:割合) 開始秒 長さ秒\n(モード3: しきい値 = 暗い方から塗る %% (1〜99))',
+		'動画: %.1f秒 (%dx%d)\nfps 縦段数 しきい値 モード(0:塗/1:輪郭/2:反転/3:割合) 開始秒 長さ秒 [整形]\n(モード3: しきい値 = 暗い方から塗る %% (1〜99))\n(整形: 0=なし 1=点と穴を除去 2=さらにちらつきを抑える。省略時 0。輪郭モードは穴埋めなし)',
 		info.duration, info.width, info.height
 	)
 	Editor:GetUserInput(prompt, defStr, function(s)
@@ -463,7 +574,8 @@ local function ask_params(info)
 			Editor:ShowMessage('入力形式が正しくありません (例: 10 20 128 1 0 5.0)')
 			return
 		end
-		build_video_trace(info, fps, rows, th, mode, st, len)
+		local g = s:match('^%s*[%d%.]+%s+%d+%s+%d+%s+%d+%s+[%d%.]+%s+[%d%.]+%s+(%d+)')
+		build_video_trace(info, fps, rows, th, mode, st, len, tonumber(g) or 0)
 	end)
 end
 
