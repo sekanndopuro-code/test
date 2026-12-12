@@ -237,9 +237,9 @@ final class TraceLayerTests: XCTestCase {
             t += 8
         }
 
-        XCTAssertEqual(engine.score.n8, 1, "ホスト始点の Best 判定 1 回のみ")
+        XCTAssertEqual(engine.score.n2, 1, "ホスト始点の Best 判定 1 回のみ")
         XCTAssertEqual(engine.score.n4, 0)
-        XCTAssertEqual(engine.score.n2, 0)
+        XCTAssertEqual(engine.score.n8, 0)
         XCTAssertEqual(engine.score.n1, 0, "Miss は 0 回であること")
         XCTAssertEqual(engine.score.combo, 1, "コンボ増加は頭の +1 のみ（ティック 0 本）")
         XCTAssertEqual(Double(engine.score.accPercent), 100.0, accuracy: 0.01)
