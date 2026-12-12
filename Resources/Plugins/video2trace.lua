@@ -234,6 +234,25 @@ local function frame_to_mask(gray, w, h, threshold, mode)
 				mask[idx] = ((gx + gy) >= threshold) and 1 or 0
 			end
 		end
+	elseif mode == 3 then
+		-- 割合塗りつぶし (コマごとに暗い方から threshold% の画素をワイプ化)
+		-- 固定しきい値だと、明るさがコマごとに大きく変わる動画で暗いコマの背景まで塗られる。割合で切ると塗る量が揃う
+		local hist = {}
+		for v = 0, 255 do hist[v] = 0 end
+		for i = 1, total do
+			local v = byte(gray, i)
+			hist[v] = hist[v] + 1
+		end
+		local want = total * threshold / 100
+		local acc, cut = 0, 0
+		for v = 0, 255 do
+			if acc + hist[v] > want then break end
+			acc = acc + hist[v]
+			cut = v + 1
+		end
+		for i = 1, total do
+			mask[i] = (byte(gray, i) < cut) and 1 or 0
+		end
 	elseif mode == 2 then
 		-- 反転塗りつぶし (明るい部分をワイプ化)
 		for i = 1, total do
@@ -260,8 +279,12 @@ end
 local function build_video_trace(info, fps, rows, threshold, mode, startSec, durSec)
 	local H = math.max(4, math.min(48, math.floor(rows)))
 	fps = math.max(1.0, math.min(30.0, fps))
-	threshold = math.max(1, math.min(255, math.floor(threshold)))
-	mode = math.max(0, math.min(2, math.floor(mode)))
+	mode = math.max(0, math.min(3, math.floor(mode)))
+	if mode == 3 then
+		threshold = math.max(1, math.min(99, math.floor(threshold)))   -- モード 3 は % 指定
+	else
+		threshold = math.max(1, math.min(255, math.floor(threshold)))
+	end
 	startSec = math.max(0.0, startSec)
 	durSec = math.max(0.1, math.min(info.duration - startSec, durSec))
 	if durSec <= 0.05 then
@@ -429,7 +452,7 @@ local function ask_params(info)
 	local defDur = math.min(info.duration, 8.0)
 	local defStr = string.format('10 20 128 1 0 %.1f', defDur)
 	local prompt = string.format(
-		'動画: %.1f秒 (%dx%d)\nfps 縦段数 しきい値 モード(0:塗/1:輪郭/2:反転) 開始秒 長さ秒',
+		'動画: %.1f秒 (%dx%d)\nfps 縦段数 しきい値 モード(0:塗/1:輪郭/2:反転/3:割合) 開始秒 長さ秒\n(モード3: しきい値 = 暗い方から塗る %% (1〜99))',
 		info.duration, info.width, info.height
 	)
 	Editor:GetUserInput(prompt, defStr, function(s)
